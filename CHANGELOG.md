@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The schema comes from numbered migrations in `packages/db/src/migrations`. Each start applies the
+  pending ones in one transaction and records each, with its SHA-256, in `schema_migrations`. The
+  Taxi refuses to start on an edited migration, on history newer than the build, and on a database
+  from before the runner, which has no upgrade path: start on a new file. Migration 1 creates the
+  same tables, indexes and constraints as before.
+
 ## 1.1.6 (unreleased)
 
 - `@arkade-os/sdk` `0.5.21` and `@arkade-os/swap` `0.1.23` replace `0.5.14` and `0.1.16`. The

@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
 import DatabaseCtor from "better-sqlite3";
 import type { Database } from "better-sqlite3";
-import { ADVANCE_STATES, initializeSchema } from "../src/schema";
+import { ADVANCE_STATES } from "../src/schema";
+import { migrate } from "../src/migrate";
+import { PRE_RUNNER_SCHEMA } from "./preRunnerSchema";
 
 const handles = new Set<Database>();
 afterEach(() => {
@@ -17,7 +19,7 @@ function fresh(): Database {
 }
 function initialized(): Database {
     const db = fresh();
-    initializeSchema(db);
+    migrate(db);
     return db;
 }
 function userVersion(db: Database): number {
@@ -39,7 +41,7 @@ function columnNames(db: Database, table: string): string[] {
 function schemaDigest(db: Database): string {
     const entries = db
         .prepare<[], { type: string; name: string; tbl_name: string; sql: string }>(
-            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name != 'schema_migrations' ORDER BY type, name",
         )
         .all()
         .map((row) => ({ ...row, sql: row.sql.replace(/\s+/g, " ").trim() }));
@@ -185,7 +187,7 @@ describe("v1 schema initialization", () => {
             "CREATE TABLE owner_data (amount INTEGER); INSERT INTO owner_data VALUES (9007199254740993)",
         );
         const before = db.serialize();
-        expect(() => initializeSchema(db)).toThrow(/incompatible.*database/i);
+        expect(() => migrate(db)).toThrow(/no schema_migrations table/);
         expect(db.serialize()).toEqual(before);
         expect(userVersion(db)).toBe(0);
     });
@@ -196,18 +198,22 @@ describe("v1 schema initialization", () => {
             "CREATE TABLE previous (id INTEGER PRIMARY KEY AUTOINCREMENT); DROP TABLE previous",
         );
         const before = db.serialize();
-        expect(() => initializeSchema(db)).toThrow(/incompatible.*database/i);
+        expect(() => migrate(db)).toThrow(/no schema_migrations table/);
         expect(db.serialize()).toEqual(before);
     });
 
-    it.each([2, 14, 18, 19, 20])("refuses unsupported schema %s without mutation", (version) => {
-        const db = initialized();
-        insertRaw(db, { topup: 9007199254740993n });
-        db.pragma(`user_version = ${version}`);
-        const before = db.serialize();
-        expect(() => initializeSchema(db)).toThrow(/unsupported.*schema/i);
-        expect(db.serialize()).toEqual(before);
-    });
+    it.each([2, 14, 18, 19, 20])(
+        "refuses a pre-runner database at user_version %s without mutation",
+        (version) => {
+            const db = fresh();
+            db.exec(PRE_RUNNER_SCHEMA);
+            insertRaw(db, { topup: 9007199254740993n });
+            db.pragma(`user_version = ${version}`);
+            const before = db.serialize();
+            expect(() => migrate(db)).toThrow(/before the schema runner/);
+            expect(db.serialize()).toEqual(before);
+        },
+    );
 
     it.each([
         "ALTER TABLE fills DROP COLUMN covenant_output_index",
@@ -218,7 +224,7 @@ describe("v1 schema initialization", () => {
         const db = initialized();
         db.exec(sql);
         const before = db.serialize();
-        expect(() => initializeSchema(db)).toThrow(/incompatible.*schema/i);
+        expect(() => migrate(db)).toThrow(/incompatible.*schema/i);
         expect(db.serialize()).toEqual(before);
     });
 
@@ -229,7 +235,7 @@ describe("v1 schema initialization", () => {
         );
         insertRaw(db, { topup: 9007199254740993n });
         const before = db.serialize();
-        initializeSchema(db);
+        migrate(db);
         expect(db.serialize()).toEqual(before);
         expect(db.prepare("SELECT * FROM sdk_reservations").all()).toEqual([
             { id: "held", outpoints: "[1]" },
@@ -239,7 +245,7 @@ describe("v1 schema initialization", () => {
     it("rolls back incomplete initialization when SQLite cannot allocate the schema", () => {
         const db = fresh();
         db.pragma("max_page_count = 1");
-        expect(() => initializeSchema(db)).toThrow(/database or disk is full/i);
+        expect(() => migrate(db)).toThrow(/database or disk is full/i);
         expect(userVersion(db)).toBe(0);
         expect(tableNames(db)).toEqual([]);
     });
@@ -252,7 +258,7 @@ describe("v1 schema initialization", () => {
         const reopened = new DatabaseCtor(before);
         reopened.defaultSafeIntegers(true);
         try {
-            expect(() => initializeSchema(reopened)).not.toThrow();
+            expect(() => migrate(reopened)).not.toThrow();
             expect(reopened.serialize()).toEqual(before);
             expect(userVersion(reopened)).toBe(1);
             expect(
@@ -292,6 +298,7 @@ describe("v1 schema initialization", () => {
             "proceeds_local_intents",
             "receive_quote_reservations",
             "receive_quotes",
+            "schema_migrations",
             "sqlite_sequence",
         ]);
         const columns = db

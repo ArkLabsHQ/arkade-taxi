@@ -1,6 +1,6 @@
 import DatabaseCtor from "better-sqlite3";
 import type { Database } from "better-sqlite3";
-import { initializeSchema } from "./schema";
+import { migrate } from "./migrate";
 
 export {
     AdvanceRepository,
@@ -31,7 +31,9 @@ export {
     type QuoteAdmissionCode,
     type ReserveQuoteRequest,
 } from "./reservations";
-export { ADVANCE_STATES, initializeSchema, SCHEMA_VERSION } from "./schema";
+export { ADVANCE_STATES } from "./schema";
+export { migrate, SchemaDriftError, type Migration } from "./migrate";
+export { MIGRATIONS } from "./migrations";
 export {
     FillRepository,
     FillClaimError,
@@ -54,7 +56,7 @@ export function openDatabase(path: string): Database {
     try {
         db.pragma("synchronous = FULL");
         db.defaultSafeIntegers(true);
-        initializeSchema(db);
+        migrate(db);
         db.pragma("journal_mode = WAL");
         return db;
     } catch (error) {

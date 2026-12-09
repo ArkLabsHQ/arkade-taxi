@@ -6,10 +6,10 @@ import {
     ADVANCE_STATES,
     AdvanceRepository,
     DEFAULT_POLICY,
-    SCHEMA_VERSION,
+    MIGRATIONS,
     openDatabase,
     PolicyRepository,
-    initializeSchema,
+    migrate,
 } from "../src/index";
 
 const dir = mkdtempSync(join(tmpdir(), "arkade-taxi-db-"));
@@ -45,7 +45,7 @@ describe("openDatabase", () => {
     it("returns an initialized in-memory database", () => {
         const db = openDatabase(":memory:");
 
-        expect(Number(db.pragma("user_version", { simple: true }))).toBe(SCHEMA_VERSION);
+        expect(Number(db.pragma("user_version", { simple: true }))).toBe(MIGRATIONS.length);
         const repo = new AdvanceRepository(db);
         seedAdvance(repo, "a1");
         expect(repo.get("a1")?.dust).toBe(ABOVE_MAX_SAFE);
@@ -79,7 +79,7 @@ describe("openDatabase", () => {
 
     it("re-exports the schema surface", () => {
         expect(ADVANCE_STATES).toContain("locked");
-        expect(typeof initializeSchema).toBe("function");
-        expect(SCHEMA_VERSION).toBe(1);
+        expect(typeof migrate).toBe("function");
+        expect(MIGRATIONS.map(({ version, name }) => [version, name])).toEqual([[1, "baseline"]]);
     });
 });
