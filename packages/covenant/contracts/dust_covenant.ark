@@ -6,7 +6,7 @@ pragma arkade ^0.1.0;
 contract DustCovenant(
   pubkey receiverKey,
   pubkey senderKey,
-  pubkey operatorKey,
+  pubkey operatorPayoutKey,
   pubkey operatorSignerKey,
   int operatorSats,
   int loan,
@@ -27,7 +27,7 @@ contract DustCovenant(
     require(tx.inputs[1].scriptPubKey == receiverKey);
     require(tx.outputs[0].value == operatorSats);
     require(tx.outputs[0].witnessVersion == 1);
-    require(tx.outputs[0].scriptPubKey == operatorKey);
+    require(tx.outputs[0].scriptPubKey == operatorPayoutKey);
     require(tx.outputs[1].witnessVersion == 1);
     require(tx.outputs[1].scriptPubKey == receiverKey);
     require(
@@ -74,7 +74,7 @@ contract DustCovenant(
     require(tx.outputs[1].scriptPubKey == tx.inputs[1].scriptPubKey);
     require(tx.outputs[0].value == loan);
     require(tx.outputs[0].witnessVersion == 1);
-    require(tx.outputs[0].scriptPubKey == operatorKey);
+    require(tx.outputs[0].scriptPubKey == operatorPayoutKey);
     require(tx.outputs[1].value == tx.inputs[0].value + tx.inputs[1].value - loan);
     if (hasAsset == 1) {
       int carried = 0;
@@ -101,7 +101,7 @@ contract DustCovenant(
   function reclaimWhole() {
     require(this.activeInputIndex == 0);
     require(tx.outputs[0].witnessVersion == 1);
-    require(tx.outputs[0].scriptPubKey == operatorKey);
+    require(tx.outputs[0].scriptPubKey == operatorPayoutKey);
     require(tx.outputs[0].value == tx.inputs[0].value);
     if (hasAsset == 1) {
       require(

@@ -12,7 +12,7 @@ export const DUST_COVENANT_ARTIFACT = {
             "type": "pubkey"
         },
         {
-            "name": "operatorKey",
+            "name": "operatorPayoutKey",
             "type": "pubkey"
         },
         {
@@ -63,7 +63,7 @@ export const DUST_COVENANT_ARTIFACT = {
                     "<assetTxid>",
                     "<hasAsset>",
                     "<operatorSats>",
-                    "<operatorKey>",
+                    "<operatorPayoutKey>",
                     "<receiverKey>",
                     "OP_PUSHCURRENTINPUTINDEX",
                     "0",
@@ -290,7 +290,7 @@ export const DUST_COVENANT_ARTIFACT = {
                     "<assetTxid>",
                     "<hasAsset>",
                     "<loan>",
-                    "<operatorKey>",
+                    "<operatorPayoutKey>",
                     "OP_PUSHCURRENTINPUTINDEX",
                     "0",
                     "OP_EQUALVERIFY",
@@ -424,7 +424,7 @@ export const DUST_COVENANT_ARTIFACT = {
                     "<assetGidx>",
                     "<assetTxid>",
                     "<hasAsset>",
-                    "<operatorKey>",
+                    "<operatorPayoutKey>",
                     "OP_PUSHCURRENTINPUTINDEX",
                     "0",
                     "OP_EQUALVERIFY",
