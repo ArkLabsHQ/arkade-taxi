@@ -75,7 +75,8 @@ raw claims, receiver keys, proofs and exception payloads are not logged.
 
 Taxi has one initial schema. Start v1 with a new database path and the matching
 `1.1.5` client, covenant and protocol packages. Existing development or unsupported
-databases are refused without schema or data conversion. Preserve any development
+databases, and any database created before the [schema runner](#schema-migrations),
+are refused without schema or data conversion. Preserve any development
 records needed for investigation; the service does not erase them automatically.
 
 Verify the tested image, package hashes, policy, startup reconciliation and
@@ -159,6 +160,32 @@ unavailable, covenants renew in process` at error level, naming the template
 id, and renews covenants itself. A template disabled while the Taxi runs shows
 as `covenant renewal failed` errors instead. Either way, restart the Taxi once
 the Executor is fixed to return to delegation.
+
+### Schema migrations
+
+Every start applies the pending migrations in `packages/db/src/migrations/` in
+one `BEGIN IMMEDIATE` transaction, so a second process opening the same file
+waits, then finds nothing to do. Each applied migration is a row in
+`schema_migrations` with its version, name, SHA-256 and time applied, and
+`PRAGMA user_version` follows the newest. A failing migration rolls back whole.
+
+Startup refuses, leaving the file unchanged:
+
+- tables without `schema_migrations`: a database from before the runner
+  (`user_version` 1) or another program's. There is no upgrade path; move the
+  file aside and start on a new one.
+- an applied migration whose name or checksum differs from the build's
+  (`SchemaDriftError`).
+- history newer than the build. Run a build that includes it.
+- Taxi tables, indexes or constraints that differ from what the migrations
+  create. Other tables, such as the SDK's `taxi_sdk_*`, are not checked.
+
+To change the schema, add `packages/db/src/migrations/0002_<name>.ts` exporting
+`{ version: 2, name: "<name>", sql: "…" }`, append it to `MIGRATIONS` in
+`migrations/index.ts`, and pin its checksum in `packages/db/test/migrate.test.ts`.
+Never edit a migration that has shipped: every start checks its checksum. There
+is no down path, so [back up](#backup-and-restore) the database before deploying
+a build that adds one.
 
 ## Liveness, readiness and first admission
 
