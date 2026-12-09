@@ -14,6 +14,7 @@ import {
     VtxoScript,
     asset,
     assertValidServerUnrollScript,
+    defaultEmulatorPubkey,
     networks,
     scriptFromTapLeafScript,
     type ExtendedVirtualCoin,
@@ -288,6 +289,7 @@ export async function openLive() {
         arkInfo,
         assetId,
         unroll,
+        emulatorPin: defaultEmulatorPubkey(network),
         owned,
         indexer: new RestIndexerProvider(arkdUrl),
         config: {

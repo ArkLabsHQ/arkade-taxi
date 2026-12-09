@@ -9,11 +9,11 @@ importers:
   .:
     devDependencies:
       '@arkade-os/sdk':
-        specifier: 0.5.14
-        version: 0.5.14
+        specifier: 0.5.21
+        version: 0.5.21
       '@arkade-os/swap':
-        specifier: 0.1.16
-        version: 0.1.16(typescript@5.9.3)
+        specifier: 0.1.23
+        version: 0.1.23(typescript@5.9.3)
       '@eslint/js':
         specifier: ^10.0.1
         version: 10.0.1(eslint@10.15.0)
@@ -57,8 +57,8 @@ importers:
   packages/app:
     dependencies:
       '@arkade-os/sdk':
-        specifier: 0.5.14
-        version: 0.5.14
+        specifier: 0.5.21
+        version: 0.5.21
       '@arkade-taxi/client':
         specifier: workspace:*
         version: link:../client
@@ -97,8 +97,8 @@ importers:
   packages/client:
     dependencies:
       '@arkade-os/sdk':
-        specifier: 0.5.14
-        version: 0.5.14
+        specifier: 0.5.21
+        version: 0.5.21
       '@arkade-taxi/covenant':
         specifier: workspace:*
         version: link:../covenant
@@ -124,8 +124,8 @@ importers:
   packages/covenant:
     dependencies:
       '@arkade-os/sdk':
-        specifier: 0.5.14
-        version: 0.5.14
+        specifier: 0.5.21
+        version: 0.5.21
       '@noble/hashes':
         specifier: ^2.0.0
         version: 2.4.0
@@ -157,11 +157,11 @@ importers:
 
 packages:
 
-  '@arkade-os/sdk@0.5.14':
-    resolution: {integrity: sha512-XmIAC/Yaf6Cj+6bvD5QucHb2ENfquU9JbUFyyyIC1j2M2USfYGLHll5WrvhUE5oKBVbEyMWMWKaG/NoPgsjBjg==}
+  '@arkade-os/sdk@0.5.21':
+    resolution: {integrity: sha512-r5U9L14XmuXpfxtKldlPn6mqF2g/PyYWq8SaRNd9WViie045E96Oa0ZA6vAB0GISVqTfEbOfDuSEHJvqPLJz5A==}
     engines: {node: '>=22.13.0 <27'}
     peerDependencies:
-      '@arkade-os/compiler': ^0.1.0-rc.1
+      '@arkade-os/compiler': ^0.1.0 || ^0.2.0
       '@react-native-async-storage/async-storage': '>=1.0.0'
       expo: '>=54.0.0'
       expo-background-task: ~1.0.10 || >=55.0.0
@@ -185,8 +185,8 @@ packages:
     resolution: {integrity: sha512-oIKsS4lt8yXbUDKzo2uLd4cbZZLEN6/iGQlaOaW72mA7dvtLCznylVEpUTvpdIggQIIRd6DpvFzN/DlJXecBRg==}
     engines: {node: '>=20.19'}
 
-  '@arkade-os/swap@0.1.16':
-    resolution: {integrity: sha512-vzajHjQ5c11Tx71pDea3P+OTaXeB+jAHf7RQ0YZGq6t8FHKZ5WEzu+hWwqdyQx3nTnElvu4vYZ3asBgRdukqPg==}
+  '@arkade-os/swap@0.1.23':
+    resolution: {integrity: sha512-kkeP0neXUacHl6eoqFz4ezAJisXA2xlTvqQi8G7sabPirq2mtQxSo7bRq+rQNHSI3ckX+kH3KVHEQw4LM19EhA==}
     engines: {node: '>=22.13.0'}
 
   '@bitcoinerlab/descriptors-core@3.1.7':
@@ -1807,11 +1807,13 @@ packages:
 
 snapshots:
 
-  '@arkade-os/sdk@0.5.14':
+  '@arkade-os/sdk@0.5.21':
     dependencies:
       '@bitcoinerlab/descriptors-scure': 3.1.7
       '@marcbachmann/cel-js': 8.0.0
+      '@noble/ciphers': 2.1.1
       '@noble/curves': 2.4.0
+      '@noble/hashes': 2.4.0
       '@noble/secp256k1': 3.0.0
       '@scure/base': 2.4.0
       '@scure/bip39': 2.4.0
@@ -1832,9 +1834,9 @@ snapshots:
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
 
-  '@arkade-os/swap@0.1.16(typescript@5.9.3)':
+  '@arkade-os/swap@0.1.23(typescript@5.9.3)':
     dependencies:
-      '@arkade-os/sdk': 0.5.14
+      '@arkade-os/sdk': 0.5.21
       '@arkade-os/solver-discovery': 0.4.0
       '@noble/ciphers': 2.1.1
       '@noble/curves': 2.4.0

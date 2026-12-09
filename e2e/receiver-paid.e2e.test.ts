@@ -189,6 +189,7 @@ async function receiverPaidCarrier(
         wantAmount: DELIVERED,
         wantAsset: sdkAssetId,
         receiveAddress: quote.covenantAddress,
+        emulatorPubkey: live.emulatorPin,
     });
     expect(hex.encode(decodeOffer(hex.decode(offer.offerHex)).makerPublicKey)).toBe(
         hex.encode(makerKey),

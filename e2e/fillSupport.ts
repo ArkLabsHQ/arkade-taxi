@@ -160,6 +160,7 @@ export async function quotedFill(live: Live) {
         wantAsset: sdkAssetId,
         receiveAddress: quote.covenantAddress,
         taker: hex.decode(takerKey),
+        emulatorPubkey: live.emulatorPin,
     });
     const depositTxid = await maker.wallet.send({
         address: offer.address,

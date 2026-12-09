@@ -147,8 +147,8 @@ pnpm format:check
 Run all five gates. `build` passing while `typecheck` fails, and the reverse,
 both happen.
 
-The service, client and covenant pin `@arkade-os/sdk@0.5.14` from npm. The test
-suite uses `@arkade-os/swap@0.1.16`, which depends on that same SDK.
+The service, client and covenant pin `@arkade-os/sdk@0.5.21` from npm. The test
+suite uses `@arkade-os/swap@0.1.23`, which depends on that same SDK.
 The committed lockfile pins dependency integrity;
 install with `pnpm install --frozen-lockfile`. The E2E harness builds and packs Taxi's
 client, covenant and protocol packages, then installs those exact tarballs in a

@@ -18,13 +18,13 @@ it("resolves one SDK for the swap and every Taxi package that pins it", () => {
         expect(realpathSync(createRequire(from).resolve("@arkade-os/sdk"))).toBe(sdk);
 });
 
-// The other directed contracts' compiler fingerprints, as the vendored swap 0.1.16 manifest declared them.
+// The other directed contracts' compiler fingerprints, as swap 0.1.23 ships them.
 const DIRECTED_FINGERPRINTS = {
     "asset-swap-directed-nonce":
-        "sha256:2f73e3cff1728678b084400eec2cac058c6f4ba5fe131859d31a2723a75c56a6",
+        "sha256:65b8feeb390143abf9b17a66f0a499cd19e2540148cea6c1bc8954880eea01ab",
     "sats-swap-directed": "sha256:6ca61bf7ed8d8f65af3141da4e95fcc896863650127dd20949a84e72258053f4",
     "sats-swap-directed-nonce":
-        "sha256:833b559dc05031b170c4376f2a894f59986ae0f815bdc8a63e97de6feccec8cb",
+        "sha256:4f8f7636e6c63b4f339d204e7a4de02dbfa691c6b73d62d8213cafae591fc0a5",
 };
 
 it("bundles every directed contract the Taxi fills against in the installed swap", () => {

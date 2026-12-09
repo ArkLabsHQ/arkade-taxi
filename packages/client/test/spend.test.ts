@@ -284,13 +284,8 @@ const setup = async (
             const response = await indexer.getVtxos({ outpoints });
             return json({ ...response, vtxos: response.vtxos.map(vtxoWire) });
         }
-        if (
-            url.origin === "https://arkd.example" &&
-            url.pathname.startsWith("/v1/indexer/virtualTx/")
-        ) {
-            const txids = url.pathname.slice("/v1/indexer/virtualTx/".length).split(",");
-            return json(await indexer.getVirtualTxs(txids));
-        }
+        if (url.origin === "https://arkd.example" && url.pathname === "/v1/indexer/virtualTxs")
+            return json(await indexer.getVirtualTxs(url.searchParams.getAll("txids")));
         if (
             url.origin === "https://emulator.example" &&
             url.pathname === "/v1/tx" &&
