@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import DatabaseCtor from "better-sqlite3";
 import type { Database } from "better-sqlite3";
 import type { Policy } from "@arkade-taxi/core";
-import { initializeSchema } from "../src/schema";
+import { migrate } from "../src/migrate";
 import { DEFAULT_POLICY, PolicyRepository } from "../src/policy";
 
 const RULE = {
@@ -41,7 +41,7 @@ let repo: PolicyRepository;
 
 beforeEach(() => {
     db = new DatabaseCtor(":memory:");
-    initializeSchema(db);
+    migrate(db);
     repo = new PolicyRepository(db);
 });
 

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Database } from "better-sqlite3";
 import type { Advance } from "@arkade-taxi/core";
-import { initializeSchema } from "../src/schema";
+import { migrate } from "../src/migrate";
 import { AdvanceRepository } from "../src/advances";
 import { PolicyRepository } from "../src/policy";
 
@@ -48,7 +48,7 @@ let repo: AdvanceRepository;
 
 beforeEach(() => {
     db = new DatabaseCtor(":memory:");
-    initializeSchema(db);
+    migrate(db);
     repo = new AdvanceRepository(db);
 });
 
@@ -536,7 +536,7 @@ describe("round-trip fidelity", () => {
 
     it("stays exact on a Database that never enabled safeIntegers", () => {
         const plain = new DatabaseCtor(":memory:");
-        initializeSchema(plain);
+        migrate(plain);
         const a = advance({ dust: ABOVE_MAX_SAFE });
 
         new AdvanceRepository(plain).insert(a);
@@ -835,7 +835,7 @@ describe("update", () => {
         const first = new DatabaseCtor(path);
         let second: Database | undefined;
         try {
-            initializeSchema(first);
+            migrate(first);
             const firstRepo = new AdvanceRepository(first);
             firstRepo.insert(
                 advance({
