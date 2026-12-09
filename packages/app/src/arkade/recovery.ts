@@ -26,11 +26,11 @@ import {
     setArkPsbtField,
     scriptFromTapLeafScript,
     verifyTapscriptSignatures,
-    type EmulatorProvider,
     type PrevTxSource,
 } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import { fundingInputFromWire } from "@arkade-taxi/protocol";
+import type { GraphSubmitter, SubmittedGraph } from "@arkade-taxi/client";
 import type { RuntimeConfig } from "../config";
 import { sanitizeOperationalError } from "../errors";
 import { decodeBase64, decodeLockupEnvelope, unsignedGraphId } from "./psbt";
@@ -681,7 +681,7 @@ function validateSignedTransaction(
 function validateRecoveryResponse(
     advance: Advance,
     intent: RecoveryIntent,
-    response: Awaited<ReturnType<EmulatorProvider["submitTx"]>>,
+    response: SubmittedGraph,
     config: RuntimeConfig,
 ): void {
     if (
@@ -729,7 +729,7 @@ class RecoveryLeaseLostError extends Error {}
 
 export function createRecoveryRunner(deps: {
     advances: RecoveryStore;
-    emulator: Pick<EmulatorProvider, "submitTx">;
+    emulator: GraphSubmitter;
     indexer: PrevTxSource;
     config: RuntimeConfig;
     workerId: string;

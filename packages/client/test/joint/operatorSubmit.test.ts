@@ -9,7 +9,7 @@ import {
     type ArkProvider,
 } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
-import { createArkFillSubmitter } from "../src/arkade/arkFillSubmitter";
+import { createOperatorSubmitter } from "../../src/joint/operatorSubmit";
 
 const seeds = [1, 2, 3].map((n) => new Uint8Array(32).fill(n));
 const identities = seeds.map((seed) => SingleKey.fromPrivateKey(seed));
@@ -72,7 +72,7 @@ describe("direct Ark fill submission", () => {
         );
         expect(f.serverCheckpoints.every((cp) => cp.getInput(0).unknown === undefined)).toBe(true);
         expect(f.owners.every((cp) => cp.getInput(0).unknown!.length > 0)).toBe(true);
-        const result = await createArkFillSubmitter(f.provider).submitTx(
+        const result = await createOperatorSubmitter(f.provider).submitTx(
             encode(f.ark),
             f.owners.map(encode),
         );
@@ -93,7 +93,7 @@ describe("direct Ark fill submission", () => {
     it("matches reordered checkpoints by txid", async () => {
         const f = await fixture();
         f.response.signedCheckpointTxs.reverse();
-        const result = await createArkFillSubmitter(f.provider).submitTx(
+        const result = await createOperatorSubmitter(f.provider).submitTx(
             encode(f.ark),
             f.owners.map(encode),
         );
@@ -188,7 +188,7 @@ describe("direct Ark fill submission", () => {
             f.response.signedCheckpointTxs[0] = encode(checkpoint);
         }
         await expect(
-            createArkFillSubmitter(f.provider).submitTx(encode(f.ark), f.owners.map(encode)),
+            createOperatorSubmitter(f.provider).submitTx(encode(f.ark), f.owners.map(encode)),
         ).rejects.toThrow();
         expect(f.finalizeTx).not.toHaveBeenCalled();
     });
@@ -198,7 +198,7 @@ describe("direct Ark fill submission", () => {
         const failure = new Error("finalization reply lost");
         f.finalizeTx.mockRejectedValueOnce(failure);
         await expect(
-            createArkFillSubmitter(f.provider).submitTx(encode(f.ark), f.owners.map(encode)),
+            createOperatorSubmitter(f.provider).submitTx(encode(f.ark), f.owners.map(encode)),
         ).rejects.toBe(failure);
         expect(f.submitTx).toHaveBeenCalledOnce();
         expect(f.finalizeTx).toHaveBeenCalledOnce();

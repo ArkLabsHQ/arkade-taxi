@@ -1,4 +1,3 @@
-import type { EmulatorProvider } from "@arkade-os/sdk";
 import { digestJointGraph, type JointGraph } from "./jointGraph";
 import {
     prepareJointSubmission as prepareCore,
@@ -11,6 +10,7 @@ import {
     type PreparedJointSubmission,
     type SubmittedJointFill,
 } from "./jointSigning";
+import type { GraphSubmitter } from "./operatorSubmit";
 
 /**
  * `/v1/fills`' own domain string. Separate from `offer-fill/1` on purpose: a
@@ -74,7 +74,7 @@ export function fillCosignerKeys(args: {
 export function submitFillGraph(args: {
     expected: JointGraph;
     prepared: PreparedJointSubmission;
-    provider: Pick<EmulatorProvider, "submitTx">;
+    provider: GraphSubmitter;
     pins: JointPins;
     ownerKeys: FillOwnerKeys;
 }): Promise<SubmittedJointFill> {

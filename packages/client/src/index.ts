@@ -115,4 +115,7 @@ export {
     setTapScriptSigEntries,
     tapLeavesOfInput,
     assertDefaultTapScriptSigs,
+    createOperatorSubmitter,
+    type GraphSubmitter,
+    type SubmittedGraph,
 } from "./joint/index";

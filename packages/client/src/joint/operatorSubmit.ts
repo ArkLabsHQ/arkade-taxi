@@ -1,17 +1,47 @@
 import {
+    CLTVMultisigTapscript,
     MultisigTapscript,
     Transaction,
     assertSubmittedArkTxid,
+    decodeTapscript,
     matchServerCheckpoints,
     type ArkProvider,
-    type EmulatorProvider,
 } from "@arkade-os/sdk";
+import { base64, hex } from "@scure/base";
 import {
     assertDefaultTapScriptSigs,
     setTapScriptSigEntries,
     tapLeavesOfInput,
-} from "@arkade-taxi/client";
-import { base64, hex } from "@scure/base";
+} from "./arkTransaction";
+
+/** A submitted graph with every signer's signatures merged in. */
+export interface SubmittedGraph {
+    signedArkTx: string;
+    signedCheckpointTxs: string[];
+}
+
+/** Submits a signed Ark transaction and its checkpoints, and returns them co-signed. */
+export interface GraphSubmitter {
+    submitTx(arkTx: string, checkpointTxs: string[]): Promise<SubmittedGraph>;
+}
+
+const spendLeafKeys = (script: Uint8Array, context: string): string[] => {
+    const decoded = decodeTapscript(script);
+    const canonical = MultisigTapscript.is(decoded)
+        ? MultisigTapscript.encode(decoded.params).script
+        : CLTVMultisigTapscript.is(decoded)
+          ? CLTVMultisigTapscript.encode(decoded.params).script
+          : undefined;
+    const keys = (decoded.params.pubkeys as Uint8Array[]).map((key) => hex.encode(key));
+    if (
+        !canonical ||
+        keys.length === 0 ||
+        new Set(keys).size !== keys.length ||
+        hex.encode(canonical) !== hex.encode(script)
+    )
+        throw new Error(`${context} has no canonical multisig spend leaf`);
+    return keys;
+};
 
 const mergeSignatures = (original: Transaction, response: Transaction): Transaction => {
     // arkd rebuilds checkpoint maps, so retain the authenticated request metadata.
@@ -20,15 +50,9 @@ const mergeSignatures = (original: Transaction, response: Transaction): Transact
         const leaves = tapLeavesOfInput(original, i);
         if (leaves.length !== 1) throw new Error(`Ark fill input ${i} has no unique spend leaf`);
         const leaf = leaves[0]!;
-        const decoded = MultisigTapscript.decode(leaf.script);
-        const keys = decoded.params.pubkeys.map((key) => hex.encode(key));
-        if (
-            leaf.version !== 0xc0 ||
-            keys.length === 0 ||
-            new Set(keys).size !== keys.length ||
-            hex.encode(MultisigTapscript.encode(decoded.params).script) !== hex.encode(leaf.script)
-        )
+        if (leaf.version !== 0xc0)
             throw new Error(`Ark fill input ${i} has no canonical multisig spend leaf`);
+        const keys = spendLeafKeys(leaf.script, `Ark fill input ${i}`);
         const entries = new Map<
             string,
             { pubKey: Uint8Array; leafHash: Uint8Array; signature: Uint8Array }
@@ -61,9 +85,10 @@ const mergeSignatures = (original: Transaction, response: Transaction): Transact
     return merged;
 };
 
-export const createArkFillSubmitter = (
+/** arkd's `submitTx` then `finalizeTx`, refusing a response it cannot verify before finalizing. */
+export const createOperatorSubmitter = (
     ark: Pick<ArkProvider, "submitTx" | "finalizeTx">,
-): Pick<EmulatorProvider, "submitTx"> => ({
+): GraphSubmitter => ({
     submitTx: async (arkTx: string, checkpointTxs: string[]) => {
         const originalArk = Transaction.fromPSBT(base64.decode(arkTx));
         const originalCheckpoints = checkpointTxs.map((psbt) =>
