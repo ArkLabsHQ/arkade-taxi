@@ -1,7 +1,7 @@
 {
     "name": "arkade-taxi",
     "private": true,
-    "version": "1.1.5",
+    "version": "1.1.6",
     "type": "module",
     "packageManager": "pnpm@10.34.5",
     "engines": {
@@ -25,8 +25,8 @@
         "lint": "eslint ."
     },
     "devDependencies": {
-        "@arkade-os/sdk": "0.5.14",
-        "@arkade-os/swap": "0.1.16",
+        "@arkade-os/sdk": "0.5.21",
+        "@arkade-os/swap": "0.1.23",
         "@eslint/js": "^10.0.1",
         "@noble/curves": "^2.4.0",
         "@scure/base": "^2.4.0",
