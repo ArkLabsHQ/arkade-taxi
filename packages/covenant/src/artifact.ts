@@ -19,7 +19,7 @@ export function dustCovenantArgs(p: DustCovenantParams, serverKey: Uint8Array): 
     return {
         receiverKey: p.receiverKey,
         senderKey: p.senderKey,
-        operatorKey: p.operatorKey,
+        operatorPayoutKey: p.operatorKey,
         operatorSignerKey: p.operatorSignerKey,
         operatorSats,
         loan: loanSats(p),

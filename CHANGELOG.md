@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.6 (unreleased)
+
+- `@arkade-os/sdk` `0.5.21` and `@arkade-os/swap` `0.1.23` replace `0.5.14` and `0.1.16`. The
+  client, covenant and service pin SDK `0.5.21` exactly, so a wallet installs that release beside
+  the client. Every covenant leaf, address and emulator pin, and the renewal template id, are
+  unchanged: the covenant still loads through the SDK's default artifact read.
+- The covenant artifact names the payout key's constructor input `operatorPayoutKey`, because SDK
+  `0.5.17` reserves `operatorKey` for the Arkade operator's key. `DustCovenantParams.operatorKey`
+  keeps its name; `dustCovenantArgs` now returns that key as `operatorPayoutKey`.
+- Swap `0.1.20` recompiled `asset-swap-directed-nonce` and `sats-swap-directed-nonce` with arkadec
+  `0.1.1`, so their fingerprints changed. Under the SDK's default read they compile to the same
+  scripts and addresses as before; `asset-swap-directed` is unchanged.
+
 ## 1.1.5 (unreleased)
 
 - The packages build with `tsup` instead of `tsc`. Each entry point ships as one ESM bundle with

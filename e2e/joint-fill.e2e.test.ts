@@ -98,6 +98,7 @@ liveScenario("joint-fill-two-owner", async () => {
         const offer = await createOffer(maker.wallet, {
             wantAmount: WANT_UNITS,
             wantAsset,
+            emulatorPubkey: live.emulatorPin,
         });
         const fundingTxid = await maker.wallet.send({
             address: offer.address,
