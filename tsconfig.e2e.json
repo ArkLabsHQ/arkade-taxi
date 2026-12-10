@@ -8,6 +8,7 @@
             "@arkade-taxi/core": ["./packages/core/src/index.ts"],
             "@arkade-taxi/covenant": ["./packages/covenant/src/index.ts"],
             "@arkade-taxi/db": ["./packages/db/src/index.ts"],
+            "@arkade-taxi/db/testing": ["./packages/db/src/testing.ts"],
             "@arkade-taxi/protocol": ["./packages/protocol/src/index.ts"]
         }
     },
