@@ -16,6 +16,7 @@ import {
     control,
     expectReceipt,
     health,
+    jumpPast,
     lock,
     openLive,
     poll,
@@ -287,6 +288,45 @@ liveScenario("sweeper-recovery-after-locktime", async () => {
                 (balance) => balance.sats === expected.sats && balance.units === expected.units,
             ),
         ).toEqual(expected);
+    } finally {
+        await live.close();
+    }
+});
+
+liveScenario("dropped-recovery-submit-response", async () => {
+    const live = await openLive();
+    try {
+        const locked = await lock(
+            live,
+            await quoteFor(live, "receiverSats", await sizedSender(live)),
+        );
+        const intent = await recoveryIntent(locked);
+        const since = Date.now();
+        await control("configure", {
+            target: "arkd",
+            path: "/v1/tx/submit",
+            mode: "drop",
+            method: "POST",
+        });
+        await jumpPast(BigInt(locked.quote.params.locktime));
+        await poll(
+            "recovery completes past the lost reply",
+            () => live.client.status(locked.quote.transferId),
+            (value) => value.state === "recovered",
+            120_000,
+        );
+        const { row } = await terminal(live, locked, "recovered", intent.expectedTxid);
+        expect(row.recoveryPhase).toBe("submitted");
+        const dropped = (await control("events")).events.filter(
+            (event: any) =>
+                event.target === "arkd" && event.action === "dropped" && event.at >= since,
+        );
+        expect(dropped).toHaveLength(1);
+        expect(dropped[0].status).toBe(200);
+        // A resend arkd refuses as a duplicate is allowed; a second accepted one is not.
+        const submits = await proxied(since, "/v1/tx/submit");
+        expect(submits.filter((event: any) => event.responseStatus === 200)).toHaveLength(1);
+        expect(await proxied(since, "/v1/tx/finalize")).toEqual([]);
     } finally {
         await live.close();
     }
