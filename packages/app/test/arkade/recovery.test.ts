@@ -918,8 +918,6 @@ describe("startup recovery invariant", () => {
         ["expected txid", { recoveryExpectedTxid: "aa".repeat(32) }],
         ["prepared Arkade transaction", { recoveryPreparedArkTx: "ark" }],
         ["prepared checkpoints", { recoveryPreparedCheckpoints: [] }],
-        ["response Arkade transaction", { recoveryResponseArkTx: "ark" }],
-        ["response checkpoints", { recoveryResponseCheckpoints: [] }],
         ["recovery txid", { recoveryTxid: "aa".repeat(32) }],
         ["submitted time", { recoverySubmittedAt: 10 }],
         ["lease", { recoveryLeaseOwner: "worker" }],
@@ -937,7 +935,6 @@ describe("startup recovery invariant", () => {
     );
 
     it.each([
-        ["response", { recoveryResponseArkTx: "ark", recoveryResponseCheckpoints: [] }],
         ["txid", { recoveryTxid: "aa".repeat(32) }],
         ["submitted time", { recoverySubmittedAt: 10 }],
         ["partial lease", { recoveryLeaseOwner: "worker" }],
@@ -1247,7 +1244,6 @@ describe("startup recovery invariant", () => {
     });
 
     it.each([
-        ["response", { recoveryResponseArkTx: "ark", recoveryResponseCheckpoints: [] }],
         ["txid", { recoveryTxid: "aa".repeat(32) }],
         ["submitted time", { recoverySubmittedAt: 10 }],
         ["partial prepared", { recoveryGraphDigest: "aa".repeat(32) }],

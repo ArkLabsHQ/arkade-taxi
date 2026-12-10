@@ -168,7 +168,7 @@ function insertRawReceiveQuote(db: Database, overrides: Record<string, unknown> 
 describe("v1 schema initialization", () => {
     it("matches the canonical columns, indexes, foreign keys and constraints", () => {
         expect(schemaDigest(initialized())).toBe(
-            "825864428558fdf3af0fb1872c25ec0f3d9fd50050192e8d37db69ef2e16ef3b",
+            "1617f755e726bb6dc42bdaae31ad1e36b29bfb3f0b8d66cd60cc3732d1d43956",
         );
     });
 
@@ -320,8 +320,8 @@ describe("v1 schema initialization", () => {
             submission_next_attempt_at finalized_at submission_lease_token observation_tip_hash
             observation_tip_height observation_stable_tip_hash observation_stable_count observation_stable_tip_height
             recovery_locktime_kind recovery_phase recovery_graph_digest recovery_expected_txid
-            recovery_prepared_ark_tx recovery_prepared_checkpoints_json recovery_response_ark_tx
-            recovery_response_checkpoints_json recovery_lease_owner recovery_lease_token recovery_lease_until
+            recovery_prepared_ark_tx recovery_prepared_checkpoints_json
+            recovery_lease_owner recovery_lease_token recovery_lease_until
             recovery_attempts recovery_last_attempt_at recovery_next_attempt_at
             receiver_fare_currency receiver_fare_units
             exit_signer_key exit_delay_type exit_delay_value payment_sats extra_packet
@@ -510,6 +510,12 @@ describe("advances constraints", () => {
             expect(() => insertRaw(initialized(), { recovery_phase })).not.toThrow();
         },
     );
+
+    it("refuses the retired responded recovery phase", () => {
+        expect(() => insertRaw(initialized(), { recovery_phase: "responded" })).toThrow(
+            /CHECK constraint failed/,
+        );
+    });
 
     it("requires asset identity and quantity together", () => {
         const db = initialized();

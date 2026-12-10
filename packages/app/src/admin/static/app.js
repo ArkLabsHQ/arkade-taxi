@@ -253,11 +253,6 @@ const BLOCKER_GROUPS = [
         "recovery_input_conflict",
     ],
     [
-        "The Arkade server accepted a recovery but its answer was lost, so the Taxi cannot finalize it; it retries in case the server drops it." +
-            ATTENTION,
-        "recovery_response_lost",
-    ],
-    [
         "The Taxi cannot fetch the transaction that created a renewed payment's coin from the indexer at TAXI_ARKD_URL, so it cannot build that payment's recovery; it retries every sweep.",
         "recovery_source_unavailable",
     ],
@@ -1147,8 +1142,7 @@ function renderAdvances(rows) {
         const retry =
             a.state === "locking"
                 ? "retry-submission"
-                : a.state === "recovering" &&
-                    (a.recoveryPhase === "prepared" || a.recoveryPhase === "responded")
+                : a.state === "recovering" && a.recoveryPhase === "prepared"
                   ? "retry-recovery"
                   : null;
         if (retry) {

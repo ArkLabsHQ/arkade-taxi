@@ -242,7 +242,7 @@ export function createSweeper(deps: SweeperDeps): Sweeper {
     // watcher books it, so it must not block readiness.
     const hasRecoveryFailure = (advance: Advance): boolean =>
         advance.recoveryPhase === "failed" ||
-        ((advance.recoveryPhase === "prepared" || advance.recoveryPhase === "responded") &&
+        (advance.recoveryPhase === "prepared" &&
             advance.failureCode !== undefined &&
             advance.failureCode !== "recovery_input_conflict") ||
         (advance.state === "locked" && unbuilt.has(advance.id));

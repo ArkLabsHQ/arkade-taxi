@@ -196,10 +196,7 @@ function assertTimestamp(advance: Advance, value: number | undefined, label: str
         fail(`advance ${advance.id}: ${label} is invalid`);
 }
 
-function assertAttemptFacts(
-    advance: Advance,
-    phase: "prepared" | "responded" | "submitted" | "failed",
-): void {
+function assertAttemptFacts(advance: Advance, phase: "prepared" | "submitted" | "failed"): void {
     const attempts = advance.recoveryAttempts ?? 0;
     const hasLast = present(advance.recoveryLastAttemptAt);
     const hasNext = present(advance.recoveryNextAttemptAt);
@@ -221,7 +218,7 @@ function assertAttemptFacts(
     if (attempts === 0 && (hasLast || hasNext || hasFailure))
         fail(`advance ${advance.id}: recovery attempt facts are orphaned`);
     if (attempts > 0 && !hasLast) fail(`advance ${advance.id}: recovery attempt time is missing`);
-    if (phase === "prepared" || phase === "responded") {
+    if (phase === "prepared") {
         if (attempts > 0 && (!hasNext || !hasFailure))
             fail(`advance ${advance.id}: prepared recovery retry facts are incomplete`);
         if (hasNext && advance.recoveryNextAttemptAt! <= advance.recoveryLastAttemptAt!)
@@ -240,7 +237,6 @@ function assertRecoveryPhaseMatrix(advance: Advance): void {
         advance.recoveryPreparedArkTx,
         advance.recoveryPreparedCheckpoints,
     ];
-    const response = [advance.recoveryResponseArkTx, advance.recoveryResponseCheckpoints];
     const submitted = [advance.recoveryTxid, advance.recoverySubmittedAt];
     const lease = [
         advance.recoveryLeaseOwner,
@@ -258,14 +254,9 @@ function assertRecoveryPhaseMatrix(advance: Advance): void {
             (advance.recoveryAttempts ?? 0) === 0 ? undefined : advance.recoveryAttempts,
         ];
         if (
-            [
-                advance.recoveryPhase,
-                ...prepared,
-                ...response,
-                ...submitted,
-                ...lease,
-                ...attemptFacts,
-            ].some(present)
+            [advance.recoveryPhase, ...prepared, ...submitted, ...lease, ...attemptFacts].some(
+                present,
+            )
         )
             fail(`advance ${advance.id}: recovery facts exist before recovery`);
         return;
@@ -287,24 +278,22 @@ function assertRecoveryPhaseMatrix(advance: Advance): void {
         fail(`advance ${advance.id}: recovery lease facts are invalid`);
     if (prepared.some(present) !== prepared.every(present))
         fail(`advance ${advance.id}: recovery preparation facts are incomplete`);
-    if (response.some(present) !== response.every(present))
-        fail(`advance ${advance.id}: recovery response facts are incomplete`);
     if (submitted.some(present) !== submitted.every(present))
         fail(`advance ${advance.id}: recovery submission facts are incomplete`);
     assertTimestamp(advance, advance.recoverySubmittedAt, "recovery submission time");
     if (advance.recoveryPhase === "prepared") {
         if (!prepared.every(present))
             fail(`advance ${advance.id}: prepared recovery artifacts are missing`);
-        if ([...response, ...submitted].some(present))
-            fail(`advance ${advance.id}: prepared recovery has response or submission facts`);
+        if (submitted.some(present))
+            fail(`advance ${advance.id}: prepared recovery has submission facts`);
     } else {
         if (lease.some(present))
             fail(`advance ${advance.id}: completed recovery phase retains a lease`);
         if (advance.recoveryPhase === "submitted") {
             if (!prepared.every(present) || !submitted.every(present))
                 fail(`advance ${advance.id}: submitted recovery facts are incomplete`);
-        } else if (response.some(present) || submitted.some(present)) {
-            fail(`advance ${advance.id}: failed recovery retains response or submission facts`);
+        } else if (submitted.some(present)) {
+            fail(`advance ${advance.id}: failed recovery retains submission facts`);
         }
     }
     assertAttemptFacts(advance, advance.recoveryPhase as NonNullable<Advance["recoveryPhase"]>);
