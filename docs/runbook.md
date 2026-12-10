@@ -173,7 +173,10 @@ is fixed to return to delegation.
 The Executor renews a coin at `expiry − min(EXECUTOR_RESERVE, template window)`,
 where `EXECUTOR_RESERVE` is its own setting (default 15 minutes). The template
 window, its `before_expiry_seconds` (the Taxi's
-`TAXI_RENEWAL_BEFORE_EXPIRY_SECONDS`), only makes the coin eligible. Set
+`TAXI_RENEWAL_BEFORE_EXPIRY_SECONDS`), only makes the coin eligible. Keep the
+reserve well below arkd's VTXO tree expiry: at or above it, every renewed coin
+is due at once, the Executor renews each session, and its intents hold the coin
+so receivers' claims are refused as busy. Set
 `TAXI_EXECUTOR_RESERVE_SECONDS` to the Executor's `EXECUTOR_RESERVE`. While an
 Executor is registered, the Taxi gives it a third of that lead past its renewal
 time: the in-process keeper and the coin-expiry alarms (the warning, and the

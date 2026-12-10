@@ -60,7 +60,10 @@ depends on.
 
 The isolated live-Executor renewal scenario, `covenant-executor-renewal-claim`,
 starts the Executor image itself on the stack network. The regtest `executor`
-profile pulls in an emulator, so it is not used.
+profile pulls in an emulator, so it is not used. The sender's asset coin is
+minted on a one-hour tree, so the Executor's two-hour reserve renews the
+covenant at once and leaves its two-day successor alone while the receiver
+claims it.
 
 ### Isolated scenarios
 

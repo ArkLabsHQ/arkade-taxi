@@ -182,14 +182,13 @@ export const ISOLATED_TAXI_ENV = {
         TAXI_RECOVERY_BROADCAST_SECONDS: "240",
         TAXI_RECOVERY_CRITICAL_SECONDS: "60",
     },
-    // A reserve above the stack's two-day tree makes the Executor renew at once; the Taxi
-    // mirrors it, so its keeper waits past the Executor's handover and cannot be the renewer.
+    // Mirrors EXECUTOR_RESERVE. A reserve at or above arkd's tree would renew every
+    // successor at once, and its intent would hold the coin a claim spends.
     "e2e/executor-renewal.e2e.test.ts": {
         TAXI_MIN_EXPIRY_HEADROOM_SECONDS: "300",
         TAXI_RECOVERY_BROADCAST_SECONDS: "240",
         TAXI_RECOVERY_CRITICAL_SECONDS: "60",
-        TAXI_RENEWAL_BEFORE_EXPIRY_SECONDS: "180000",
-        TAXI_EXECUTOR_RESERVE_SECONDS: "180000",
+        TAXI_EXECUTOR_RESERVE_SECONDS: "7200",
     },
 };
 
@@ -246,7 +245,7 @@ export function buildExecutorRunArgs({ project, network }) {
                 "EXECUTOR_MIN_DELEGATION_EXPIRY=0",
                 "EXECUTOR_PUBLIC_REGISTRY=true",
                 "EXECUTOR_PUBLIC_RATE_LIMIT=0",
-                "EXECUTOR_RESERVE=50h",
+                "EXECUTOR_RESERVE=2h",
             ].flatMap((entry) => ["-e", entry]),
             EXECUTOR_IMAGES.executor,
         ]),

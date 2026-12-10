@@ -1,5 +1,5 @@
-import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import { expect } from "vitest";
 import { isVtxoSpent } from "@arkade-os/sdk";
 import { lockupSats } from "@arkade-taxi/covenant";
@@ -10,16 +10,24 @@ import {
     artifactPath,
     expectReceipt,
     keeperLog,
+    lifeOf,
     lock,
     openLive,
     poll,
     quoteFor,
     recycleWith,
     required,
+    settleOnShortTree,
     sizedSender,
     transaction,
     walletBalance,
 } from "./fixtures";
+
+// Shorter than the Executor's two-hour reserve, so it renews this coin at once, while the
+// two-day successor stays outside it: one renewal, and nothing holds the coin Bob claims.
+const SHORT_TREE = "3584";
+const MIN_COVENANT_LIFE = 600n;
+const FRESH_WAIT_MS = 60_000;
 
 const executor = async (path: string) => {
     const response = await fetch(`${required("TAXI_E2E_EXECUTOR_URL")}${path}`);
@@ -28,8 +36,7 @@ const executor = async (path: string) => {
 
 liveScenario("covenant-executor-renewal-claim", async () => {
     const live = await openLive();
-    const project = required("TAXI_E2E_PROJECT");
-    const evidence: Record<string, any> = { project };
+    const evidence: Record<string, any> = { project: required("TAXI_E2E_PROJECT") };
     try {
         const alice = live.actors.sender;
         const bob = live.actors.receiverSats;
@@ -45,16 +52,18 @@ liveScenario("covenant-executor-renewal-claim", async () => {
             walletBalance(bob, assetId),
             walletBalance(live.actors.operator, assetId),
         ]);
+        const aliceCoin = await settleOnShortTree(
+            live,
+            await sizedSender(live, true),
+            evidence,
+            SHORT_TREE,
+        );
+        expect(aliceCoin.assets, "the short-tree settlement kept the asset").toEqual([
+            { assetId, amount: 100n },
+        ]);
         const locked = await lock(
             live,
-            await quoteFor(
-                live,
-                "receiverSats",
-                await sizedSender(live, true),
-                true,
-                false,
-                "recycle",
-            ),
+            await quoteFor(live, "receiverSats", aliceCoin, true, false, "recycle"),
         );
         const id = locked.quote.transferId;
         const outpoint = locked.lockup.outpoint;
@@ -84,36 +93,51 @@ liveScenario("covenant-executor-renewal-claim", async () => {
             live.config,
         );
         const covenantCoin = (await live.indexer.getVtxos({ outpoints: [outpoint] })).vtxos[0]!;
+        const covenant = lifeOf(covenantCoin);
+        evidence.covenant = covenant;
+        expect(covenant.expiresAt).toBe(evidence.senderCoin.expiresAt);
+        // Expiry follows chain time, which lags the wall clock while nothing is mined.
+        expect(
+            covenant.expiresAt - covenant.createdAt,
+            "the covenant's batch expires too soon for the Executor to renew it",
+        ).toBeGreaterThanOrEqual(MIN_COVENANT_LIFE);
 
-        // The Taxi delegates on its next sweep; a reserve above the coin's life renews it at once.
         const moved = await poll(
             "the Executor renews the covenant and the watcher adopts its successor",
             () => live.client.status(id),
             (s) => s.state === "locked" && s.outpoint?.txid !== outpoint.txid,
             600_000,
         );
+        const successorOutpoint = moved.outpoint!;
         const row = (await admin("advances")).advances.find((a: { id: string }) => a.id === id);
-        const view = await executor(
-            `/v1/delegation?address=${encodeURIComponent(row.covenantAddress)}`,
-        );
-        evidence.delegation = view;
-        const renewedBy = (view.body?.coins ?? []).find(
-            (coin: { outpoint: string }) => coin.outpoint === `${outpoint.txid}:${outpoint.vout}`,
-        );
-        expect(renewedBy, "the Executor's delegation renewed the lockup coin").toMatchObject({
-            status: "spent",
-            spentBy: expect.stringMatching(/^[0-9a-f]{64}$/),
-        });
-        // Stopped before the claim: at this reserve it would renew every successor too.
-        spawnSync("docker", ["stop", "--time", "5", `${project}-executor`]);
+        const delegation = () =>
+            executor(`/v1/delegation?address=${encodeURIComponent(row.covenantAddress)}`);
+        const coinOf = (view: { body: any }, at: { txid: string; vout: number }) =>
+            (view.body?.coins ?? []).find(
+                (coin: { outpoint: string }) => coin.outpoint === `${at.txid}:${at.vout}`,
+            );
+        evidence.delegation = await delegation();
+        expect(
+            coinOf(evidence.delegation, outpoint),
+            "the Executor's delegation renewed the lockup coin",
+        ).toMatchObject({ status: "spent", spentBy: expect.stringMatching(/^[0-9a-f]{64}$/) });
+
+        // The reserve holds the two-day successor back; a second renewal would hold Bob's claim.
+        await sleep(FRESH_WAIT_MS);
+        evidence.delegationAfterFreshWait = await delegation();
+        expect(
+            coinOf(evidence.delegationAfterFreshWait, successorOutpoint),
+            "the Executor must leave the fresh successor alone",
+        ).toMatchObject({ status: "present" });
+        const current = await live.client.status(id);
+        expect(current.outpoint).toEqual(successorOutpoint);
         const keeper = await keeperLog(id);
         evidence.keeper = keeper;
         expect(keeper.renewed, "the Taxi's keeper must not be the renewer").toEqual([]);
 
-        const current = await live.client.status(id);
-        const successor = (await live.indexer.getVtxos({ outpoints: [current.outpoint!] }))
+        const successor = (await live.indexer.getVtxos({ outpoints: [successorOutpoint] }))
             .vtxos[0]!;
-        evidence.successor = { first: moved.outpoint, current: current.outpoint, coin: successor };
+        evidence.successor = { outpoint: successorOutpoint, coin: successor };
         expect(successor.script).toBe(covenantCoin.script);
         expect(BigInt(successor.value)).toBe(lockupSats(locked.verified.params));
         expect(successor.assets).toEqual([{ assetId, amount: 100n }]);

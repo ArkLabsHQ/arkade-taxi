@@ -18,11 +18,13 @@ import {
     type ExtendedVirtualCoin,
     type Identity,
     type SingleKey,
+    type VirtualCoin,
     type Wallet,
 } from "@arkade-os/sdk";
 import { TaxiClient, verifyQuote, type VerifyQuoteArgs } from "@arkade-taxi/client";
 import { hexToBytes, type FundingInputValue } from "@arkade-taxi/protocol";
 import { base64, hex } from "@scure/base";
+import { settleWithin } from "../scripts/e2e-settle.mjs";
 import { createActorWallets, disposeActorWallets, expiryOf } from "../scripts/e2e-wallets.mjs";
 import { captureOwnedTaxiLogs, routeProviderFetch, taxiLogArgs } from "../scripts/lib/harness.mjs";
 import { preEffectRequest, submitWithReadiness, type AdmissionWindow } from "./admission";
@@ -469,6 +471,108 @@ export async function sizedSender(live: Live, withAsset = false) {
         },
         (coins) => coins.length === 1,
     ).then((coins) => coins[0] as ExtendedVirtualCoin);
+}
+
+export const SDK_REGTEST_FLOOR = 6000n;
+
+const treeExpiry = async (update?: string): Promise<string> => {
+    const response = await fetch(
+        `${required("TAXI_E2E_ARKD_ADMIN_URL")}/v1/admin/settings`,
+        update === undefined
+            ? undefined
+            : {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ settings: { vtxoTreeExpiry: update } }),
+              },
+    );
+    const body = await response.json().catch(() => null);
+    if (!response.ok)
+        throw new Error(`arkd settings: HTTP ${response.status} ${JSON.stringify(body)}`);
+    return update ?? String(body?.settings?.vtxoTreeExpiry ?? body?.settings?.vtxo_tree_expiry);
+};
+
+export const lifeOf = (coin: VirtualCoin) => {
+    const createdAt = BigInt(Math.floor(coin.createdAt.getTime() / 1000));
+    const expiresAt = BigInt(coin.expiresAt!.getTime() / 1000);
+    // renewalDue's own arithmetic: due once the expiry is half the coin's life away.
+    return { createdAt, expiresAt, dueAt: expiresAt - (expiresAt - createdAt) / 2n };
+};
+
+export async function settleOnShortTree(
+    live: Live,
+    coin: ExtendedVirtualCoin,
+    evidence: Record<string, any>,
+    tree: string,
+) {
+    const original = await treeExpiry();
+    expect(original).toMatch(/^\d+$/);
+    const seed = JSON.parse(readFileSync(required("TAXI_E2E_SECRET_FILE"), "utf8")).sender;
+    const attempts: Record<string, unknown>[] = [];
+    evidence.shortBatches = attempts;
+    let short: Record<string, any> | undefined;
+    let minted: ExtendedVirtualCoin | undefined;
+    try {
+        await treeExpiry(tree);
+        expect(await treeExpiry()).toBe(tree);
+        // Created on the short tree: a wallet pins any tree arkd advertises when it is made.
+        short = await createActorWallets(
+            { sender: seed },
+            {
+                arkdUrl: required("TAXI_E2E_ARKD_URL"),
+                esploraUrl: required("ARKADE_ESPLORA_URL"),
+                minBatchExpirySeconds: 512n,
+            },
+        );
+        const { wallet } = short!.sender;
+        const address = await wallet.getAddress();
+        let input: ExtendedVirtualCoin = (await poll(
+            "the short-tree wallet sees the sender coin",
+            async () =>
+                (await wallet.getSpendableVtxos()).find(
+                    (c: ExtendedVirtualCoin) => c.txid === coin.txid && c.vout === coin.vout,
+                ),
+            (found) => found !== undefined,
+        ))!;
+        // arkd fixes a round's tree when its registration opens, so a settlement can land in a
+        // round opened before the switch; the round after that settlement cannot have been.
+        for (let attempt = 1; attempt <= 3 && !minted; attempt++) {
+            const commitment: string = await settleWithin(
+                wallet,
+                { inputs: [input], outputs: [{ address, amount: BigInt(coin.value) }] },
+                120_000,
+                `short-tree attempt ${attempt}`,
+            );
+            const next: ExtendedVirtualCoin = (await poll(
+                `the coin settlement ${commitment} minted`,
+                async () =>
+                    (await wallet.getSpendableVtxos()).find((c: ExtendedVirtualCoin) =>
+                        c.commitmentTxIds?.includes(commitment),
+                    ),
+                (found) => found?.expiresAt !== undefined,
+            ))!;
+            const life = lifeOf(next);
+            attempts.push({ commitment, txid: next.txid, vout: next.vout, ...life });
+            if (life.expiresAt - life.createdAt < SDK_REGTEST_FLOOR) minted = next;
+            else input = next;
+        }
+    } finally {
+        await treeExpiry(original);
+        if (short) await disposeActorWallets(short);
+    }
+    evidence.tree = { original, short: tree, restored: await treeExpiry() };
+    expect(evidence.tree.restored).toBe(original);
+    expect(minted, "no settlement minted on the short tree; see shortBatches").toBeDefined();
+    const own = (await poll(
+        "the sender's own wallet sees the short-tree coin",
+        async () =>
+            (await live.actors.sender.wallet.getSpendableVtxos({ withRecoverable: false })).find(
+                (c) => c.txid === minted!.txid && c.vout === minted!.vout,
+            ),
+        (found) => found !== undefined,
+    ))!;
+    evidence.senderCoin = { txid: own.txid, vout: own.vout, ...lifeOf(own) };
+    return own;
 }
 
 export async function quoteFor(
