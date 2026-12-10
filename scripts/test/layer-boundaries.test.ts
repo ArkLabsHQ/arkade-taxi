@@ -10,13 +10,7 @@ const ALLOWED: Record<string, (spec: string, typeOnly: boolean) => boolean> = {
     db: (spec) =>
         ["@arkade-taxi/core", "better-sqlite3"].includes(spec) || spec.startsWith("node:"),
 };
-const HANDLE_NAMES = [
-    "Database",
-    "assertNativeAccess",
-    "withSdkAccess",
-    "migrate",
-    "openDatabase",
-];
+const HANDLE_NAMES = ["Database", "assertNativeAccess", "withSdkAccess", "migrate", "openDatabase"];
 const AMBIENT =
     /\b(Date\.now|new Date\(|process\.|fetch\(|setTimeout|setInterval|Math\.random|console\.|crypto\.)/;
 const SQL =
