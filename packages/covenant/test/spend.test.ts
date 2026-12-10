@@ -15,7 +15,6 @@ const key = (fill: number) => schnorr.getPublicKey(new Uint8Array(32).fill(fill)
 const covenant = () =>
     new DustCovenantScript({
         serverKey: key(4),
-        emulatorKey: key(5),
         params: {
             receiverKey: key(1),
             senderKey: key(2),
@@ -44,6 +43,8 @@ describe("covenant spend leaves", () => {
             expect(input.tapTree).toEqual(script.encode());
             expect(input.tapLeafScript).toEqual(script.findLeaf(hex.encode(script.scripts[leaf])));
             expect(scriptFromTapLeafScript(input.tapLeafScript)).toEqual(script.scripts[leaf]);
+            expect(input.operatorKeyTweaks).toHaveLength(4);
+            expect(input.operatorKeyTweaks).toEqual(script.operatorKeyTweaks(leaf));
         },
     );
 
@@ -78,12 +79,12 @@ describe("covenant spend leaves", () => {
             ),
         );
 
-        expect(recycle.params.pubkeys).toHaveLength(2);
-        expect(purchase.params.pubkeys).toHaveLength(2);
-        expect(refund.params.pubkeys).toHaveLength(3);
-        expect(refund.params.pubkeys).toContainEqual(script.options.params.senderKey);
+        expect(recycle.params.pubkeys).toHaveLength(1);
+        expect(purchase.params.pubkeys).toHaveLength(1);
+        expect(refund.params.pubkeys).toHaveLength(2);
+        expect(refund.params.pubkeys[0]).toEqual(script.options.params.senderKey);
         expect(recovery.params.absoluteTimelock).toBe(1_800_000_000n);
-        expect(recovery.params.pubkeys).toHaveLength(2);
+        expect(recovery.params.pubkeys).toHaveLength(1);
     });
 
     // Renew is spent through the tunnel, not here, so this helper stops at Exit.
@@ -141,13 +142,12 @@ describe("covenant spend leaves", () => {
     });
 });
 
-// The disabled slot keeps a valid control proof, so the refusal must come from
-// the mode rather than the tree lookup failing.
+// The forbidden leaf stays in the tree with a valid control proof; its script
+// refuses the spend, and the helper refuses it before anything is signed.
 describe("covenant spend modes", () => {
     const withMode = (claimMode: "recycle" | "purchase") =>
         new DustCovenantScript({
             serverKey: key(4),
-            emulatorKey: key(5),
             params: {
                 receiverKey: key(1),
                 senderKey: key(2),

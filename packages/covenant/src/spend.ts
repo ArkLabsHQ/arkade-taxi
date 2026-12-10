@@ -12,7 +12,17 @@ export interface CovenantSpendInput {
     tapTree: Uint8Array;
     tapLeafScript: TapLeafScript;
     assetPacket?: Uint8Array;
+    /** The input's `arkadetweak` field: arkd recognizes a tweaked key only by a script it was shown. */
+    operatorKeyTweaks?: Uint8Array[];
 }
+
+const SPENDABLE = new Set([
+    Leaf.Recycle,
+    Leaf.Purchase,
+    Leaf.RefundSender,
+    Leaf.Recovery,
+    Leaf.Exit,
+]);
 
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean =>
     a.length === b.length && a.every((value, index) => value === b[index]);
@@ -61,10 +71,8 @@ export function covenantSpendInput(
         throw new Error("covenant spend: invalid vout");
     if (typeof value !== "bigint" || value <= 0n)
         throw new Error("covenant spend: value must be a positive bigint");
-    if (!Number.isInteger(leaf) || leaf < Leaf.Recycle || leaf > Leaf.Exit)
-        throw new Error("covenant spend: invalid leaf");
-    // The slot still parses so the merkle proof is valid; the mode is enforced
-    // here, not by the tree shape.
+    if (!SPENDABLE.has(leaf)) throw new Error("covenant spend: invalid leaf");
+    // The script refuses it too; this fails before anything is signed.
     if (claimLeafDisabled(script.options.params, leaf))
         throw new Error("covenant spend: claim leaf is disabled by the covenant mode");
     const selected = script.findLeaf(hex.encode(script.scripts[leaf]));
@@ -84,5 +92,6 @@ export function covenantSpendInput(
         ...(assetPacket === undefined
             ? {}
             : { assetPacket: canonicalAssetPacket(assetPacket, outpoint.vout) }),
+        operatorKeyTweaks: script.operatorKeyTweaks(leaf).map((hash) => Uint8Array.from(hash)),
     };
 }

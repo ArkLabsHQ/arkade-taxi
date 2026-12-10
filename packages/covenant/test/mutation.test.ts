@@ -21,7 +21,7 @@ const params: DustCovenantParams = {
 
 const ops = (name: string) =>
     arkade.ArkadeScript.decode(
-        compileDustCovenant(params, key(4), key(5)).functionByName(name)!.arkadeScript!,
+        compileDustCovenant(params, key(4)).functionByName(name)!.arkadeScript!,
     );
 
 /**
@@ -63,7 +63,7 @@ describe("input count guard", () => {
         const i = o.indexOf("INSPECTNUMINPUTS");
         expect(i).toBeGreaterThanOrEqual(0);
         expect(o[i + 1]).toBe(2);
-        expect(o[i + 2]).toBe("EQUALVERIFY");
+        expect(o[i + 2]).toBe("NUMEQUALVERIFY");
     });
 
     it.each(["purchase", "reclaimWhole"])("leaves %s unpinned", (name) => {

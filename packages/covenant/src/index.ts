@@ -12,10 +12,14 @@ export {
     type RelativeTimelock,
 } from "./params";
 export { payoutPkScript } from "./pin";
-export { compileDustCovenant, dustCovenantArgs, DUST_COVENANT_ARTIFACT } from "./artifact";
+export {
+    compileDustCovenant,
+    dustCovenantArgs,
+    dustCovenantProgram,
+    DUST_COVENANT_ARTIFACT,
+} from "./artifact";
 export {
     claimLeafDisabled,
-    DISABLED_CLAIM_SCRIPT,
     DustCovenantScript,
     Leaf,
     type CovenantScripts,
