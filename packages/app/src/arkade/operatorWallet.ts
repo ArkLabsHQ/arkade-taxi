@@ -293,7 +293,7 @@ export function createOperatorRuntime(
                 network: verified.info?.network ?? null,
                 identityOk: verified.providerIdentityOk,
                 serverPubkey: bytesToHex(config.serverPubkey),
-                emulatorPubkey: bytesToHex(config.emulatorPubkey),
+                version: verified.info?.version ?? null,
             },
             inventory: {
                 usableSats: 0n,

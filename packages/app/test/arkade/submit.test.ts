@@ -150,7 +150,6 @@ describe("persisted-fact submission validation", () => {
         request.covenantAddress = new DustCovenantScript({
             params: request.params,
             serverKey: config().serverPubkey,
-            emulatorKey: config().emulatorPubkey,
             vtxoMinAmount: config().vtxoMinAmount,
         })
             .address(config().addressHrp, config().serverPubkey)
@@ -195,7 +194,6 @@ describe("persisted-fact submission validation", () => {
         const quoted = new DustCovenantScript({
             params: request.params,
             serverKey: config().serverPubkey,
-            emulatorKey: config().emulatorPubkey,
             vtxoMinAmount: config().vtxoMinAmount,
         });
         request.covenantAddress = quoted.address(config().addressHrp, serverKey).encode();
@@ -223,7 +221,6 @@ describe("persisted-fact submission validation", () => {
         request.covenantAddress = new DustCovenantScript({
             params: request.params,
             serverKey: cfg.serverPubkey,
-            emulatorKey: cfg.emulatorPubkey,
             vtxoMinAmount: cfg.vtxoMinAmount,
         })
             .address(cfg.addressHrp, cfg.serverPubkey)
@@ -322,7 +319,6 @@ describe("persisted-fact submission validation", () => {
             request.covenantAddress = new DustCovenantScript({
                 params: request.params,
                 serverKey: config().serverPubkey,
-                emulatorKey: config().emulatorPubkey,
                 vtxoMinAmount: config().vtxoMinAmount,
             })
                 .address(config().addressHrp, config().serverPubkey)

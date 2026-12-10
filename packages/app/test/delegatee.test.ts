@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
+import { arkade, timelockToSequence } from "@arkade-os/sdk";
 import { DustCovenantScript } from "@arkade-taxi/covenant";
 import { covenantParamsOf } from "@arkade-taxi/core";
 import { bytesToHex } from "@arkade-taxi/protocol";
@@ -18,7 +19,6 @@ import {
 import {
     advance,
     config,
-    emulatorKey,
     NOW,
     operatorKey,
     receiverKey,
@@ -41,7 +41,6 @@ const covenant = new DustCovenantScript({
         claimMode: "recycle",
     },
     serverKey,
-    emulatorKey,
     vtxoMinAmount: 330n,
 });
 const covenantAddress = covenant.address("ark", serverKey).encode();
@@ -57,9 +56,9 @@ const grpcError = (status: number, code: number, message: string) =>
 const notFound = () => grpcError(404, 5, "template not found");
 
 const fixture = (name: string): Buffer =>
-    readFileSync(new URL(`./fixtures/executor-v0.0.5/${name}`, import.meta.url));
-// Computed by executor v0.0.5 `template.Decode`, which also wrote the canonical fixture.
-const RENEW_TEMPLATE_ID = "6eb1a0333929e447ad37b927df3c8ea5073ec82da1186e6b45ef9dcf6e070673";
+    readFileSync(new URL(`./fixtures/executor-v0.0.7/${name}`, import.meta.url));
+// The id executor v0.0.7 stored the document under, on a native arkd 0.9.27 stack.
+const RENEW_TEMPLATE_ID = "896afb74cd4b62bcb27eb77f3f60d0940cd452c2bce90aeb86a695253c8a8a1c";
 
 type Schema = { properties: Record<string, { $ref?: string }> };
 type Operation = {
@@ -77,11 +76,11 @@ const route = (pathname: string): string =>
         new RegExp(`^${path.replace(/\{\w+\}/g, "[^/]+")}$`).test(pathname),
     ) ?? pathname;
 
-describe("executor v0.0.5 fixtures", () => {
+describe("executor v0.0.7 fixtures", () => {
     it("holds the service spec exactly as tagged", () => {
         const bytes = fixture("service.openapi.json");
         const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes);
-        expect(blob.digest("hex")).toBe("d7e447bd929a951ffc9c2787f1d71c5fcad5f32d");
+        expect(blob.digest("hex")).toBe("d296f85bf98a731009d5ced6e05ab3b36a335528");
     });
 
     it("records the template id as the hash of the document's canonical form", () => {
@@ -96,7 +95,7 @@ describe("executor v0.0.5 fixtures", () => {
         expect(renewalTemplate()).toBe(fixture("renew.template.json").toString());
     });
 
-    it("derives the id v0.0.5 stores that document under", () => {
+    it("derives the id v0.0.7 stores that document under", () => {
         expect(renewalTemplateId()).toBe(RENEW_TEMPLATE_ID);
     });
 
@@ -193,11 +192,24 @@ describe("delegatee registration", () => {
         ).resolves.toBeUndefined();
     });
 
-    it("sends the window as a minimal number and the covenant's whole tree", () => {
+    it("sends the window and every constructor input, ints minimal and keys 33 bytes", () => {
+        const p = covenant.options.params;
         // 259200 = 0x03f480 little-endian; the top byte's high bit is clear, so no pad.
         expect(renewalVariables(covenant, 259_200n)).toEqual({
             renewal_window: "80f403",
-            tree: bytesToHex(covenant.encode()),
+            receiver_key: `02${bytesToHex(p.receiverKey)}`,
+            sender_key: `02${bytesToHex(p.senderKey)}`,
+            taxi_payout_key: `02${bytesToHex(p.operatorKey)}`,
+            taxi_exit_key: `02${bytesToHex(p.operatorSignerKey)}`,
+            operator_sats: "4a01",
+            loan: "4a01",
+            locktime: "00d2496b",
+            exit_delay: bytesToHex(arkade.BigNum.encode(BigInt(timelockToSequence(p.exitDelay)))),
+            claim_mode: "01",
+            has_asset: "",
+            asset_txid: "00".repeat(32),
+            asset_gidx: "",
+            asset_fare: "",
         });
     });
 
@@ -309,7 +321,6 @@ describe("per-covenant delegation", () => {
         expect(renew(advance())).toBeUndefined();
         const tree = new DustCovenantScript({
             serverKey,
-            emulatorKey,
             vtxoMinAmount: VTXO_MIN,
             params: covenantParamsOf(advance()),
         });

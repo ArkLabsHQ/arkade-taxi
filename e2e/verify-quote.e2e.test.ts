@@ -108,18 +108,12 @@ liveScenario("verify-quote-rejects-tampered-params", async () => {
                 expect.objectContaining({ code }),
             );
         }
-        for (const field of ["serverKey", "emulatorKey"] as const) {
-            expect(() =>
-                verifyQuote({
-                    ...offered.args,
-                    info: { ...live.info, [field]: offered.quote.params.senderKey },
-                }),
-            ).toThrowError(
-                expect.objectContaining({
-                    code: field === "serverKey" ? Code.ServerKey : Code.EmulatorKey,
-                }),
-            );
-        }
+        expect(() =>
+            verifyQuote({
+                ...offered.args,
+                info: { ...live.info, serverKey: offered.quote.params.senderKey },
+            }),
+        ).toThrowError(expect.objectContaining({ code: Code.ServerKey }));
         for (const mutate of [
             (q: QuoteResponse) => {
                 q.unsignedLockupTx = "cHNidP8BAA==";

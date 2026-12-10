@@ -81,7 +81,7 @@ export function receiverPaidFill(
         wantAsset: asset.AssetId.fromString(WANTED_SWAP_ID),
         makerPkScript: covenant.pkScript,
         makerPublicKey: makerKey,
-        emulatorPubkey: cfg.emulatorPubkey,
+        emulatorPubkey: cfg.serverPubkey,
     };
     const offerScript = offerVtxoScript(offer, cfg.serverPubkey);
     const offerHex = hex.encode(encodeOffer({ ...offer, swapPkScript: offerScript.pkScript }));

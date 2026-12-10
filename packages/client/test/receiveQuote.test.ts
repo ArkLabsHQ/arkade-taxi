@@ -14,7 +14,6 @@ import { hex } from "@scure/base";
 import { TaxiClient } from "../src/client";
 import { verifyReceiveQuote } from "../src/receiveQuote";
 import {
-    emulatorKey,
     fundingInputs,
     HRP,
     senderTree,
@@ -46,7 +45,6 @@ const params = {
 };
 const address = new DustCovenantScript({
     serverKey,
-    emulatorKey,
     params,
     vtxoMinAmount: 1n,
 })
@@ -74,9 +72,7 @@ const info = (): InfoResponse => ({
     protocolVersion: PROTOCOL_VERSION,
     operatorKey: bytesToHex(operatorKey),
     serverKey: bytesToHex(serverKey),
-    emulatorKey: bytesToHex(emulatorKey),
     arkdUrl: "https://arkd.example",
-    emulatorUrl: "https://emulator.example",
     dust: "330",
     vtxoMinAmount: "1",
     assetRules: [
@@ -106,7 +102,6 @@ const args = () => ({
         minInputExpiryFloor: { kind: "height" as const, value: 850_000n },
     },
     trustedServerKey: serverKey,
-    trustedEmulatorKey: emulatorKey,
     dust: 330n,
     vtxoMinAmount: 1n,
     hrp: HRP,
@@ -166,7 +161,6 @@ const receiverPaidArgs = (
     };
     const covenantAddress = new DustCovenantScript({
         serverKey,
-        emulatorKey,
         params: quoteParams,
         vtxoMinAmount: 1n,
     })
@@ -220,7 +214,6 @@ describe("verifyReceiveQuote", () => {
                 recoveryLocktime: { kind: "time", value: deadline.toString() },
                 covenantAddress: new DustCovenantScript({
                     serverKey,
-                    emulatorKey,
                     params: { ...params, topup: 330n, locktime: deadline },
                     vtxoMinAmount: 1n,
                 })
@@ -259,7 +252,6 @@ describe("verifyReceiveQuote", () => {
         const changed = { ...params, locktime: DEADLINE + 10_000n };
         const covenantAddress = new DustCovenantScript({
             serverKey,
-            emulatorKey,
             params: changed,
             vtxoMinAmount: 1n,
         })
@@ -463,7 +455,6 @@ describe("TaxiClient receive quotes", () => {
                 fundingExpiry: { kind: "height", value: 850_000n },
                 payer: "receiver",
                 trustedServerKey: serverKey,
-                trustedEmulatorKey: emulatorKey,
                 dust: 330n,
                 vtxoMinAmount: 1n,
                 hrp: HRP,
@@ -545,7 +536,6 @@ describe("TaxiClient receive quotes", () => {
                 fareId: "receive",
                 fundingExpiry: { kind: "height", value: 850_000n },
                 trustedServerKey: serverKey,
-                trustedEmulatorKey: emulatorKey,
                 dust: 330n,
                 vtxoMinAmount: 1n,
                 hrp: HRP,
@@ -592,7 +582,6 @@ describe("receive quotes from an operator on another protocol version", () => {
                 fareId: "receive",
                 fundingExpiry: { kind: "height", value: 850_000n },
                 trustedServerKey: serverKey,
-                trustedEmulatorKey: emulatorKey,
                 dust: 330n,
                 vtxoMinAmount: 1n,
                 hrp: HRP,

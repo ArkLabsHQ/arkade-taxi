@@ -41,7 +41,6 @@ export const directCounters = async () => {
     const snapshot = await control("events");
     return {
         submit: snapshot.submissionCounts.arkd as number,
-        emulator: snapshot.submissionCounts.emulator as number,
         finalize: snapshot.events.filter(
             (event: any) =>
                 event.target === "arkd" &&
@@ -147,7 +146,6 @@ export async function prepareDirectFill(options: { unrelatedCoin?: boolean } = {
                 fundingExpiry: { kind: "time", value: floor },
                 payer: "receiver",
                 trustedServerKey: hex.decode(live.info.serverKey),
-                trustedEmulatorKey: hex.decode(live.info.emulatorKey),
                 dust: BigInt(live.info.dust),
                 vtxoMinAmount: BigInt(live.info.vtxoMinAmount),
                 hrp: "tark",

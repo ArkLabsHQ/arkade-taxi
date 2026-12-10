@@ -90,20 +90,12 @@ vi.mock("@arkade-os/sdk", async (importOriginal) => {
                 };
             }
         },
-        RestEmulatorProvider: class {
-            constructor(readonly url: string) {}
-            async submitTx(arkTx: string, checkpointTxs: string[]) {
-                return { signedArkTx: arkTx, signedCheckpointTxs: checkpointTxs };
-            }
-        },
     };
     return { ...mocked, RestOperatorProvider: mocked.RestArkProvider };
 });
 
 const SERVER_SEED = new Uint8Array(32).fill(0x59);
 const SERVER_KEY = schnorr.getPublicKey(SERVER_SEED);
-const EMULATOR_SEED = new Uint8Array(32).fill(0x5a);
-const EMULATOR_KEY = schnorr.getPublicKey(EMULATOR_SEED);
 const CHECKPOINT = hex.encode(
     CSVMultisigTapscript.encode({
         timelock: { type: "blocks", value: BigInt(10) },
@@ -134,7 +126,7 @@ const planOffer: Omit<Offer, "swapPkScript"> = {
     wantAsset: asset.AssetId.fromString(WANT_ASSET),
     makerPkScript: hex.decode(MAKER_PK_SCRIPT),
     makerPublicKey: hex.decode(MAKER_KEY),
-    emulatorPubkey: EMULATOR_KEY,
+    emulatorPubkey: SERVER_KEY,
 };
 const planScript = offerVtxoScript(planOffer, SERVER_KEY);
 const planOfferHex = hex.encode(encodeOffer({ ...planOffer, swapPkScript: planScript.pkScript }));
@@ -294,11 +286,12 @@ const providerTweakPriv = (arkTx: string): Uint8Array => {
         .getEmulatorPacket()
         ?.entries.find((e) => e.vin === 0);
     if (!entry) throw new Error("fixture has no provider script");
+    const { n } = secp256k1.Point.CURVE();
+    const seed = bytesToNumberBE(SERVER_SEED);
+    // The tweak lifts the x-only key to even Y, and this seed's key is odd.
+    const even = (secp256k1.Point.BASE.multiply(seed).y & 1n) === 0n ? seed : n - seed;
     const tweak = bytesToNumberBE(arkade.arkadeScriptHash(entry.script));
-    return numberToBytesBE(
-        (bytesToNumberBE(EMULATOR_SEED) + tweak) % secp256k1.Point.CURVE().n,
-        32,
-    );
+    return numberToBytesBE((even + tweak) % n, 32);
 };
 
 const batchIdentity = (priv: Uint8Array) => {
@@ -331,17 +324,14 @@ const wrapIdentity = (
     } as Identity;
 };
 
-const pins = {
-    emulatorXOnly: hex.encode(EMULATOR_KEY),
-    serverXOnly: hex.encode(SERVER_KEY),
-};
+const pins = { serverXOnly: hex.encode(SERVER_KEY) };
 
 const ownerKeys = {
     solver: [hex.encode(solverKey)],
     sponsor: [hex.encode(taxiKey)],
 };
 
-const honestEmulator = () => ({
+const honestOperator = () => ({
     submitTx: async (arkTx: string, checkpointTxs: string[]) => {
         const ark = Transaction.fromPSBT(base64.decode(arkTx));
         const co = await SingleKey.fromPrivateKey(SERVER_SEED).sign(ark);
@@ -1107,14 +1097,14 @@ describe("prepareJointSubmission", () => {
 });
 
 describe("submitJointFill", () => {
-    it("submits through the emulator and verifies the operator co-signature", async () => {
+    it("submits through the operator and verifies its co-signature", async () => {
         const expected = await trustedGraph();
         const complete = await signBoth(expected);
         const prepared = prepareJointSubmission({ expected, partial: complete, ownerKeys });
         const outcome = await submitJointFill({
             expected,
             prepared,
-            provider: honestEmulator(),
+            provider: honestOperator(),
             pins,
             ownerKeys,
         });
@@ -1127,22 +1117,14 @@ describe("submitJointFill", () => {
         expect(outcome.signedCheckpointTxs).toHaveLength(3);
     });
 
-    it("accepts the tweak-derived emulator co-signature on the provider input", async () => {
+    it("accepts the tweak-derived operator co-signature on the provider input", async () => {
         const expected = await trustedGraph();
-        const entry = Extension.fromTx(arkOf(expected))
-            .getEmulatorPacket()
-            ?.entries.find((e) => e.vin === 0);
-        if (!entry) throw new Error("fixture has no provider script");
-        const tweak = bytesToNumberBE(arkade.arkadeScriptHash(entry.script));
-        const n = secp256k1.Point.CURVE().n;
-        const tweakedPriv = numberToBytesBE((bytesToNumberBE(EMULATOR_SEED) + tweak) % n, 32);
+        const tweakedPriv = providerTweakPriv(expected.arkTx);
         const tweakedHex = hex.encode(schnorr.getPublicKey(tweakedPriv));
-        expect(providerCosignerKey({ expected, emulatorXOnly: hex.encode(EMULATOR_KEY) })).toBe(
-            tweakedHex,
-        );
+        expect(providerCosignerKey({ expected, serverXOnly: pins.serverXOnly })).toBe(tweakedHex);
         const leaf = tapLeavesOfInput(arkOf(expected), 0)[0];
         expect(hex.encode(leaf.script)).toContain(tweakedHex);
-        const tweakedEmulator = {
+        const tweakedOperator = {
             submitTx: async (arkTx: string, cps: string[]) => {
                 const tx = Transaction.fromPSBT(base64.decode(arkTx));
                 const co = await SingleKey.fromPrivateKey(tweakedPriv).sign(tx, [0]);
@@ -1164,7 +1146,7 @@ describe("submitJointFill", () => {
         const outcome = await submitJointFill({
             expected,
             prepared,
-            provider: tweakedEmulator,
+            provider: tweakedOperator,
             pins,
             ownerKeys,
         });
@@ -1204,7 +1186,7 @@ describe("submitJointFill", () => {
         });
         const silentCp = {
             submitTx: async (arkTx: string, cps: string[]) => {
-                const out = await honestEmulator().submitTx(arkTx, cps);
+                const out = await honestOperator().submitTx(arkTx, cps);
                 const cp0 = Transaction.fromPSBT(base64.decode(out.signedCheckpointTxs[0]));
                 cp0.updateInput(0, { tapScriptSig: undefined });
                 const stripped = [...out.signedCheckpointTxs];
@@ -1217,7 +1199,7 @@ describe("submitJointFill", () => {
             expect.unreachable();
         } catch (e) {
             expect(e).toBeInstanceOf(JointSubmissionAmbiguousError);
-            expect(String((e as Error).cause)).toMatch(/carries no server or emulator signature/);
+            expect(String((e as Error).cause)).toMatch(/carries no server or provider signature/);
         }
     });
 
@@ -1400,7 +1382,7 @@ describe("submitJointFill", () => {
         const outcome = submitJointFill({
             expected,
             prepared,
-            provider: honestEmulator(),
+            provider: honestOperator(),
             pins,
             ownerKeys,
         });
@@ -1416,7 +1398,7 @@ describe("providerCosignerKey", () => {
         const tampered = { ...structuredClone(expected), graphId: "00".repeat(32) };
         expect(verifyOfferFillPlan(tampered)).toBe(false);
         expect(() =>
-            providerCosignerKey({ expected: tampered, emulatorXOnly: pins.emulatorXOnly }),
+            providerCosignerKey({ expected: tampered, serverXOnly: pins.serverXOnly }),
         ).toThrow(/fails integrity/);
     });
 });
@@ -1453,13 +1435,11 @@ describe("providerCosignerKeys", () => {
         const expected = await trustedGraph();
         const keys = providerCosignerKeys({
             expected,
-            emulatorXOnly: pins.emulatorXOnly,
+            serverXOnly: pins.serverXOnly,
             template: OFFER_FILL_TEMPLATE,
         });
         expect([...keys.keys()]).toEqual([0]);
-        expect(keys.get(0)).toBe(
-            providerCosignerKey({ expected, emulatorXOnly: pins.emulatorXOnly }),
-        );
+        expect(keys.get(0)).toBe(providerCosignerKey({ expected, serverXOnly: pins.serverXOnly }));
     });
 
     // The arkd route's case, and the reason the generic rail asks for the map:
@@ -1471,12 +1451,12 @@ describe("providerCosignerKeys", () => {
         expect(
             providerCosignerKeys({
                 expected: ungated,
-                emulatorXOnly: pins.emulatorXOnly,
+                serverXOnly: pins.serverXOnly,
                 template: OFFER_FILL_TEMPLATE,
             }).size,
         ).toBe(0);
         expect(() =>
-            providerCosignerKey({ expected: ungated, emulatorXOnly: pins.emulatorXOnly }),
+            providerCosignerKey({ expected: ungated, serverXOnly: pins.serverXOnly }),
         ).toThrow(/names no provider-signed input/);
     });
 
@@ -1486,7 +1466,7 @@ describe("providerCosignerKeys", () => {
         expect(() =>
             providerCosignerKeys({
                 expected: owned,
-                emulatorXOnly: pins.emulatorXOnly,
+                serverXOnly: pins.serverXOnly,
                 template: OFFER_FILL_TEMPLATE,
             }),
         ).toThrow(/gates input 0, which it owns/);
@@ -1499,7 +1479,7 @@ const txOf = (psbt: string) => Transaction.fromPSBT(base64.decode(psbt));
 const TAKER_SEED = new Uint8Array(32).fill(0x5c);
 const takerKey = schnorr.getPublicKey(TAKER_SEED);
 const GATE_SCRIPT = new Uint8Array([0x51]);
-const gateKey = arkade.computeArkadeScriptPublicKey(EMULATOR_KEY, GATE_SCRIPT);
+const gateKey = arkade.computeArkadeScriptPublicKey(SERVER_KEY, GATE_SCRIPT);
 
 const spendEdge = (leaf: Uint8Array, seed: number) => {
     const source = new VtxoScript([leaf]);
@@ -1568,12 +1548,12 @@ describe("a gated input the caller pre-signed", () => {
             partial: await signFillForTaxi({ expected, bindings }),
             ownerKeys: fillOwners,
         });
-    /** Submits through an honest emulator whose answer `mutate` then edits. */
+    /** Submits through an honest operator whose answer `mutate` then edits. */
     const submitCause = async (mutate: (ark: Transaction, checkpoint: Transaction) => void) => {
         const expected = await directedFill();
         const provider = {
             submitTx: async (arkTx: string, cps: string[]) => {
-                const out = await honestEmulator().submitTx(arkTx, cps);
+                const out = await honestOperator().submitTx(arkTx, cps);
                 const [ark, cp0] = [out.signedArkTx, out.signedCheckpointTxs[0]].map(txOf);
                 mutate(ark, cp0);
                 return {
@@ -1602,7 +1582,7 @@ describe("a gated input the caller pre-signed", () => {
         const outcome = await submitFillGraph({
             expected,
             prepared,
-            provider: honestEmulator(),
+            provider: honestOperator(),
             pins,
             ownerKeys: fillOwners,
         });
@@ -1648,7 +1628,7 @@ describe("a gated input the caller pre-signed", () => {
             /provider input 0 carries no server or provider signature/,
         );
         expect(await submitCause((_, cp) => replaceSigs(cp, onlyTaker))).toMatch(
-            /checkpoint 0 carries no server or emulator signature/,
+            /checkpoint 0 carries no server or provider signature/,
         );
     });
 

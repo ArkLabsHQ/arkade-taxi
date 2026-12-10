@@ -7,17 +7,20 @@ payment.
 
 ## `GET /v1/info`
 
-Returns the operator, Arkade Service and emulator public keys and endpoints,
-plus `dust`, `vtxoMinAmount`, `maxPerPaymentTopupSats`, `paused` and
+Returns `protocolVersion` (2; a client refuses any other), the operator's payout
+key `operatorKey`, the Arkade operator key `serverKey` and arkd's endpoint
+`arkdUrl`, plus `dust`, `vtxoMinAmount`, `maxPerPaymentTopupSats`, `paused` and
 `assetRules`: per asset, whether it is served, its fares in preference order,
 its claim mode and its own per-payment cap. A rule's `assetId` is `null` for
 sub-dust bitcoin, an asset id, or `"*"` for any asset without a rule of its
 own. An asset's own rule always wins over `"*"`, and `"*"` never covers
 bitcoin.
 
-The server and emulator keys are here because a client cannot re-derive the
-covenant address without them. **A client must check both against ones it
-already trusts** — see [Verification](#verification).
+`serverKey` is here because a client cannot re-derive the covenant address
+without it: every leaf but the exit names it, tweaked by that leaf's Arkade
+Script. **A client must check it against the one it already trusts** — see
+[Verification](#verification). The
+[naming map](architecture.md#naming) lists every name each key goes by.
 
 ## `POST /v1/transfers`
 
@@ -133,8 +136,13 @@ building a graph. `senderKey` replaces `makerPublicKey`.
 
 The caller builds the complete Arkade graph and signs its own inputs, including
 a provider-gated input whose spend leaf names one of its keys, such as the taker
-in a directed swap's `fulfill` leaf. Submit `operationId`, `quoteId`, base64
-`arkTx` and index-aligned `checkpoints`, `taxiInputIndexes`,
+in a directed swap's `fulfill` leaf. An input is provider-gated when the script
+packet names it, and its gate key is the Arkade operator key tweaked by that
+packet script. A gated leaf that names a separate co-signer key in place of that
+tweaked key is refused by construction. A directed swap's `fulfill` qualifies as
+`[taker, OP⊕fulfill]` (`asset-swap-directed-nonce-v2`) or, with the operator key
+as its co-signer, `[taker, OP, OP⊕fulfill]`. Submit `operationId`,
+`quoteId`, base64 `arkTx` and index-aligned `checkpoints`, `taxiInputIndexes`,
 `covenantOutputIndex`, decimal `assetUnits` and optional Unix `validUntil`.
 The Taxi validates its economics, binds the quote atomically,
 signs only its reserved inputs and submits. The response contains `fillId`,
@@ -152,9 +160,9 @@ The validator's contract is:
 8. V8: every output respects dust, asset-hosting floors and provider limits.
 9. V9: asset packets conserve units and consume none at Taxi inputs.
 10. V10: every indexed input is spendable and satisfies the quote's expiry floor.
-11. V11: Taxi inputs arrive unsigned. Every other input and its checkpoint arrive signed under SIGHASH_DEFAULT by each key its spend leaf names, other than the server's and, on a provider-gated input, its tweaked emulator key. A gated leaf must name both once, neither may have signed, and one naming no other key arrives unsigned.
+11. V11: Taxi inputs arrive unsigned. Every other input and its checkpoint arrive signed under SIGHASH_DEFAULT by each key its spend leaf names, other than the operator's plain key and, on a script-gated input, the operator's key tweaked by that input's packet script. A gated leaf must name that tweaked key exactly once, it must not have signed, and a leaf naming no other key arrives unsigned.
 12. V12: admission, policy, reservations, safety and deadlines are checked before binding and submission.
-13. V13: Taxi signs last, submits through the applicable provider and returns status only.
+13. V13: Taxi signs last, submits to the Arkade operator and returns status only.
 
 The caller verifies its own proceeds; the receiver verifies the incoming
 covenant before claiming. Swaps are built by the caller's swap integration.
@@ -211,11 +219,11 @@ that verification or the caller's payment authorization.
 
 ## No claim-spend or refund-submission endpoints
 
-Both are client-side by construction. Every leaf but the emergency exit is
-`Multisig[server, ⊕script]` — on those leaves the operator is a payout
-destination, never a signer — so a receiver claims with Arkade Service and
-emulator signatures alone, and a sender refunds with its own signature plus
-those two.
+Both are client-side by construction. Every leaf but the emergency exit names
+the Arkade operator key tweaked by its own script, `OP⊕f` — on those leaves the
+Taxi is a payout destination, never a signer — so a receiver claims with
+arkd's signature alone, and a sender refunds with its own signature plus arkd's.
+Both go to arkd: `submitTx`, then `finalizeTx`.
 
 The service validates the canonical spending transaction, signatures, covenant
 leaf, pinned outputs, assets and repayment before reconciling. Its own recovery
@@ -232,13 +240,13 @@ live deployment gate; Taxi does not implement an upstream forfeit mechanism.
 
 ## Emergency exit
 
-Leaf 4 is `CSV(exitDelay) + Multisig[sender, operatorSigner]` in the
+Leaf 5 is `CSV(exitDelay) + Multisig[sender, taxiExitKey]` in the
 [README's leaf table](../README.md#the-covenant). It is for emergencies only: it
-needs neither the Arkade Service nor the emulator.
+does not need arkd.
 
-- It is a 2-of-2 between `senderKey` and `operatorSignerKey`, the Taxi's own
-  signing key. That is not `operatorKey`, a payout destination nobody can sign
-  for.
+- It is a 2-of-2 between `senderKey` and `operatorSignerKey` (the artifact's
+  `taxiExitKey`), the Taxi's own signing key. That is not `operatorKey`
+  (`taxiPayoutKey`), a payout destination nobody can sign for.
 - `exitDelay` is relative to the unroll's confirmation. A value below 512 is
   blocks, otherwise seconds.
 - No output constraint is expressible on it, so it pays wherever both signers
@@ -266,9 +274,9 @@ exported by `@arkade-taxi/client`, builds it from arkd's `unilateralExitDelay`. 
 its number is larger.
 
 The address check alone is not sufficient. It is only meaningful once the client
-has pinned `serverKey` and `emulatorKey` against values it already trusts —
-otherwise an operator could name an emulator it controls and the derivation
-would agree with itself.
+has pinned `serverKey`, which every collaborative leaf is tweaked from, against
+the value it already trusts — otherwise an operator could name a signer it
+controls and the derivation would agree with itself.
 
 The client API is shaped to make skipping this awkward: submitting a lockup
 requires a value obtainable only from `verifyQuote`.
@@ -285,3 +293,8 @@ These come from the upstream covenant work and cost several iterations to find:
 - **`PrevArkTxField` must be set per input**, or `OP_INSPECTINPUTSCRIPTPUBKEY`
   cannot resolve the input it inspects — it reads the virtual-output prevout
   script path, not the generic one.
+- **A covenant spend reveals the other scripts.** arkd recognises a tweaked key
+  only by a script hash it has been shown, so each covenant input carries the
+  other four Arkade Scripts' hashes in its `arkadetweak` PSBT field. The script
+  packet (extension packet type `0x01`, the SDK's `EmulatorPacket`) names the
+  script arkd's signer runs.

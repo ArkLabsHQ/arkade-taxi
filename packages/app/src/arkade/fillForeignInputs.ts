@@ -42,7 +42,8 @@ export function assertForeignInput(args: {
     coin: VirtualCoin;
     serverKey: Uint8Array;
     serverUnroll: CSVMultisigTapscript.Type;
-    emulatorCosigner?: string;
+    /** The operator key a gated input's leaf names, tweaked by its packet script. */
+    gateKey?: string;
 }): void {
     const { arkTx, checkpoint, index, coin } = args;
     let spendLeaf: Uint8Array;
@@ -96,13 +97,13 @@ export function assertForeignInput(args: {
             hex.encode(key),
         );
         const server = hex.encode(args.serverKey);
-        const gate = args.emulatorCosigner;
+        const gate = args.gateKey;
         if (
             gate !== undefined &&
-            (new Set(keys).size !== keys.length || !keys.includes(server) || !keys.includes(gate))
+            (new Set(keys).size !== keys.length || keys.filter((key) => key === gate).length !== 1)
         )
-            throw new Error("gated leaf lacks distinct server and emulator keys");
-        // A gated input's server and emulator sign after admission; only the caller signs first.
+            throw new Error("gated leaf does not name its script-tweaked operator key once");
+        // The operator signs a gated input after admission, plain or tweaked; only the caller signs first.
         const required = keys.filter((key) => key !== server && key !== gate);
         const providerOnly = gate !== undefined && required.length === 0;
         if (!providerOnly && required.length === 0) throw new Error("no caller signer in leaf");

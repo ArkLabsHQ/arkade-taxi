@@ -17,7 +17,6 @@ import {
     advance,
     config,
     DUST,
-    emulatorKey,
     EXPIRY_HEIGHT,
     MemoryAdvances,
     NOW,
@@ -262,7 +261,6 @@ describe("createQuote", () => {
         const res = await createQuote(deps(), quoteBody());
         const expected = new DustCovenantScript({
             serverKey,
-            emulatorKey,
             vtxoMinAmount: VTXO_MIN,
             params: {
                 receiverKey,

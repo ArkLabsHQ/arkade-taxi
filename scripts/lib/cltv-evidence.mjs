@@ -50,117 +50,70 @@ function exactInteger(text, expected) {
     return (scale < 0 ? digits / factor : digits * factor) === BigInt(expected);
 }
 
-export function matchRecoveryEvidence(value) {
+function streams(value) {
     windowOf(value);
+    if (value.logs.project !== value.project || !/^[a-f0-9]{64}$/.test(value.txid))
+        throw new Error("recovery evidence has a different run or graph");
+    return {
+        arkd: records(value.logs.arkd, value),
+        signer: records(value.logs["arkd-signer"], value),
+    };
+}
+
+// Each check reads one container's stream: docker timestamps across containers are not ordered.
+export function matchRecoveryEvidence(value) {
+    const { arkd, signer } = streams(value);
     if (
-        value.logs.project !== value.project ||
-        !/^[a-f0-9]{64}$/.test(value.txid) ||
         !/^[1-9]\d*$/.test(value.locktime) ||
         !/^[1-9]\d*$/.test(value.currentBlocktime) ||
-        !/^v[0-9][0-9A-Za-z.-]*$/.test(value.emulatorSdkVersion ?? "") ||
         BigInt(value.locktime) <= BigInt(value.currentBlocktime)
     )
-        throw new Error("recovery evidence has different run, graph or clock bounds");
-    const prefix = "Failed to submit tx to emulator: ";
-    if (!(value.error instanceof Error) || !value.error.message.startsWith(prefix))
-        throw new Error("missing public emulator refusal");
-    const response = JSON.parse(value.error.message.slice(prefix.length));
+        throw new Error("recovery evidence has different clock bounds");
     const detail = `FORFEIT_CLOSURE_LOCKED (11): closure is CLTV locked, ${value.locktime} > ${value.currentBlocktime} (block time)`;
-    const reason = response.details?.[0];
+    const error = value.error;
     if (
-        response.code !== 9 ||
-        response.message !== detail ||
-        Object.keys(response).some((key) => !["code", "message", "details"].includes(key)) ||
-        !Array.isArray(response.details) ||
-        response.details.length !== 1 ||
-        reason?.["@type"] !== "type.googleapis.com/ark.v1.ErrorDetails" ||
-        reason?.code !== 11 ||
-        reason?.name !== "FORFEIT_CLOSURE_LOCKED" ||
-        reason?.message !== detail ||
-        Object.keys(reason).some(
-            (key) => !["@type", "code", "name", "message", "metadata"].includes(key),
-        ) ||
-        reason?.metadata?.type !== "time" ||
-        Object.keys(reason.metadata).some(
+        !(error instanceof Error) ||
+        error.code !== 11 ||
+        error.name !== "FORFEIT_CLOSURE_LOCKED" ||
+        error.message !== detail ||
+        Object.keys(error).some((key) => !["code", "name", "message", "metadata"].includes(key)) ||
+        error.metadata?.type !== "time" ||
+        Object.keys(error.metadata).some(
             (key) => !["type", "locktime", "current_locktime"].includes(key),
         ) ||
-        !exactInteger(reason?.metadata?.locktime, value.locktime) ||
-        !exactInteger(reason?.metadata?.current_locktime, value.currentBlocktime)
+        !exactInteger(error.metadata.locktime, value.locktime) ||
+        !exactInteger(error.metadata.current_locktime, value.currentBlocktime)
     )
-        throw new Error("unexpected public emulator error classification");
-
-    const emulator = records(value.logs.emulator, value);
-    const arkd = records(value.logs.arkd, value);
-    const rpcSubmissions = emulator.filter(({ body }) =>
-        body.includes('msg="gRPC method: /emulator.v1.EmulatorService/Submit'),
-    );
-    const emuErrors = emulator.filter(
-        ({ body }) =>
-            body.includes("level=error") ||
-            body.includes(" error=") ||
-            body.includes('msg="failed to process transaction"') ||
-            body.includes('msg="finalizing tx"'),
-    );
-    const executing = emulator.filter(({ body }) => body.includes('msg="executing arkade script:'));
-    const executed = emulator.filter(({ body }) => body.includes('msg="execution of '));
-    const finalizers = emulator.filter(({ body }) =>
-        body.includes('msg="finalizer role analysis completed"'),
-    );
+        throw new Error("unexpected public arkd error classification");
+    // arkd checks the CLTV before it calls the signer, so any signing here means the lock did not stop it.
+    if (
+        signer.some(
+            ({ body }) =>
+                body.includes("/signer.v1.SignerService/SignOffchainTx") ||
+                body.includes("executing arkade script"),
+        )
+    )
+        throw new Error("signer saw the premature reclaim");
     const submissions = arkd.filter(({ body }) =>
         body.includes("method=/ark.v1.ArkService/SubmitTx"),
     );
-    const audits = arkd.filter(({ body }) => body.includes("added or updated offchain tx"));
-    if (
-        [rpcSubmissions, emuErrors, submissions, executing, executed, finalizers].some(
-            (items) => items.length > 1,
-        ) ||
-        audits.length
-    )
+    const failures = arkd.filter(({ body }) => body.includes('msg="offchain tx '));
+    if (submissions.length > 1 || failures.length > 1)
         throw new Error("ambiguous recovery observation contains another transaction");
-    if (
-        rpcSubmissions.length &&
-        !rpcSubmissions[0].body.endsWith(
-            'level=debug msg="gRPC method: /emulator.v1.EmulatorService/SubmitTx"',
-        )
-    )
-        throw new Error("unexpected emulator submission record");
-    if (
-        emuErrors.length &&
-        !emuErrors[0].body.endsWith(
-            `level=debug msg="failed to process transaction" error="failed to submit tx on arkd: rpc error: code = FailedPrecondition desc = ${detail}"`,
-        )
-    )
-        throw new Error("emulator refusal is not the exact expected CLTV rejection");
     if (
         submissions.length &&
         (!submissions[0].body.includes('level=warning msg="method=/ark.v1.ArkService/SubmitTx ') ||
-            // Arkd reports its own build alongside the caller, so pin by key.
-            !submissions[0].body.includes(
-                `\\"x-sdk-version\\":\\"emulator/${value.emulatorSdkVersion}\\"`,
-            ) ||
             !submissions[0].body.endsWith(` error="${detail}"`))
     )
-        throw new Error("Arkd refusal is not the exact expected emulator CLTV rejection");
-    const start = executing[0]?.body.match(
-        /level=debug msg="executing arkade script: ([a-f0-9]+)" ark_txid=([a-f0-9]{64}) input_index=0$/,
-    );
-    const finish = executed[0]?.body.match(
-        /level=debug msg="execution of ([a-f0-9]+) succeeded" ark_txid=([a-f0-9]{64}) input_index=0$/,
-    );
+        throw new Error("arkd refusal is not the exact expected CLTV rejection");
     if (
-        (executing.length && (!start || start[2] !== value.txid || start[1].length % 2)) ||
-        (executed.length && (!finish || finish[2] !== value.txid)) ||
-        (start && finish && start[1] !== finish[1]) ||
-        (finalizers.length &&
-            !finalizers[0].body.endsWith(
-                'level=debug msg="finalizer role analysis completed" is_finalizer=true',
-            ))
+        failures.length &&
+        !failures[0].body.endsWith(
+            `level=warning msg="offchain tx ${value.txid} failed" error="${detail}"`,
+        )
     )
-        throw new Error("recovery execution belongs to another graph or role");
-    const ordered = [rpcSubmissions, executing, executed, finalizers, submissions, emuErrors];
-    if (ordered.some((items) => !items.length)) return undefined;
-    if (ordered.some((items, index) => index && items[0].at < ordered[index - 1][0].at))
-        throw new Error("recovery observation has incorrect execution order");
+        throw new Error("arkd refused another transaction or for another reason");
+    if (!submissions.length || !failures.length) return undefined;
     return {
         project: value.project,
         txid: value.txid,
@@ -168,12 +121,58 @@ export function matchRecoveryEvidence(value) {
         currentBlocktime: value.currentBlocktime,
         startedAt: value.startedAt,
         endedAt: value.endedAt,
-        publicError: response,
-        emulator: emuErrors[0].line,
+        publicError: {
+            name: error.name,
+            code: error.code,
+            message: error.message,
+            metadata: error.metadata,
+        },
         arkd: submissions[0].line,
-        executionStarted: executing[0].line,
-        execution: executed[0].line,
-        finalizer: finalizers[0].line,
+        arkdTx: failures[0].line,
+        signer: signer.map(({ line }) => line),
+    };
+}
+
+export function matchAcceptedRecoveryEvidence(value) {
+    const { arkd, signer } = streams(value);
+    const executions = (pattern) =>
+        signer
+            .map(({ line, body }) => ({ line, match: pattern.exec(body) }))
+            .filter(({ match }) => match?.[2] === value.txid);
+    const started = executions(
+        /level=debug msg="executing arkade script: ([a-f0-9]+)" ark_txid=([a-f0-9]{64}) input_index=(\d+)$/,
+    );
+    const finished = executions(
+        /level=debug msg="execution of ([a-f0-9]+) succeeded" ark_txid=([a-f0-9]{64}) input_index=(\d+)$/,
+    );
+    if (started.length > 1 || finished.length > 1)
+        throw new Error("ambiguous accepted recovery executes the reclaim twice");
+    if (
+        [...started, ...finished].some(({ match }) => match[3] !== "0" || match[1].length % 2) ||
+        (started.length && finished.length && started[0].match[1] !== finished[0].match[1])
+    )
+        throw new Error("accepted recovery execution belongs to another script or input");
+    const requests = signer.filter(({ body }) =>
+        body.endsWith('level=debug msg="gRPC method: /signer.v1.SignerService/SignOffchainTx"'),
+    );
+    const stored = arkd.filter(({ body }) =>
+        body.endsWith(`level=debug msg="added or updated offchain tx ${value.txid}"`),
+    );
+    const finalized = arkd.filter(({ body }) =>
+        body.includes('level=debug msg="method=/ark.v1.ArkService/FinalizeTx '),
+    );
+    if ([requests, started, finished, stored, finalized].some((items) => !items.length))
+        return undefined;
+    return {
+        project: value.project,
+        txid: value.txid,
+        startedAt: value.startedAt,
+        endedAt: value.endedAt,
+        signRequest: requests[0].line,
+        executionStarted: started[0].line,
+        execution: finished[0].line,
+        arkdStored: stored[0].line,
+        arkdFinalized: finalized[0].line,
     };
 }
 
@@ -216,7 +215,7 @@ export function ownedServiceIds(project, services, run = docker) {
 }
 
 // Pause, not stop: a restarted container gets a new ephemeral host port, and
-// the Taxi reaches arkd and the emulator through a proxy pinned to the old one.
+// the Taxi reaches arkd through a proxy pinned to the old one.
 // Docker errors on a repeat, so a service already in that state is left alone.
 export function setOwnedServices(project, services, action, run = docker) {
     if (action !== "pause" && action !== "unpause") throw new Error("unsupported service action");
@@ -228,7 +227,7 @@ export function setOwnedServices(project, services, action, run = docker) {
 
 export function readOwnedRecoveryLogs(window, run = docker) {
     windowOf(window);
-    const found = ownedServiceIds(window.project, ["arkd", "emulator"], run);
+    const found = ownedServiceIds(window.project, ["arkd", "arkd-signer"], run);
     if (Object.values(found).some(({ running }) => !running))
         throw new Error("recovery service is not running");
     return Object.fromEntries([

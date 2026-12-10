@@ -28,9 +28,8 @@ export interface DustCovenantParams {
     assetId?: AssetIdRef;
     locktime: bigint;
     recoveryRecipient?: "sender" | "receiver";
-    /** Which claim leaf this covenant commits to. Absent enables both claim
-     * leaves; a mode disables the forbidden closure in place, so the
-     * tree height and every control proof are unchanged. */
+    /** Which claim leaf this covenant commits to. Absent enables both; a mode is
+     * pushed into both claim scripts, and the forbidden one refuses every spend. */
     claimMode?: "recycle" | "purchase";
     receiverFare?: ReceiverFare;
 }

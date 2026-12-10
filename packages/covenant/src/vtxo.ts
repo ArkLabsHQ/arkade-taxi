@@ -1,16 +1,19 @@
-import { arkade, MultisigTapscript, VtxoScript } from "@arkade-os/sdk";
+import { VtxoScript } from "@arkade-os/sdk";
+import { hex } from "@scure/base";
 import { compileDustCovenant } from "./artifact";
 import { validateParams, type DustCovenantParams } from "./params";
 
-/** Order fixes the merkle root, so it is part of the address. Do not reorder. */
+/** The artifact's function order, which fixes the merkle root and so the address. */
 export enum Leaf {
     Recycle = 0,
     Purchase = 1,
     RefundSender = 2,
     Recovery = 3,
-    Exit = 4,
-    Renew = 5,
+    Renew = 4,
+    Exit = 5,
 }
+
+const FUNCTIONS = ["recycle", "purchase", "repayRefund", "reclaimWhole", "renew", "exit"] as const;
 
 /** The arkade scripts the tree committed to, one per covenant leaf. */
 export type CovenantScripts = {
@@ -22,15 +25,11 @@ export type CovenantScripts = {
 };
 
 export interface DustCovenantOptions {
+    /** arkd's signer key, x-only: the base every covenant leaf's key is tweaked from. */
     serverKey: Uint8Array;
-    emulatorKey: Uint8Array;
     params: DustCovenantParams;
     vtxoMinAmount: bigint;
 }
-
-// arkd requires a recognized multisig closure, so disable its emulator script
-// instead of using a naked OP_FALSE leaf; the two-key closure stays parseable.
-export const DISABLED_CLAIM_SCRIPT: Uint8Array = arkade.ArkadeScript.encode([0]);
 
 /** Whether this params set forbids spending `leaf`. */
 export function claimLeafDisabled(params: DustCovenantParams, leaf: Leaf): boolean {
@@ -41,69 +40,45 @@ export function claimLeafDisabled(params: DustCovenantParams, leaf: Leaf): boole
     );
 }
 
-type Tree = { scripts: Uint8Array[]; covenant: CovenantScripts };
-
-/** Every leaf comes out of the compiled artifact, tweak and all. */
-function fromArtifact({
-    serverKey,
-    emulatorKey,
-    params,
-    vtxoMinAmount,
-}: DustCovenantOptions): Tree {
-    validateParams(params, vtxoMinAmount);
-    const compiled = compileDustCovenant(params, serverKey, emulatorKey);
-    const leaf = (name: string) => {
-        const fn = compiled.functionByName(name);
-        if (!fn?.arkadeScript) throw new Error(`covenant: artifact declares no covenant ${name}`);
-        return { leafScript: fn.leafScript, arkadeScript: fn.arkadeScript };
-    };
-    const recycle = leaf("recycle");
-    const purchase = leaf("purchase");
-    const refund = leaf("repayRefund");
-    const reclaim = leaf("reclaimWhole");
-    const renew = leaf("renew");
-    const exit = compiled.functionByName("exit");
-    if (!exit) throw new Error("covenant: artifact declares no exit");
-    const claimLeaf = (which: Leaf, script: Uint8Array) =>
-        claimLeafDisabled(params, which)
-            ? MultisigTapscript.encode({
-                  pubkeys: [
-                      serverKey,
-                      arkade.computeArkadeScriptPublicKey(emulatorKey, DISABLED_CLAIM_SCRIPT),
-                  ],
-              }).script
-            : script;
-
-    return {
-        covenant: {
-            recycle: recycle.arkadeScript,
-            purchase: purchase.arkadeScript,
-            refund: refund.arkadeScript,
-            reclaim: reclaim.arkadeScript,
-            renew: renew.arkadeScript,
-        },
-        scripts: [
-            claimLeaf(Leaf.Recycle, recycle.leafScript),
-            claimLeaf(Leaf.Purchase, purchase.leafScript),
-            refund.leafScript,
-            reclaim.leafScript,
-            exit.leafScript,
-            renew.leafScript,
-        ],
-    };
-}
+type Compiled = ReturnType<typeof compileDustCovenant>;
 
 /**
- * Every leaf but RefundSender and Exit is arkade-only, so anyone able to construct a
- * satisfying transaction may spend it — that is what lets the receiver stay
- * offline at payment time.
+ * The compiled artifact, unchanged. Every leaf but RefundSender and Exit is arkade-only, so
+ * anyone able to construct a satisfying transaction may spend it: that is what lets the
+ * receiver stay offline at payment time.
  */
 export class DustCovenantScript extends VtxoScript {
     readonly covenant: CovenantScripts;
+    private readonly compiled: Compiled;
 
     constructor(readonly options: DustCovenantOptions) {
-        const tree = fromArtifact(options);
-        super(tree.scripts);
-        this.covenant = tree.covenant;
+        validateParams(options.params, options.vtxoMinAmount);
+        const compiled = compileDustCovenant(options.params, options.serverKey);
+        const fns = FUNCTIONS.map((name) => {
+            const fn = compiled.functionByName(name);
+            if (!fn) throw new Error(`covenant: artifact declares no ${name}`);
+            return fn;
+        });
+        super(fns.map((fn) => fn.leafScript));
+        if (hex.encode(this.pkScript) !== hex.encode(compiled.pkScript))
+            throw new Error("covenant: leaf order differs from the artifact's");
+        const script = (leaf: Leaf) => {
+            const arkadeScript = fns[leaf]!.arkadeScript;
+            if (!arkadeScript) throw new Error(`covenant: ${FUNCTIONS[leaf]} is not a covenant`);
+            return arkadeScript;
+        };
+        this.compiled = compiled;
+        this.covenant = {
+            recycle: script(Leaf.Recycle),
+            purchase: script(Leaf.Purchase),
+            refund: script(Leaf.RefundSender),
+            reclaim: script(Leaf.Recovery),
+            renew: script(Leaf.Renew),
+        };
+    }
+
+    /** The other covenants' script hashes, which arkd must be shown to accept a spend of `leaf`. */
+    operatorKeyTweaks(leaf: Leaf): Uint8Array[] {
+        return this.compiled.operatorKeyTweaks(this.compiled.functionByName(FUNCTIONS[leaf])!);
     }
 }

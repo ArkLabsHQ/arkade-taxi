@@ -1,196 +1,68 @@
-import {
-    Batch,
-    EmulatorPacket,
-    Estimator,
-    Extension,
-    Proof,
-    TreeSignerSession,
-    arkade,
-    createAssetPacket,
-    isVtxoSpent,
-    withPrevTxs,
-    type EmulatorProvider,
-    type IndexerProvider,
-    type Network,
-    type OperatorProvider,
-    type SignerSession,
-    type VirtualCoin,
-} from "@arkade-os/sdk";
-import { base64, hex } from "@scure/base";
-import { DustCovenantScript, Leaf } from "@arkade-taxi/covenant";
-import { covenantParamsOf, renewalDue, type Advance } from "@arkade-taxi/core";
+import { arkade, isVtxoSpent, type IndexerProvider, type VirtualCoin } from "@arkade-os/sdk";
+import { hex } from "@scure/base";
+import { DustCovenantScript, dustCovenantArgs, dustCovenantProgram } from "@arkade-taxi/covenant";
+import { covenantParamsOf, renewalDue, type Advance, type RenewalWindows } from "@arkade-taxi/core";
 import type { RuntimeConfig } from "../config";
 import type { ObservedCovenant } from "../watcher";
 
-export interface RenewalProviders {
-    arkProvider: OperatorProvider;
-    emulator: EmulatorProvider;
-    indexer: IndexerProvider;
-    network: Network;
-}
+const FEE_REFUSAL = /charges (\d+) sats, which a covenant renewal cannot pay/;
 
-const ABORTED = "covenant renewal aborted before the batch completed";
-
-/**
- * The SDK's `renewProgramContractOutputs`, over the covenant's own tree: the SDK derives
- * the tree from the artifact and so refuses a claim-mode covenant, whose disabled claim
- * leaf the artifact does not hold. The emulator signs the proof once `renew` passes.
- */
+/** The SDK's renewal: arkd's signer runs `renew` on the proof, so no key of ours signs. */
 export async function renewCovenant(
-    { arkProvider, emulator, indexer, network }: RenewalProviders,
+    client: arkade.Arkade,
     covenant: DustCovenantScript,
     coin: VirtualCoin,
-    address: string,
-    opts: { signal?: AbortSignal; session?: SignerSession } = {},
+    opts: { signal?: AbortSignal } = {},
 ): Promise<{ commitmentTxid: string; intentId: string }> {
-    const script = hex.encode(covenant.pkScript);
     const outpoint = `${coin.txid}:${coin.vout}`;
-    if (coin.script !== script) throw new Error(`coin ${outpoint} is not locked by its covenant`);
-    const { fees } = await arkProvider.getInfo();
-    const fee = new Estimator(fees?.intentFee ?? {}).evaluate(
-        [
-            {
-                amount: BigInt(coin.value),
-                type: coin.isSwept ? "recoverable" : "vtxo",
-                weight: 0,
-                birth: coin.createdAt,
-                expiry: coin.expiresAt,
-            },
-        ],
-        [],
-        [{ amount: BigInt(coin.value), script }],
-        [],
+    if (coin.script !== hex.encode(covenant.pkScript))
+        throw new Error(`coin ${outpoint} is not locked by its covenant`);
+    const contract = client.contract(
+        dustCovenantProgram(),
+        dustCovenantArgs(covenant.options.params),
     );
-    if (fee.satoshis > 0)
-        throw new Error(`the server charges ${fee.satoshis} sats, which a renewal cannot pay`);
-    const leaf = covenant.findLeaf(hex.encode(covenant.scripts[Leaf.Renew]!));
-    const renew = covenant.covenant.renew;
-    const [input] = await withPrevTxs(
-        [
-            {
-                ...coin,
-                tapTree: covenant.encode(),
-                forfeitTapLeafScript: leaf,
-                proofTapLeafScript: leaf,
-                // The SDK reads this deprecated field first, and a wallet's coin carries its own.
-                intentTapLeafScript: leaf,
-            },
-        ],
-        indexer,
-    );
-    const recipients = [
-        { address, amount: coin.value, ...(coin.assets?.length ? { assets: coin.assets } : {}) },
-    ];
-    const packets = [
-        ...(coin.assets?.length
-            ? [createAssetPacket(new Map([[1, coin.assets]]), recipients)]
-            : []),
-        EmulatorPacket.create([{ vin: 1, script: renew, witness: new Uint8Array() }]),
-    ];
-    const session = opts.session ?? TreeSignerSession.random();
-    const sessionKey = hex.encode(await session.getPublicKey());
-    const message: Proof.RegisterMessage = {
-        type: "register",
-        onchain_output_indexes: [],
-        valid_at: 0,
-        expire_at: 0,
-        cosigners_public_keys: [sessionKey],
-    };
-    // `renew` tunnels proof input 1 into output 0, which keeps script, value and assets.
-    const outputs = [
-        { script: covenant.pkScript, amount: BigInt(coin.value) },
-        Extension.create(packets).txOut(),
-    ];
-    // No delete proof, unlike the SDK's: the emulator runs `renew` on every proof it signs,
-    // and `renew` admits only a register message, so a failed intent waits for arkd to drop it.
-    const signedProof = await emulator.submitIntent({
-        proof: base64.encode(Proof.create(message, [input!], outputs).toPSBT()),
-        message,
-    });
-    if (opts.signal?.aborted) throw new Error(ABORTED);
-    const abort = new AbortController();
-    let onAbort = () => {};
-    let forfeiting = false;
+    if (hex.encode(contract.pkScript) !== coin.script)
+        throw new Error(`the SDK derives another covenant than ${outpoint}'s`);
     try {
-        // Primed first: a batch that starts before the registration returns is still seen.
-        const events = Batch.prime(
-            arkProvider.getEventStream(abort.signal, [sessionKey, outpoint]),
+        return await arkade.renewProgramContractOutputs(client, [{ contract, coin }], opts);
+    } catch (cause) {
+        const fee = cause instanceof Error ? FEE_REFUSAL.exec(cause.message) : null;
+        if (!fee) throw cause;
+        throw new Error(
+            `arkd charges ${fee[1]} sats per renewal and a covenant renewal cannot pay a fee: set arkd's intent fees to zero, or covenants expire unrenewed`,
+            { cause },
         );
-        const intentId = await arkProvider.registerIntent({ proof: signedProof, message });
-        const handler = arkade.createArkadeBatchHandler(
-            intentId,
-            [{ ...input!, arkadeScriptBytes: renew }],
-            undefined,
-            signedProof,
-            message,
-            session,
-            arkProvider,
-            emulator,
-            network,
-            recipients,
-        );
-        const aborted = new Promise<never>((_, reject) => {
-            onAbort = () => {
-                if (forfeiting) return;
-                abort.abort();
-                reject(new Error(ABORTED));
-            };
-        });
-        if (opts.signal?.aborted) onAbort();
-        opts.signal?.addEventListener("abort", onAbort, { once: true });
-        const commitmentTxid = await Promise.race([
-            Batch.join(
-                events,
-                {
-                    ...handler,
-                    onBatchFinalization: (...args) => {
-                        forfeiting = true;
-                        return handler.onBatchFinalization(...args);
-                    },
-                },
-                { abortController: abort },
-            ),
-            aborted,
-        ]);
-        return { commitmentTxid, intentId };
-    } finally {
-        opts.signal?.removeEventListener("abort", onAbort);
-        abort.abort();
     }
 }
 
-/** The sweeper's renewal hook when no Executor is configured. */
+/** The sweeper's renewal hook: on its own, or behind an Executor until its handover. */
 export function covenantKeeper(deps: {
-    providers: RenewalProviders;
-    config: Pick<
-        RuntimeConfig,
-        | "serverPubkey"
-        | "emulatorPubkey"
-        | "vtxoMinAmount"
-        | "renewalBeforeExpirySeconds"
-        | "recoveryBroadcastSeconds"
-    >;
+    client(): Promise<arkade.Arkade>;
+    indexer: Pick<IndexerProvider, "getVtxos">;
+    config: Pick<RuntimeConfig, "serverPubkey" | "vtxoMinAmount" | "recoveryBroadcastSeconds">;
+    /** `renewalWindows`: while an Executor renews, due only once its handover has passed. */
+    windows: Pick<RenewalWindows, "dueSeconds">;
     now(): number;
     signal: AbortSignal;
     onRenewed(advanceId: string, commitmentTxid: string): void;
 }): (advance: Advance, seen: ObservedCovenant | undefined) => Promise<void> | undefined {
+    const { config } = deps;
     const window = {
-        beforeExpirySeconds: deps.config.renewalBeforeExpirySeconds,
-        guardSeconds: deps.config.recoveryBroadcastSeconds,
+        beforeExpirySeconds: deps.windows.dueSeconds,
+        guardSeconds: config.recoveryBroadcastSeconds,
     };
     return (advance, seen) => {
         const outpoint = advance.outpoint;
         const now = BigInt(deps.now());
         if (!outpoint || !renewalDue(advance, seen, now, window)) return undefined;
         return (async () => {
-            const { vtxos } = await deps.providers.indexer.getVtxos({ outpoints: [outpoint] });
+            const { vtxos } = await deps.indexer.getVtxos({ outpoints: [outpoint] });
             const coin = vtxos.find((v) => v.txid === outpoint.txid && v.vout === outpoint.vout);
             // A spent coin is the watcher's to classify, a renewal it has yet to adopt included.
             if (!coin || isVtxoSpent(coin)) return;
             const covenant = new DustCovenantScript({
-                serverKey: deps.config.serverPubkey,
-                emulatorKey: deps.config.emulatorPubkey,
-                vtxoMinAmount: deps.config.vtxoMinAmount,
+                serverKey: config.serverPubkey,
+                vtxoMinAmount: config.vtxoMinAmount,
                 params: covenantParamsOf(advance),
             });
             // As long as the guard allows, within Node's 2^31-1 ms timer: an abandoned intent
@@ -198,13 +70,9 @@ export function covenantKeeper(deps: {
             const bound = AbortSignal.timeout(
                 Math.min(Number(window.guardSeconds) * 1000, 2 ** 31 - 1),
             );
-            const { commitmentTxid } = await renewCovenant(
-                deps.providers,
-                covenant,
-                coin,
-                advance.covenantAddress,
-                { signal: AbortSignal.any([deps.signal, bound]) },
-            );
+            const { commitmentTxid } = await renewCovenant(await deps.client(), covenant, coin, {
+                signal: AbortSignal.any([deps.signal, bound]),
+            });
             deps.onRenewed(advance.id, commitmentTxid);
         })();
     };

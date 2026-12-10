@@ -118,7 +118,6 @@ interface Harness {
     db: Database;
     quoteId: string;
     body: Record<string, unknown>;
-    emulatorCalls: number;
     arkCalls: number;
 }
 
@@ -137,7 +136,6 @@ const open = (): Harness => {
     const harness: Harness = {
         db: inserted.db,
         quoteId: inserted.quoteId,
-        emulatorCalls: 0,
         arkCalls: 0,
         body: {
             operationId: "op-fill-1",
@@ -170,12 +168,6 @@ const open = (): Harness => {
             nowMs: () => NOW * 1000,
             randomId: () => "fill-route",
             taxiIdentity: () => identity,
-            emulator: {
-                submitTx: async () => {
-                    harness.emulatorCalls += 1;
-                    throw new Error("emulator reached");
-                },
-            },
             arkProvider: {
                 submitTx: async () => {
                     harness.arkCalls += 1;
@@ -202,7 +194,6 @@ const refusal = async (
             (e: unknown) => e as ServiceError,
         )) as ServiceError | undefined;
         if (!error) throw new Error("the route accepted a fill it must refuse");
-        expect(h.emulatorCalls).toBe(0);
         expect(h.arkCalls).toBe(0);
         expect(new FillRepository(h.db).getByOperation("op-fill-1")).toBeUndefined();
         expect(new ReceiveQuoteRepository(h.db).get(h.quoteId)!.state).toBe("quoted");
@@ -609,8 +600,7 @@ describe("POST /v1/fills submission", () => {
                 (e: unknown) => e as ServiceError,
             ))!;
             expect(error.code).toBe("fill_submission_ambiguous");
-            expect(h.emulatorCalls).toBe(1);
-            expect(h.arkCalls).toBe(0);
+            expect(h.arkCalls).toBe(1);
             const fill = new FillRepository(h.db).getByOperation("op-fill-1")!;
             expect(fill.state).toBe("submitting");
             expect(fill.submitInvoked).toBe(true);
@@ -638,7 +628,7 @@ describe("POST /v1/fills submission", () => {
      * spend and leave the Taxi's inputs unsigned, so a graph whose foreign inputs
      * already carry their holder's signature must be accepted — the Taxi signs on
      * top of it. This graph's gated covenant still arrives unsigned, because its
-     * leaf names nobody but the server and the emulator.
+     * leaf names nobody but the operator, plain and script-tweaked.
      */
     it("accepts a graph whose ungated foreign input already carries a signature", async () => {
         const h = open();
@@ -660,7 +650,7 @@ describe("POST /v1/fills submission", () => {
                     checkpoints,
                 }),
             ).rejects.toMatchObject({ code: "fill_submission_ambiguous" });
-            expect(h.emulatorCalls).toBe(1);
+            expect(h.arkCalls).toBe(1);
             const fill = new FillRepository(h.db).getByOperation("op-fill-1")!;
             // The caller's signature survived the Taxi's own signing round.
             const prepared = txOf(fill.preparedArkTx!);
@@ -671,7 +661,7 @@ describe("POST /v1/fills submission", () => {
         }
     });
 
-    it("routes to arkd when no input is emulator-gated", async () => {
+    it("routes to arkd when no input is script-gated", async () => {
         const h = open();
         try {
             const arkTx = txOf(built.arkTx);
@@ -732,7 +722,6 @@ describe("POST /v1/fills submission", () => {
                 submitFill(h.deps, { ...h.body, arkTx: psbtOf(signed), checkpoints }),
             ).rejects.toMatchObject({ code: "fill_submission_ambiguous" });
             expect(h.arkCalls).toBe(1);
-            expect(h.emulatorCalls).toBe(0);
         } finally {
             h.db.close();
         }

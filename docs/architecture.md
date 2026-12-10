@@ -2,13 +2,12 @@
 
 ## Roles
 
-| Party                   | Holds              | Role                                                        |
-| ----------------------- | ------------------ | ----------------------------------------------------------- |
-| Sender wallet           | asset, maybe sats  | requests the transfer, signs lockup inputs, can refund      |
-| Operator (this service) | sats, agreed fares | fronts `topup`, co-signs lockup, sweeps on timeout          |
-| Receiver wallet         | —                  | claims via `recycle` or `purchase`; offline at payment time |
-| Arkade Service (arkd)   | server key         | signs every leaf but the emergency exit                     |
-| Emulator                | emulator key       | signs a leaf iff its Arkade Script is satisfied             |
+| Party                   | Holds               | Role                                                                                                |
+| ----------------------- | ------------------- | --------------------------------------------------------------------------------------------------- |
+| Sender wallet           | asset, maybe sats   | requests the transfer, signs lockup inputs, can refund                                              |
+| Operator (this service) | sats, agreed fares  | fronts `topup`, co-signs lockup, sweeps on timeout                                                  |
+| Receiver wallet         | —                   | claims via `recycle` or `purchase`; offline at payment time                                         |
+| Arkade Service (arkd)   | Arkade operator key | its signer signs every leaf but the emergency exit, each only once that leaf's Arkade Script passes |
 
 A sponsored direct send keeps these roles but drops the covenant: the joint
 transaction pays the receiver's own address, so the receiver does nothing and
@@ -19,9 +18,9 @@ submission, and observation machinery; the sweeper, watcher, and claim feed
 only serve covenant rows, and exposure counts only in-flight sponsored
 contributions.
 
-A wallet integrating this needs connectivity to **arkd and the emulator**, not
-only to the operator. `GET /v1/info` returns both endpoints and both keys,
-because a client cannot re-derive the covenant address without them.
+A wallet integrating this needs connectivity to **arkd**, not only to the
+operator. `GET /v1/info` returns arkd's endpoint and the Arkade operator key,
+because a client cannot re-derive the covenant address without that key.
 
 ## Why the service is small
 
@@ -125,11 +124,19 @@ across domains.
 
 The sweeper schedules eligible work by deadline urgency. Atomically persisting
 the exact recovery intent changes `locked` to `recovering` with phase `prepared`,
-before the emulator call. The worker retains ambiguous graphs for bounded retry
-and resumes them after restart. A validated submission response advances the
-phase to `submitted` while the state remains `recovering`; the canonical watcher
-alone establishes `recovered`. Warning and critical headroom appear in readiness
-and admin diagnostics; critical or expired work automatically pauses admission.
+before the reclaim goes to arkd: `submitTx`, then `finalizeTx`. A validated
+`submitTx` answer advances the phase to `responded`, holding arkd's signed
+checkpoints, so a crash after submit is finished by `finalizeTx` alone. A
+finalized reclaim, or one whose output the indexer shows after a lost finalize
+answer, advances the phase to `submitted` while the state remains `recovering`;
+the canonical watcher alone establishes `recovered`. The worker retains
+ambiguous graphs for bounded retry and resumes them after restart. If arkd
+accepted a submit whose answer was lost before the Taxi recorded it, arkd
+refuses the same graph as `duplicated offchain tx` and the Taxi holds none of
+its checkpoints: the advance records `recovery_response_lost`, a sweeper blocker
+retried with backoff in case arkd drops the pending transaction. Warning and
+critical headroom appear in readiness and admin diagnostics; critical or expired
+work automatically pauses admission.
 Admission inventory degradation does not prevent recovery using fresh verified
 provider identities and chain clocks.
 
@@ -143,8 +150,7 @@ dependencies and enough execution headroom in production.
 ## The emergency exit
 
 The covenant's last leaf is an [emergency exit](protocol.md#emergency-exit) that
-needs neither the Arkade Service nor the emulator. Nothing in the service spends
-it, and it has two limits:
+does not need arkd. Nothing in the service spends it, and it has two limits:
 
 - It rescues the sats. The asset is currently not preserved by an on-chain exit.
 - An unroll kills the off-chain claim immediately: the receiver's `recycle` and
@@ -160,7 +166,21 @@ The client verifies rather than trusts. `verifyQuote` independently rebuilds the
 covenant from the quoted parameters — using the same package the operator used —
 and refuses unless the derived address matches.
 
-That check is only worth something if the client also pins the Arkade Service
-and emulator keys against ones it already trusts. Otherwise an operator could
-name an emulator it controls, and the address check would be self-consistent and
-worthless.
+That check is only worth something if the client also pins the Arkade operator
+key against the one it already trusts. Otherwise a Taxi could name a signer it
+controls, and the address check would be self-consistent and worthless.
+
+One key guards every collaborative leaf. arkd's signer runs a covenant leaf's
+Arkade Script and only then signs with the Arkade operator key tweaked by that
+script; no other party co-signs. A spend that breaks a covenant therefore needs
+arkd's signer alone. The Taxi's own signing key appears only on the exit leaf,
+which the sender and the Taxi sign without arkd.
+
+## Naming
+
+| Key                | Taxi TypeScript and wire                      | `.ark` input            | SDK 0.5.21                      | These docs                    |
+| ------------------ | --------------------------------------------- | ----------------------- | ------------------------------- | ----------------------------- |
+| arkd's signer key  | `serverKey`, `serverPubkey`; wire `serverKey` | the built-in `operator` | `operatorKey`, `<OPERATOR_KEY>` | the Arkade operator key       |
+| Taxi payout key    | `operatorKey`                                 | `taxiPayoutKey`         | —                               | the operator's payout key     |
+| Taxi exit-leaf key | `operatorSignerKey`                           | `taxiExitKey`           | —                               | the Taxi's exit key           |
+| script-tweaked key | —                                             | `tweak(operator, f)`    | `<OPERATOR_KEY:f>`              | operator key ⊕ script, `OP⊕f` |

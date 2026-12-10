@@ -1,7 +1,7 @@
 /**
  * Sponsored direct-send verification. Mirrors `lockup.ts`, but the joint
  * transaction pays the receiver's own address instead of a covenant: there is
- * no covenant script to re-derive and no emulator key to pin, so the payment
+ * no covenant script to re-derive, so the payment
  * output script is checked against the receiver address the caller asked to
  * pay. Nothing here trusts the operator's quote.
  */

@@ -27,7 +27,6 @@ import {
     CSVMultisigTapscript,
     P2A,
     RestArkProvider,
-    RestEmulatorProvider,
     RestIndexerProvider,
     Transaction,
     VtxoScript,
@@ -36,7 +35,7 @@ import {
     attachPrevArkTxs,
     buildOffchainTx,
     canSpendOffchain,
-    maybeArkError,
+    isArkError,
     scriptFromTapLeafScript,
     verifyTapscriptSignatures,
     type ArkadeInfo,
@@ -50,7 +49,7 @@ import { decodeClaimsSnapshot, decodeInfo, decodeLockup, decodeStatus } from "./
 import { WeakValueRegistry } from "./lifecycle";
 import { activeQuoteStateFor, immutablePlainCopy } from "./lockup";
 import { assertExitDelayFloor, type VerifiedQuote } from "./verify";
-import type { SubmittedGraph } from "./joint/operatorSubmit";
+import { createOperatorSubmitter, type SubmittedGraph } from "./joint/operatorSubmit";
 import { claimLeafDisabled } from "@arkade-taxi/covenant";
 
 const { AssetGroup, AssetId, AssetInput, AssetOutput, Packet } = asset;
@@ -66,7 +65,6 @@ export type CovenantTransfer = {
 
 export interface CovenantSpendConfig {
     arkdUrl: string;
-    emulatorUrl: string;
     network: string;
     serverUnrollScript: string;
     chainHeight?: number;
@@ -91,7 +89,6 @@ export interface IncomingClaimExpectation {
 
 export interface IncomingClaimTrust {
     serverKey: Uint8Array;
-    emulatorKey: Uint8Array;
     operatorKey: Uint8Array;
     vtxoMinAmount: bigint;
     hrp: string;
@@ -153,13 +150,11 @@ interface CapabilityState {
     expiry: { kind: "time" | "height"; value: bigint };
     params: DustCovenantParams;
     serverKey: Uint8Array;
-    emulatorKey: Uint8Array;
     vtxoMinAmount: bigint;
     hrp: string;
     holdings: Holding[];
     dependencies: SpendDependencies;
     arkdUrl: string;
-    emulatorUrl: string;
     lifecycle: SpendLifecycle;
 }
 
@@ -174,8 +169,7 @@ const lifecycleRegistry = (): WeakValueRegistry<string, SpendLifecycle> =>
 type AssetPacket = ReturnType<typeof Packet.create>;
 
 interface SpendDependencies {
-    arkProvider: Pick<RestArkProvider, "getInfo">;
-    emulator: Pick<RestEmulatorProvider, "getInfo" | "submitTx">;
+    arkProvider: Pick<RestArkProvider, "getInfo" | "submitTx" | "finalizeTx">;
     indexer: Pick<RestIndexerProvider, "getVtxos" | "getVirtualTxs">;
     network: string;
     serverUnrollScript: CSVMultisigTapscript.Type;
@@ -248,7 +242,6 @@ const privatePrototype = <T extends object>(prototype: T): T =>
 
 const restArkPrototype = privatePrototype(RestArkProvider.prototype);
 const restIndexerPrototype = privatePrototype(RestIndexerProvider.prototype);
-const restEmulatorPrototype = privatePrototype(RestEmulatorProvider.prototype);
 
 const pinProvider = <T extends { serverUrl: string }>(
     provider: T,
@@ -279,10 +272,10 @@ const capturedCall = <T extends { serverUrl: string }, F extends Function>(
 };
 
 const restArkGetInfo = RestArkProvider.prototype.getInfo;
+const restArkSubmitTx = RestArkProvider.prototype.submitTx;
+const restArkFinalizeTx = RestArkProvider.prototype.finalizeTx;
 const restIndexerGetVtxos = RestIndexerProvider.prototype.getVtxos;
 const restIndexerGetVirtualTxs = RestIndexerProvider.prototype.getVirtualTxs;
-const restEmulatorGetInfo = RestEmulatorProvider.prototype.getInfo;
-const restEmulatorSubmitTx = RestEmulatorProvider.prototype.submitTx;
 
 const exactObjectKeys = (
     value: Record<string, unknown>,
@@ -374,17 +367,12 @@ const compressedToXOnly = (encoded: string, label: string): Uint8Array => {
 interface ProviderTrust {
     network: string;
     serverKey: Uint8Array;
-    emulatorKey: Uint8Array;
     dust: bigint;
     vtxoMinAmount: bigint;
     serverUnrollScript: Uint8Array;
 }
 
-const validateProviderFacts = (
-    trust: ProviderTrust,
-    info: ArkadeInfo,
-    emulatorInfo: { signerPubkey: string },
-): bigint | undefined => {
+const validateProviderFacts = (trust: ProviderTrust, info: ArkadeInfo): bigint | undefined => {
     if (info.network !== trust.network) reject("Ark network identity mismatch");
     if (
         info.maxOpReturnOutputs !== undefined &&
@@ -400,13 +388,6 @@ const validateProviderFacts = (
     )
         reject("Ark forfeit signer key mismatch");
     if (
-        !sameBytes(
-            compressedToXOnly(emulatorInfo.signerPubkey, "emulator signer"),
-            trust.emulatorKey,
-        )
-    )
-        reject("emulator signer key mismatch");
-    if (
         info.dust !== trust.dust ||
         info.vtxoMinAmount !== trust.vtxoMinAmount ||
         info.checkpointTapscript !== hex.encode(trust.serverUnrollScript)
@@ -415,24 +396,17 @@ const validateProviderFacts = (
     return info.maxOpReturnOutputs;
 };
 
-const freshProviderFacts = async (state: CapabilityState): Promise<bigint | undefined> => {
-    const [info, emulatorInfo] = await Promise.all([
-        state.dependencies.arkProvider.getInfo(),
-        state.dependencies.emulator.getInfo(),
-    ]);
-    return validateProviderFacts(
+const freshProviderFacts = async (state: CapabilityState): Promise<bigint | undefined> =>
+    validateProviderFacts(
         {
             network: state.dependencies.network,
             serverKey: state.serverKey,
-            emulatorKey: state.emulatorKey,
             dust: state.params.dust,
             vtxoMinAmount: state.vtxoMinAmount,
             serverUnrollScript: state.dependencies.serverUnrollScript.script,
         },
-        info,
-        emulatorInfo,
+        await state.dependencies.arkProvider.getInfo(),
     );
-};
 
 const assetId = (params: DustCovenantParams): string | undefined =>
     params.assetId
@@ -514,7 +488,6 @@ const strictCoin = (
         reject("locked outpoint value is not the exact covenant lockup");
     const script = new DustCovenantScript({
         serverKey: state.serverKey,
-        emulatorKey: state.emulatorKey,
         params: state.params,
         vtxoMinAmount: state.vtxoMinAmount,
     });
@@ -592,11 +565,9 @@ const activeState = (
         ...retained,
         params,
         serverKey: Uint8Array.from(retained.serverKey),
-        emulatorKey: Uint8Array.from(retained.emulatorKey),
         holdings: retained.holdings.map((holding) => ({ ...holding })),
         script: new DustCovenantScript({
             serverKey: retained.serverKey,
-            emulatorKey: retained.emulatorKey,
             params,
             vtxoMinAmount: retained.vtxoMinAmount,
         }),
@@ -646,7 +617,6 @@ export async function verifyCovenantTransfer({
             outpoint: { ...lockup.outpoint },
             params: immutablePlainCopy(quoteState.context.params, "transfer covenant parameters"),
             serverKey: Uint8Array.from(quoteState.context.serverKey),
-            emulatorKey: Uint8Array.from(quoteState.authorization.trustedEmulatorKey),
             vtxoMinAmount: quoteState.context.vtxoMinAmount,
             hrp: quoteState.context.hrp,
             trustedServerUnrollScript: quoteState.context.trustedServerUnrollScript,
@@ -700,11 +670,11 @@ const incomingClaimFacts = (args: Omit<VerifyIncomingClaimArgs, "status">): Obse
     );
     exactObjectKeys(
         trusted as unknown as Record<string, unknown>,
-        ["serverKey", "emulatorKey", "operatorKey", "vtxoMinAmount", "hrp"],
+        ["serverKey", "operatorKey", "vtxoMinAmount", "hrp"],
         [],
         "incoming claim trust",
     );
-    for (const key of [trusted.serverKey, trusted.emulatorKey, trusted.operatorKey])
+    for (const key of [trusted.serverKey, trusted.operatorKey])
         if (!(key instanceof Uint8Array) || key.length !== 32)
             reject("trusted identity must be a 32-byte public key");
     if (typeof trusted.vtxoMinAmount !== "bigint" || trusted.vtxoMinAmount <= 0n)
@@ -790,7 +760,6 @@ const incomingClaimFacts = (args: Omit<VerifyIncomingClaimArgs, "status">): Obse
         reject("incoming tagged recovery locktime mismatch");
     const script = new DustCovenantScript({
         serverKey: trusted.serverKey,
-        emulatorKey: trusted.emulatorKey,
         params,
         vtxoMinAmount: trusted.vtxoMinAmount,
     });
@@ -801,7 +770,6 @@ const incomingClaimFacts = (args: Omit<VerifyIncomingClaimArgs, "status">): Obse
         outpoint: { ...descriptor.outpoint },
         params,
         serverKey: trusted.serverKey,
-        emulatorKey: trusted.emulatorKey,
         vtxoMinAmount: trusted.vtxoMinAmount,
         hrp: trusted.hrp,
         ...(expect.assetUnits === undefined ? {} : { contextAssetUnits: expect.assetUnits }),
@@ -829,39 +797,35 @@ const assertIncomingStatus = (
         reject("Taxi status reports a spent or failed transfer");
 };
 
-type ObservedClaimBase = Omit<CoinExpectation, "dependencies" | "arkdUrl" | "emulatorUrl"> & {
+type ObservedClaimBase = Omit<CoinExpectation, "dependencies" | "arkdUrl"> & {
     trustedServerUnrollScript?: Uint8Array;
 };
 
 async function verifyObservedClaim(
     facts: ObservedClaimBase,
-    advertisedUrls: Pick<CovenantSpendConfig, "arkdUrl" | "emulatorUrl">,
+    advertisedUrls: Pick<CovenantSpendConfig, "arkdUrl">,
     rawConfig: CovenantSpendConfig,
     readStatus?: IncomingStatusReader,
 ): Promise<CovenantTransfer> {
     const arkdUrl = normalizeUrl(advertisedUrls.arkdUrl, "advertised arkd URL");
-    const emulatorUrl = normalizeUrl(advertisedUrls.emulatorUrl, "advertised emulator URL");
     if (
         rawConfig &&
         typeof rawConfig === "object" &&
-        ["arkProvider", "indexer", "emulator"].some((key) => key in rawConfig)
+        ["arkProvider", "indexer"].some((key) => key in rawConfig)
     )
         reject("custom provider objects are not accepted; provide pinned provider URLs");
     const config = immutablePlainCopy(rawConfig, "covenant spend config");
     const configDescriptors = Object.getOwnPropertyDescriptors(config);
     exactObjectKeys(
         configDescriptors as unknown as Record<string, unknown>,
-        ["arkdUrl", "emulatorUrl", "network", "serverUnrollScript"],
+        ["arkdUrl", "network", "serverUnrollScript"],
         ["chainHeight"],
         "covenant spend dependencies",
     );
     for (const [key, descriptor] of Object.entries(configDescriptors))
         if (!("value" in descriptor) || !descriptor.enumerable)
             reject(`covenant spend dependency ${key} must be an enumerable data property`);
-    if (
-        normalizeUrl(config.arkdUrl, "configured arkd URL") !== arkdUrl ||
-        normalizeUrl(config.emulatorUrl, "configured emulator URL") !== emulatorUrl
-    )
+    if (normalizeUrl(config.arkdUrl, "configured arkd URL") !== arkdUrl)
         reject("provider identity does not match the verified Taxi operator");
     if (typeof config.network !== "string" || !config.network)
         reject("configured network is invalid");
@@ -887,21 +851,12 @@ async function verifyObservedClaim(
         restIndexerPrototype,
         arkdUrl,
     );
-    const isolatedEmulator = pinProvider(
-        new RestEmulatorProvider(emulatorUrl),
-        restEmulatorPrototype,
-        emulatorUrl,
-    );
     const boundDependencies: SpendDependencies = Object.freeze({
         arkProvider: Object.freeze({
-            getInfo: capturedCall(isolatedArk, restArkGetInfo, arkdUrl, "ark") as () => ReturnType<
-                RestArkProvider["getInfo"]
-            >,
-        }),
-        emulator: Object.freeze({
-            getInfo: capturedCall(isolatedEmulator, restEmulatorGetInfo, emulatorUrl, "emulator"),
-            submitTx: capturedCall(isolatedEmulator, restEmulatorSubmitTx, emulatorUrl, "emulator"),
-        }) as unknown as SpendDependencies["emulator"],
+            getInfo: capturedCall(isolatedArk, restArkGetInfo, arkdUrl, "ark"),
+            submitTx: capturedCall(isolatedArk, restArkSubmitTx, arkdUrl, "ark"),
+            finalizeTx: capturedCall(isolatedArk, restArkFinalizeTx, arkdUrl, "ark"),
+        }) as unknown as SpendDependencies["arkProvider"],
         indexer: Object.freeze({
             getVtxos: capturedCall(isolatedIndexer, restIndexerGetVtxos, arkdUrl, "indexer"),
             getVirtualTxs: capturedCall(
@@ -915,11 +870,7 @@ async function verifyObservedClaim(
         serverUnrollScript,
         ...(config.chainHeight === undefined ? {} : { chainHeight: config.chainHeight }),
     });
-    const [arkInfo, emulatorInfo] = await Promise.all([
-        boundDependencies.arkProvider.getInfo(),
-        boundDependencies.emulator.getInfo(),
-    ]);
-    const info = arkInfo as ArkadeInfo;
+    const info = (await boundDependencies.arkProvider.getInfo()) as ArkadeInfo;
     if (
         facts.trustedServerUnrollScript !== undefined &&
         !sameBytes(boundDependencies.serverUnrollScript.script, facts.trustedServerUnrollScript)
@@ -929,20 +880,17 @@ async function verifyObservedClaim(
         {
             network: boundDependencies.network,
             serverKey: facts.serverKey,
-            emulatorKey: facts.emulatorKey,
             dust: facts.params.dust,
             vtxoMinAmount: facts.vtxoMinAmount,
             serverUnrollScript: boundDependencies.serverUnrollScript.script,
         },
         info,
-        emulatorInfo,
     );
 
     const base: CoinExpectation = {
         ...facts,
         dependencies: boundDependencies,
         arkdUrl,
-        emulatorUrl,
     };
     // Not alongside the info reads: the outpoint goes only to a provider proven to be the trusted one.
     // The claim's batchExpiry is the deadline (claims.ts), not the coin's expiry,
@@ -987,9 +935,7 @@ const capability = (
     const lifecycleKey = [
         base.dependencies.network,
         base.arkdUrl,
-        base.emulatorUrl,
         hex.encode(base.serverKey),
-        hex.encode(base.emulatorKey),
         base.outpoint.txid,
         base.outpoint.vout,
     ].join("|");
@@ -1313,15 +1259,10 @@ const refresh = async (
         reject("receiver funding asset holdings mismatch");
 };
 
-const EMULATOR_SUBMIT_FAILED = "Failed to submit tx to emulator: ";
-
 /** The inputs arkd says a batch intent holds, or undefined for any other submit failure. */
 const registeredInputs = (cause: unknown): string[] | undefined => {
-    if (!(cause instanceof Error) || !cause.message.startsWith(EMULATOR_SUBMIT_FAILED))
-        return undefined;
-    const refusal = maybeArkError(new Error(cause.message.slice(EMULATOR_SUBMIT_FAILED.length)));
-    if (refusal?.name !== "VTXO_ALREADY_REGISTERED") return undefined;
-    const named = [refusal.message, ...Object.values(refusal.metadata ?? {})].join(" ");
+    if (!isArkError(cause) || cause.name !== "VTXO_ALREADY_REGISTERED") return undefined;
+    const named = [cause.message, ...Object.values(cause.metadata ?? {})].join(" ");
     return [...new Set(named.toLowerCase().match(/[0-9a-f]{64}:\d+/g))];
 };
 
@@ -1373,6 +1314,7 @@ const execute = async (
             value: Number(input.value),
             tapTree: input.tapTree,
             tapLeafScript: input.tapLeafScript,
+            ...(input.operatorKeyTweaks ? { operatorKeyTweaks: input.operatorKeyTweaks } : {}),
         })),
         needsRefundExtensionPlacement ? plan.outputs : [...plan.outputs, extension],
         state.dependencies.serverUnrollScript,
@@ -1465,7 +1407,7 @@ const execute = async (
 
     let response: SubmittedGraph;
     try {
-        response = await state.dependencies.emulator.submitTx(
+        response = await createOperatorSubmitter(state.dependencies.arkProvider).submitTx(
             base64.encode(ownerArk.toPSBT()),
             ownerCheckpoints.map((checkpoint) => base64.encode(checkpoint.toPSBT())),
         );
@@ -1478,27 +1420,27 @@ const execute = async (
         throw new CovenantSpendBusyError(registered, cause);
     }
     try {
-        const safe = immutablePlainCopy(response, "emulator response") as typeof response;
+        const safe = immutablePlainCopy(response, "operator response") as typeof response;
         exactObjectKeys(
             safe as unknown as Record<string, unknown>,
             ["signedArkTx", "signedCheckpointTxs"],
             [],
-            "emulator response",
+            "operator response",
         );
         if (typeof safe.signedArkTx !== "string" || !Array.isArray(safe.signedCheckpointTxs))
-            reject("emulator returned a malformed final graph");
+            reject("operator returned a malformed final graph");
         if (safe.signedCheckpointTxs.length !== graph.checkpoints.length)
-            reject("emulator final checkpoint count mismatch");
-        const finalArk = decodeCanonicalPsbt(safe.signedArkTx, "emulator Ark transaction");
-        assertCanonical(finalArk, "emulator Ark transaction");
+            reject("operator final checkpoint count mismatch");
+        const finalArk = decodeCanonicalPsbt(safe.signedArkTx, "operator Ark transaction");
+        assertCanonical(finalArk, "operator Ark transaction");
         exactBytes(
             unsignedCopy(finalArk).toPSBT(),
             unsignedCopy(ownerArk).toPSBT(),
-            "emulator Ark unsigned transaction and metadata",
+            "operator Ark unsigned transaction and metadata",
         );
-        if (finalArk.id !== ownerArk.id) reject("emulator changed the Ark transaction id");
+        if (finalArk.id !== ownerArk.id) reject("operator changed the Ark transaction id");
         for (let index = 0; index < finalArk.inputsLength; index++) {
-            exactSigners(finalArk, index, `emulator Ark input ${index}`);
+            exactSigners(finalArk, index, `operator Ark input ${index}`);
             if (plan.human?.indexes.includes(index))
                 exactHumanSignature(
                     ownerArk,
@@ -1509,17 +1451,17 @@ const execute = async (
                 );
         }
         safe.signedCheckpointTxs.forEach((encoded, index) => {
-            if (typeof encoded !== "string") reject(`emulator checkpoint ${index} is not a string`);
-            const final = decodeCanonicalPsbt(encoded, `emulator checkpoint ${index}`);
-            assertCanonical(final, `emulator checkpoint ${index}`);
+            if (typeof encoded !== "string") reject(`operator checkpoint ${index} is not a string`);
+            const final = decodeCanonicalPsbt(encoded, `operator checkpoint ${index}`);
+            assertCanonical(final, `operator checkpoint ${index}`);
             exactBytes(
                 unsignedCopy(final).toPSBT(),
                 graph.checkpoints[index].toPSBT(),
-                `emulator checkpoint ${index} unsigned transaction and metadata`,
+                `operator checkpoint ${index} unsigned transaction and metadata`,
             );
             if (final.id !== graph.checkpoints[index].id)
-                reject(`emulator checkpoint ${index} changed or reordered`);
-            exactSigners(final, 0, `emulator checkpoint ${index}`);
+                reject(`operator checkpoint ${index} changed or reordered`);
+            exactSigners(final, 0, `operator checkpoint ${index}`);
             if (plan.human?.indexes.includes(index))
                 exactHumanSignature(
                     ownerCheckpoints[index],

@@ -5,7 +5,7 @@ export type ExtraPacket = { type: number; payload: Uint8Array };
 
 const badRequest = (message: string) => new ServiceError(ErrorCode.InvalidRequest, 400, message);
 
-/** Types the SDK assigns: assets (0x00) and the emulator (0x01) share the extension with the sender's packet. */
+/** Types the SDK assigns: assets (0x00) and Arkade Script (0x01) share the extension with the sender's packet. */
 const RESERVED_TYPES = new Set([0x00, 0x01]);
 
 /** Far below arkd's default 40,000 WU transaction ceiling, so a quote never persists a graph it cannot submit. */

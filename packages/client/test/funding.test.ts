@@ -138,7 +138,6 @@ const request = (a = args()): client.RequestVerifiedQuoteArgs => ({
         minLocktime: a.expect.minLocktime,
     },
     trustedServerKey: a.trustedServerKey,
-    trustedEmulatorKey: a.trustedEmulatorKey,
     trustedServerUnrollScript: a.trustedServerUnrollScript,
     vtxoMinAmount: a.vtxoMinAmount,
     hrp: a.hrp,
@@ -361,7 +360,6 @@ describe("requestVerifiedQuote", () => {
     );
 
     it.each([
-        "emulator",
         "server",
         "unroll",
         "receiver",
@@ -375,7 +373,6 @@ describe("requestVerifiedQuote", () => {
         "expiry",
     ])("applies explicit %s verification", async (kind) => {
         const r = request();
-        if (kind === "emulator") r.trustedEmulatorKey = otherKey;
         if (kind === "server") r.trustedServerKey = otherKey;
         if (kind === "unroll") r.trustedServerUnrollScript = new Uint8Array([81]);
         if (kind === "receiver")
@@ -444,12 +441,12 @@ describe("requestVerifiedQuote", () => {
 
     it("snapshots funding and authorization before the first network wait", async () => {
         const r = request();
-        r.trustedEmulatorKey = Uint8Array.from(r.trustedEmulatorKey);
+        r.trustedServerKey = Uint8Array.from(r.trustedServerKey);
         const a = args();
         const fetch = recordingFetch((url) => {
             r.selectedVtxos[0].value = 1;
             r.expect.maxFare.units = 0n;
-            r.trustedEmulatorKey.fill(0);
+            r.trustedServerKey.fill(0);
             return jsonResponse(200, url.endsWith("/info") ? a.info : a.quote);
         });
         const taxi = new client.TaxiClient({ baseUrl: "https://taxi.example", fetch });

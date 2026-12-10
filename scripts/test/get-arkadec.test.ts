@@ -54,7 +54,7 @@ describe("pinned arkadec download", () => {
     });
 
     it("pins every platform the release builds, under one tag", () => {
-        expect(TAG).toBe("v0.1.0-test");
+        expect(TAG).toBe("v0.1.1");
         expect(Object.values(ASSETS).sort()).toEqual(Object.keys(DIGESTS).sort());
         for (const [name, digest] of Object.entries(DIGESTS)) {
             expect(name).toContain(TAG);

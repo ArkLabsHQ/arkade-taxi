@@ -416,7 +416,6 @@ const covenantFacts = (advance: Advance, config: RuntimeConfig) => {
     const outpoint = advance.outpoint!;
     const script = new DustCovenantScript({
         serverKey: config.serverPubkey,
-        emulatorKey: config.emulatorPubkey,
         vtxoMinAmount: config.vtxoMinAmount,
         params: covenantParamsOf(advance),
     });
@@ -766,9 +765,8 @@ async function classifySpend(
                     ? (facts.script.covenant.reclaim ?? facts.script.covenant.refund)
                     : facts.script.covenant.refund;
         const covenantSigners = [
-            deps.config.serverPubkey,
             ...(leaf === Leaf.RefundSender ? [advance.senderKey] : []),
-            arkade.computeArkadeScriptPublicKey(deps.config.emulatorPubkey, covenantProgram),
+            arkade.computeArkadeScriptPublicKey(deps.config.serverPubkey, covenantProgram),
         ];
         const checkpointTree = directCheckpoint(
             checkpoint,

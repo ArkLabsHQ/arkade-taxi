@@ -148,7 +148,6 @@ async function receiverPaidCarrier(
                 fundingExpiry: { kind: "time", value: floor },
                 payer: "receiver",
                 trustedServerKey: hex.decode(live.info.serverKey),
-                trustedEmulatorKey: hex.decode(live.info.emulatorKey),
                 dust,
                 vtxoMinAmount,
                 hrp: "tark",
@@ -189,7 +188,7 @@ async function receiverPaidCarrier(
         wantAmount: DELIVERED,
         wantAsset: sdkAssetId,
         receiveAddress: quote.covenantAddress,
-        emulatorPubkey: live.emulatorPin,
+        emulatorPubkey: live.operatorPin,
     });
     expect(hex.encode(decodeOffer(hex.decode(offer.offerHex)).makerPublicKey)).toBe(
         hex.encode(makerKey),

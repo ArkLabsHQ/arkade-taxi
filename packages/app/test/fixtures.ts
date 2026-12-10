@@ -4,8 +4,6 @@ import {
     VtxoScript,
     MultisigTapscript,
     CSVMultisigTapscript,
-    defaultEmulatorPubkey,
-    networks,
     asset,
     type ExtendedVirtualCoin,
     type VirtualCoin,
@@ -16,10 +14,10 @@ import type { RuntimeSafety } from "../src/arkade/types";
 import type { QuoteDeps } from "../src/quotes";
 import { LockupClaimError } from "@arkade-taxi/db";
 import { isExposed, type Advance, type Outpoint, type Policy } from "@arkade-taxi/core";
-import { bytesToHex, hexToBytes } from "@arkade-taxi/protocol";
+import { bytesToHex } from "@arkade-taxi/protocol";
 import type { RuntimeConfig } from "../src/config";
 
-// Real curve points: computeArkadeScriptPublicKey lifts the emulator key to do
+// Real curve points: computeArkadeScriptPublicKey lifts the operator key to do
 // point addition, so 32 arbitrary bytes fail with "cannot find square root".
 const xonly = (fill: number) =>
     SingleKey.fromPrivateKey(new Uint8Array(32).fill(fill)).xOnlyPublicKey();
@@ -29,11 +27,7 @@ export const senderKey = await xonly(2);
 export const operatorPrivkey = new Uint8Array(32).fill(3);
 export const operatorKey = await xonly(3);
 export const serverKey = await xonly(4);
-export const emulatorKey = await xonly(5);
-export const providerEmulatorKey = hexToBytes(
-    defaultEmulatorPubkey(networks.regtest).slice(2),
-    "emulator key",
-);
+export const strangerKey = await xonly(5);
 export const senderTree = new VtxoScript([
     MultisigTapscript.encode({ pubkeys: [serverKey, senderKey] }).script,
 ]);
@@ -209,7 +203,6 @@ export const config = (over: Partial<RuntimeConfig> = {}): RuntimeConfig => ({
     arkdUrl: "https://arkd.example",
     indexerUrl: "https://indexer.example",
     esploraUrl: "https://esplora.example/api",
-    emulatorUrl: "https://emulator.example",
     minExpiryHeadroomBlocks: 144n,
     recoveryBroadcastBlocks: 72n,
     recoveryCriticalBlocks: 12n,
@@ -226,11 +219,11 @@ export const config = (over: Partial<RuntimeConfig> = {}): RuntimeConfig => ({
     covenantDeadlineSeconds: 8_640_000n,
     custodyWindowSeconds: 8_640_000n,
     renewalBeforeExpirySeconds: 259_200n,
+    executorReserveSeconds: 900n,
     operatorKey,
     networkName: "regtest",
     serverPubkey: serverKey,
     operatorSignerKey: operatorKey,
-    emulatorPubkey: emulatorKey,
     dust: DUST,
     vtxoMinAmount: VTXO_MIN,
     logLevel: "info",

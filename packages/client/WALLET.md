@@ -4,7 +4,7 @@ Import wallet orchestration from `@arkade-taxi/client/wallet`. The root client e
 
 - `createTaxiSender` takes trusted Arkade context, the server checkpoint script, storage, fresh unreserved coins and transaction coordination. `reserveInputs` must durably exclude selected inputs from every wallet spend before signing. Key the hold by wallet/network, Taxi and `record.transferId`: repeated calls for the same transfer and exact inputs must reacquire its existing hold across retries and restarts. Reject changed inputs under that key. Its journal precedes submission and retains uncertain payments for reconciliation.
 - Sender and claim reservation adapters release without a txid only for a proven unsent attempt. A release carrying the successful txid must retain the hold until every selected input is observed spent. Never release an ambiguous submission on a timeout or tab closure.
-- `createClaimWatch` verifies configured server, emulator and operator keys before exposing offers.
+- `createClaimWatch` verifies configured server and operator keys before exposing offers.
 - `TaxiClaimQueue` coordinates claims against fresh unreserved coins. Free verified claims are automatic with coordination enabled; paid claims require `claim(key)`. `setActive(false)` revokes in-flight authorization, and `dispose()` revokes the departed wallet context.
 - `TaxiActivityStore` persists and reconciles activity without turning a history failure into a payment failure.
 - `payAssetRequest` negotiates receiver-paid carriers, falls back before funding and preserves uncertain funding results.
@@ -17,11 +17,11 @@ A confirmed send still returns its txid if reservation release fails; `onHistory
 
 Wallet adapters must supply all reservations, a transaction lock shared by sends and claims, active authorization and wallet reload. `FailedDirectTaxi.forget()` overrides the local journal only. The operator may still finish that submission, so retrying can pay twice.
 
-The shared-regtest test uses two real SDK wallets to send exactly 50 sats, recycle the verified delivery into one spendable receiver coin, and prove the Taxi float is repaid. It runs the Taxi profile of `ArkLabsHQ/arkade-regtest` at `185da8e2863fb461d12b898a0a692b0623476254`.
+The shared-regtest test uses two real SDK wallets to send exactly 50 sats, recycle the verified delivery into one spendable receiver coin, and prove the Taxi float is repaid. It runs the Taxi profile of `ArkLabsHQ/arkade-regtest` at `206768d2ca85068d460f6ae8316c8d5d2cf9e8bf`.
 
 ```sh
 git clone https://github.com/ArkLabsHQ/arkade-regtest.git arkade-regtest
-git -C arkade-regtest checkout 185da8e2863fb461d12b898a0a692b0623476254
+git -C arkade-regtest checkout 206768d2ca85068d460f6ae8316c8d5d2cf9e8bf
 pnpm -r build
 docker build -t arkade-taxi:regtest .
 pnpm regtest:up:client

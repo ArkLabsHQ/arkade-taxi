@@ -26,6 +26,12 @@ jobs:
             - run: pnpm lint
             - run: pnpm test
             - run: pnpm format:check
+            # arkd's own signer replaced the emulator; only the SDK's packet class keeps the name.
+            - name: No emulator in package sources
+              run: |
+                  if git grep -inE 'emulator' packages/*/src | grep -vE 'EmulatorPacket|getEmulatorPacket'; then
+                    exit 1
+                  fi
 
     vectors:
         runs-on: ubuntu-latest
@@ -38,14 +44,14 @@ jobs:
                   cache: pnpm
             - uses: actions/setup-go@v6
               with:
-                  go-version: "1.26"
+                  go-version: "1.27"
             - run: pnpm install --frozen-lockfile
             # arkadec ships only as a digest-pinned pre-release asset, so the tag
             # can move under us; this diff, not the tag, is what pins the
             # covenant's bytes.
             - run: pnpm artifact
             - run: git diff --exit-code packages/covenant/contracts packages/covenant/src/dust-covenant-artifact.ts
-            # Executes the covenant's leaves in the emulator engine instead of comparing
+            # Executes the covenant's leaves in arkd's Arkade Script engine instead of comparing
             # bytes, so it fails when a leaf's semantics change while its bytes
             # still match a stale fixture. Clones the ref named in vectors.json.
             - run: node packages/covenant/test/engine/run.mjs

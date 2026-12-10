@@ -9,7 +9,8 @@ export interface FillRequestBody {
     /** The receive quote whose covenant and reservation this fills. */
     quoteId: string;
     /** base64 PSBT. Each non-Taxi input is signed by every key its spend leaf names but the
-     * server's and a gated input's tweaked emulator key; the Taxi's are left unsigned. */
+     * operator's plain key and a gated input's script-tweaked operator key; the Taxi's are
+     * left unsigned. */
     arkTx: string;
     /** base64 PSBTs, one per arkTx input, index-aligned. */
     checkpoints: string[];

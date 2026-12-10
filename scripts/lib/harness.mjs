@@ -171,6 +171,7 @@ const ISOLATED_TESTS = [
     "e2e/fill-undersigned.e2e.test.ts",
     "e2e/fill-pending.e2e.test.ts",
     "e2e/keeper-renewal.e2e.test.ts",
+    "e2e/executor-renewal.e2e.test.ts",
 ];
 
 /** Taxi settings one isolated stack runs with: a covenant due within minutes has to be
@@ -181,7 +182,75 @@ export const ISOLATED_TAXI_ENV = {
         TAXI_RECOVERY_BROADCAST_SECONDS: "240",
         TAXI_RECOVERY_CRITICAL_SECONDS: "60",
     },
+    // Mirrors EXECUTOR_RESERVE. A reserve at or above arkd's tree would renew every
+    // successor at once, and its intent would hold the coin a claim spends.
+    "e2e/executor-renewal.e2e.test.ts": {
+        TAXI_MIN_EXPIRY_HEADROOM_SECONDS: "300",
+        TAXI_RECOVERY_BROADCAST_SECONDS: "240",
+        TAXI_RECOVERY_CRITICAL_SECONDS: "60",
+        TAXI_EXECUTOR_RESERVE_SECONDS: "7200",
+    },
 };
+
+export const EXECUTOR_TEST = "e2e/executor-renewal.e2e.test.ts";
+/** v0.0.7 runs with no emulator; the regtest `executor` profile would start one. */
+export const EXECUTOR_IMAGES = {
+    executor:
+        "ghcr.io/arkade-os/executor:v0.0.7@sha256:617cf022cc42d3e738b70b2a4407cffa6d2508ce331a85a7b2a2923b68288999",
+    postgres:
+        "postgres:17.8@sha256:69dddb030ab69d669d8d7c6abf67aeb448178e5270d5f123a21f4f7ac8b46a24",
+};
+
+/** The Executor and its database, run-scoped on the stack network beside arkd. */
+export function buildExecutorRunArgs({ project, network }) {
+    isolatedProject(project);
+    if (network !== `${project}_default`)
+        throw new Error("the Executor requires the project default network");
+    const pg = `${project}-executor-pg`;
+    const executor = `${project}-executor`;
+    const run = (name, args) => [
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--network",
+        network,
+        "--label",
+        `dev.arkade-taxi.e2e-project=${project}`,
+        ...args,
+    ];
+    return {
+        containers: [executor, pg],
+        url: `http://${executor}:7080`,
+        pg: run(pg, [
+            "-e",
+            "POSTGRES_HOST_AUTH_METHOD=trust",
+            "-e",
+            "POSTGRES_DB=executor",
+            "--tmpfs",
+            "/var/lib/postgresql/data",
+            EXECUTOR_IMAGES.postgres,
+        ]),
+        executor: run(executor, [
+            "-p",
+            "127.0.0.1::7080",
+            ...[
+                "EXECUTOR_LOG_LEVEL=5",
+                `EXECUTOR_DATABASE_URL=postgres://postgres@${pg}:5432/executor?sslmode=disable`,
+                "EXECUTOR_ARK_URL=arkd:7070",
+                "EXECUTOR_ELECTRUM_URL=tcp://fulcrum:50001",
+                `EXECUTOR_BATCH_COSIGNER_KEY=${"00".repeat(31)}01`,
+                `EXECUTOR_SEALING_KEY=${"00".repeat(31)}02`,
+                "EXECUTOR_EXPLORER_URL=http://mempool_web/api",
+                "EXECUTOR_MIN_DELEGATION_EXPIRY=0",
+                "EXECUTOR_PUBLIC_REGISTRY=true",
+                "EXECUTOR_PUBLIC_RATE_LIMIT=0",
+                "EXECUTOR_RESERVE=2h",
+            ].flatMap((entry) => ["-e", entry]),
+            EXECUTOR_IMAGES.executor,
+        ]),
+    };
+}
 
 /** The artifact sub-directory one isolated run writes to. */
 export const isolatedLabel = (file) => file.replace(/^.*\//, "").replace(/\.e2e\.test\.ts$/, "");
@@ -210,7 +279,7 @@ export function resolveTask12Tests(args) {
 }
 
 export function resolveE2eOptions(args, { ci = process.env.CI } = {}) {
-    const options = { mode: "full", emulatorImage: undefined };
+    const options = { mode: "full" };
     const paths = [];
     const seen = new Set();
     for (let index = 0; index < args.length; index++) {
@@ -223,15 +292,10 @@ export function resolveE2eOptions(args, { ci = process.env.CI } = {}) {
             throw new Error(
                 'Wallet browser tests moved to the wallet repository: node --experimental-eventsource scripts/taxi-native-ci.mjs "Google Chrome"',
             );
-        if (!["--direct", "--emulator-image"].includes(arg) || seen.has(arg))
+        if (arg !== "--direct" || seen.has(arg))
             throw new Error(`unsupported or repeated E2E option: ${arg}`);
         seen.add(arg);
-        if (arg === "--direct") options.mode = "direct";
-        else {
-            const value = args[++index];
-            if (!value || value.startsWith("--")) throw new Error(`${arg} requires a value`);
-            options.emulatorImage = value;
-        }
+        options.mode = "direct";
     }
     if (seen.size && ci && ci !== "false")
         throw new Error("local E2E options are forbidden in CI; run the complete default suite");
@@ -882,6 +946,33 @@ export function assertConfiguredArkDelays(environment, expected) {
         verified[key] = String(actual);
     }
     return verified;
+}
+
+/** No emulator runs, and arkd, its signer and its wallet run the pinned images. */
+export function assertNativeSigner(candidates, images) {
+    const service = (candidate) => candidate?.Config?.Labels?.["com.docker.compose.service"];
+    const services = candidates.map(service).sort();
+    if (services.includes("emulator")) throw new Error("an emulator container runs in the stack");
+    const pinned = {
+        arkd: images.ARKD_IMAGE,
+        "arkd-signer": images.ARKD_SIGNER_IMAGE,
+        "arkd-wallet": images.ARKD_WALLET_IMAGE,
+    };
+    for (const [name, image] of Object.entries(pinned)) {
+        const actual = candidates.filter((candidate) => service(candidate) === name);
+        if (actual.length !== 1 || actual[0].Config.Image !== image)
+            throw new Error(`${name} does not run the pinned image ${image}`);
+    }
+    return { emulatorAbsent: true, services, images: pinned };
+}
+
+/** arkd's reported version, required to parse and to be at least 0.9.27. */
+export function assertNativeArkdVersion(version) {
+    const parsed = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(version ?? "").trim());
+    const [major, minor, patch] = parsed ? parsed.slice(1).map(Number) : [];
+    if (!parsed || major * 1e6 + minor * 1e3 + patch < 9_027)
+        throw new Error(`arkd reports version ${JSON.stringify(version)}, below 0.9.27`);
+    return version;
 }
 
 export function assertOwnedServiceEnvironment(candidates, expected) {

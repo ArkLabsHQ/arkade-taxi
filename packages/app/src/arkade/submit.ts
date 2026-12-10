@@ -380,7 +380,6 @@ export function validateLockupSubmission(
     } else {
         const covenant = new DustCovenantScript({
             serverKey: config.serverPubkey,
-            emulatorKey: config.emulatorPubkey,
             vtxoMinAmount: config.vtxoMinAmount,
             params: covenantParamsOf(advance),
         });

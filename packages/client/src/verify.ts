@@ -2,10 +2,10 @@
  * The security-critical file. A quote is an operator's claim about a covenant
  * the client is about to fund; nothing here trusts it.
  *
- * The address rebuild in step 8 is only meaningful because steps 2 and 3 pin
- * the Arkade operator and emulator keys against ones the caller already trusts.
- * An operator naming an emulator it controls would derive an address that
- * agrees with its own quote.
+ * The address rebuild in step 8 is only meaningful because step 2 pins the
+ * Arkade operator key, which every covenant leaf is tweaked from, against the one
+ * the caller already trusts. An operator naming a signer it controls would derive
+ * an address that agrees with its own quote.
  */
 
 import {
@@ -76,7 +76,6 @@ export interface VerifyQuoteArgs {
     info: InfoResponse;
     expect: QuoteExpectation;
     trustedServerKey: Uint8Array;
-    trustedEmulatorKey: Uint8Array;
     vtxoMinAmount: bigint;
     hrp: string;
     senderInputs: FundingInputValue[];
@@ -124,7 +123,7 @@ export const assertExitDelayFloor = (
 
 export function verifyQuote(args: VerifyQuoteArgs): VerifiedQuote {
     args = immutablePlainCopy(args, "quote verification request");
-    const { expect, trustedServerKey, trustedEmulatorKey, vtxoMinAmount, hrp } = args;
+    const { expect, trustedServerKey, vtxoMinAmount, hrp } = args;
 
     const info = rewrap(VerificationErrorCode.MalformedInfo, () => decodeInfo(args.info));
 
@@ -133,12 +132,6 @@ export function verifyQuote(args: VerifyQuoteArgs): VerifiedQuote {
         reject(
             VerificationErrorCode.ServerKey,
             "operator named an Arkade operator key you do not trust",
-        );
-    }
-    if (!sameBytes(info.emulatorKey, trustedEmulatorKey)) {
-        reject(
-            VerificationErrorCode.EmulatorKey,
-            "operator named an emulator key you do not trust",
         );
     }
 
@@ -245,7 +238,6 @@ export function verifyQuote(args: VerifyQuoteArgs): VerifiedQuote {
         () =>
             new DustCovenantScript({
                 serverKey: trustedServerKey,
-                emulatorKey: trustedEmulatorKey,
                 params,
                 vtxoMinAmount,
             }),

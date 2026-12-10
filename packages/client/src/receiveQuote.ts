@@ -52,7 +52,6 @@ export interface VerifyReceiveQuoteArgs {
     info: InfoResponse;
     expect: ReceiveQuoteExpectation;
     trustedServerKey: Uint8Array;
-    trustedEmulatorKey: Uint8Array;
     dust: bigint;
     vtxoMinAmount: bigint;
     hrp: string;
@@ -98,8 +97,6 @@ export function verifyReceiveQuote(raw: VerifyReceiveQuoteArgs): VerifiedReceive
     const { expect } = args;
     if (!sameBytes(info.serverKey, args.trustedServerKey))
         reject(VerificationErrorCode.ServerKey, "receive quote names an untrusted server");
-    if (!sameBytes(info.emulatorKey, args.trustedEmulatorKey))
-        reject(VerificationErrorCode.EmulatorKey, "receive quote names an untrusted emulator");
     if (info.dust !== args.dust || info.vtxoMinAmount !== args.vtxoMinAmount)
         reject(VerificationErrorCode.Dust, "advertised server limits differ from trusted limits");
     if (info.paused) reject(VerificationErrorCode.MalformedInfo, "operator policy is paused");
@@ -261,7 +258,6 @@ export function verifyReceiveQuote(raw: VerifyReceiveQuoteArgs): VerifiedReceive
     try {
         script = new DustCovenantScript({
             serverKey: args.trustedServerKey,
-            emulatorKey: args.trustedEmulatorKey,
             params: quote.params,
             vtxoMinAmount: args.vtxoMinAmount,
         });

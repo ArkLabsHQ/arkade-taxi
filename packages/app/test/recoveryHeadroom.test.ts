@@ -25,15 +25,7 @@ import type { ServerDeps } from "../src/server";
 import { createRoutes } from "../src/routes";
 import { arkInfo } from "./arkade/fixtures";
 import { buildRequest, unroll } from "./arkade/lockupFixtures";
-import {
-    config,
-    emulatorKey,
-    fundingCoin,
-    NOW,
-    policy,
-    providerEmulatorKey,
-    quoteBody,
-} from "./fixtures";
+import { config, strangerKey, fundingCoin, NOW, policy, quoteBody } from "./fixtures";
 
 const current = vi.hoisted(() => ({ value: undefined as Harness | undefined }));
 vi.mock("../src/config", async (original) => ({
@@ -63,7 +55,10 @@ vi.mock("../src/arkade/operatorWallet", async (original) => {
                 },
             });
             Object.assign(runtime.providers.indexerProvider, h.indexer);
-            runtime.providers.emulatorProvider.submitTx = h.submit;
+            Object.assign(runtime.providers.arkProvider, {
+                submitTx: h.submit,
+                finalizeTx: async () => {},
+            });
             h.runtime = runtime;
             return runtime;
         },
@@ -159,7 +154,8 @@ interface Harness {
         arkTx: string,
         checkpoints: string[],
     ): Promise<{
-        signedArkTx: string;
+        arkTxid: string;
+        finalArkTx: string;
         signedCheckpointTxs: string[];
     }>;
     submissions: number;
@@ -202,7 +198,6 @@ async function boot(blocker = "vtxo_expiry_headroom", failure?: string, chainTim
     const covenant = new DustCovenantScript({
         params: request.params,
         serverKey: cfg.serverPubkey,
-        emulatorKey: cfg.emulatorPubkey,
         vtxoMinAmount: cfg.vtxoMinAmount,
     });
     request.covenantAddress = covenant.address(cfg.addressHrp, cfg.serverPubkey).encode();
@@ -226,7 +221,8 @@ async function boot(blocker = "vtxo_expiry_headroom", failure?: string, chainTim
         expiresAt: NOW - 40,
     };
     const txs = new Map<string, string>();
-    let response: { signedArkTx: string; signedCheckpointTxs: string[] } | undefined;
+    let response:
+        { arkTxid: string; finalArkTx: string; signedCheckpointTxs: string[] } | undefined;
     let started!: () => void;
     const startup = new Promise<void>((resolve) => (started = resolve));
     const h: Harness = {
@@ -257,15 +253,9 @@ async function boot(blocker = "vtxo_expiry_headroom", failure?: string, chainTim
                     if (h.failure === "server") throw new Error("operator unavailable");
                     return arkInfo({
                         ...(h.failure === "identity"
-                            ? { signerPubkey: hex.encode(emulatorKey) }
+                            ? { signerPubkey: hex.encode(strangerKey) }
                             : {}),
                     });
-                },
-            },
-            emulatorProvider: {
-                getInfo: async () => {
-                    if (h.failure === "emulator") throw new Error("emulator unavailable");
-                    return { signerPubkey: hex.encode(providerEmulatorKey) };
                 },
             },
         },
@@ -313,7 +303,7 @@ async function boot(blocker = "vtxo_expiry_headroom", failure?: string, chainTim
                                                 base64.decode(response.signedCheckpointTxs[0]!),
                                             ).id,
                                             arkTxId: Transaction.fromPSBT(
-                                                base64.decode(response.signedArkTx),
+                                                base64.decode(response.finalArkTx),
                                             ).id,
                                         }
                                       : {}),
@@ -327,28 +317,27 @@ async function boot(blocker = "vtxo_expiry_headroom", failure?: string, chainTim
         submissions: 0,
         submit: async (arkTx, checkpoints) => {
             h.submissions++;
-            if (h.failure === "recovery") throw new Error("emulator submission failed");
+            if (h.failure === "recovery") throw new Error("arkd submission failed");
             const unsigned = Transaction.fromPSBT(base64.decode(arkTx));
             const script = Extension.fromTx(unsigned).getEmulatorPacket()!.entries[0]!.script;
             const integer = (bytes: Uint8Array) => BigInt(`0x${hex.encode(bytes)}`);
-            const original = integer(new Uint8Array(32).fill(5));
+            const original = integer(new Uint8Array(32).fill(4));
             const curve = secp256k1.Point.CURVE();
             const point = secp256k1.Point.BASE.multiply(original);
             const normalized = point.y & 1n ? curve.n - original : original;
             const privateKey = (normalized + integer(arkade.arkadeScriptHash(script))) % curve.n;
-            const emulator = SingleKey.fromPrivateKey(
+            const operator = SingleKey.fromPrivateKey(
                 hex.decode(privateKey.toString(16).padStart(64, "0")),
             );
-            const server = SingleKey.fromPrivateKey(new Uint8Array(32).fill(4));
             const sign = async (encoded: string) => {
-                let tx = await server.sign(Transaction.fromPSBT(base64.decode(encoded)), [0]);
-                tx = await emulator.sign(tx, [0]);
+                const tx = await operator.sign(Transaction.fromPSBT(base64.decode(encoded)), [0]);
                 const signed = base64.encode(tx.toPSBT());
                 txs.set(tx.id, signed);
                 return signed;
             };
             response = {
-                signedArkTx: await sign(arkTx),
+                arkTxid: unsigned.id,
+                finalArkTx: await sign(arkTx),
                 signedCheckpointTxs: await Promise.all(checkpoints.map(sign)),
             };
             return response;
@@ -491,7 +480,6 @@ describe("CLI recovery under admission inventory degradation", () => {
     it.each([
         ["identity", "server_identity_mismatch"],
         ["server", "server_unavailable"],
-        ["emulator", "emulator_unavailable"],
         ["height", "chain_tip_unavailable"],
         ["time", "chain_tip_unavailable"],
         ["sync", "wallet_unsynced"],

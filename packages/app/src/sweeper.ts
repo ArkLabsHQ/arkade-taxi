@@ -1,9 +1,15 @@
-import { advanceKind, type Advance, type ExpiryDeadline } from "@arkade-taxi/core";
+import {
+    advanceKind,
+    type Advance,
+    type ExpiryDeadline,
+    type RenewalWindows,
+} from "@arkade-taxi/core";
 import type { RuntimeConfig } from "./config";
 import type { ObservedCovenant } from "./watcher";
 import type { AdvanceStore } from "./quotes";
 import {
     RecoveryArtifactError,
+    RecoveryResponseLostError,
     RecoverySourceUnavailableError,
     type RecoverySubmission,
 } from "./arkade/recovery";
@@ -25,6 +31,8 @@ export interface SweeperDeps {
         | "recoveryBroadcastSeconds"
         | "recoveryCriticalSeconds"
     >;
+    /** The coin-expiry alarms, held back while an Executor renews (`renewalWindows`). */
+    renewalWindows?: Pick<RenewalWindows, "warningSeconds" | "criticalSeconds">;
     policy?: {
         get(): { paused: boolean };
         update(patch: { paused?: boolean }, actor?: string): unknown;
@@ -141,8 +149,8 @@ export function createSweeper(deps: SweeperDeps): Sweeper {
                 ? deps.config.recoveryCriticalBlocks
                 : deps.config.recoveryBroadcastBlocks;
         return critical
-            ? deps.config.recoveryCriticalSeconds
-            : deps.config.recoveryBroadcastSeconds;
+            ? (deps.renewalWindows?.criticalSeconds ?? deps.config.recoveryCriticalSeconds)
+            : (deps.renewalWindows?.warningSeconds ?? deps.config.recoveryBroadcastSeconds);
     };
 
     const deadline = (
@@ -232,7 +240,8 @@ export function createSweeper(deps: SweeperDeps): Sweeper {
 
     const hasRecoveryFailure = (advance: Advance): boolean =>
         advance.recoveryPhase === "failed" ||
-        (advance.recoveryPhase === "prepared" && advance.failureCode !== undefined) ||
+        ((advance.recoveryPhase === "prepared" || advance.recoveryPhase === "responded") &&
+            advance.failureCode !== undefined) ||
         (advance.state === "locked" && unbuilt.has(advance.id));
 
     const deadlineWithFailure = (
@@ -282,7 +291,8 @@ export function createSweeper(deps: SweeperDeps): Sweeper {
             const message = sanitizeOperationalError(error, "recovery failed");
             const errorCode =
                 error instanceof RecoveryArtifactError ||
-                error instanceof RecoverySourceUnavailableError
+                error instanceof RecoverySourceUnavailableError ||
+                error instanceof RecoveryResponseLostError
                     ? error.code
                     : "recovery_submission_ambiguous";
             if (error instanceof RecoverySourceUnavailableError) unbuilt.set(a.id, error.code);

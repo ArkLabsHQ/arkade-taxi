@@ -1,15 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { bytesToHex } from "@arkade-taxi/protocol";
-import { config, emulatorKey } from "../fixtures";
+import { config, strangerKey } from "../fixtures";
 import { verifyProviders, withinVtxoMaxAmount } from "../../src/arkade/providers";
 import { arkInfo } from "./fixtures";
-import { defaultEmulatorPubkey, networks } from "@arkade-os/sdk";
-
-const pinnedEmulatorKey = defaultEmulatorPubkey(networks.regtest);
-
 const providers = (info = arkInfo()) => ({
     arkProvider: { getInfo: async () => info },
-    emulatorProvider: { getInfo: async () => ({ signerPubkey: pinnedEmulatorKey }) },
 });
 
 describe("withinVtxoMaxAmount", () => {
@@ -33,10 +28,9 @@ describe("provider verification", () => {
     it.each([
         [{ signerPubkey: "11".repeat(32) }, "server_identity_mismatch"],
         [{ network: "bitcoin" }, "network_mismatch"],
-        [{ network: "testnet" }, "emulator_key_unavailable"],
         [{ network: "unknown" }, "network_unknown"],
         [{ checkpointTapscript: "" }, "server_unroll_invalid"],
-        [{ forfeitPubkey: "02" + bytesToHex(emulatorKey) }, "server_unroll_invalid"],
+        [{ forfeitPubkey: "02" + bytesToHex(strangerKey) }, "server_unroll_invalid"],
     ] as const)("fails closed for incompatible info %j", async (over, blocker) => {
         const result = await verifyProviders(
             config({ addressHrp: "tark" }),
@@ -53,31 +47,37 @@ describe("provider verification", () => {
         expect(result.blockers).toContain("provider_exit_delay_invalid");
     });
 
-    it("does not expose provider errors or accept an unknown emulator", async () => {
+    it("does not expose provider errors", async () => {
         const deps = providers();
-        deps.emulatorProvider.getInfo = async () => {
+        deps.arkProvider.getInfo = async () => {
             throw new Error("secret payload");
         };
         const result = await verifyProviders(config({ addressHrp: "tark" }), deps);
         expect(result.providerIdentityOk).toBe(false);
-        expect(result.blockers).toEqual(["emulator_unavailable"]);
+        expect(result.blockers).toEqual(["server_unavailable"]);
         expect(JSON.stringify(result.blockers)).not.toContain("secret payload");
     });
 
-    it("rejects an emulator identity that differs from the SDK network pin", async () => {
-        const deps = providers();
-        deps.emulatorProvider.getInfo = async () => ({ signerPubkey: "11".repeat(32) });
-        const result = await verifyProviders(config({ addressHrp: "tark" }), deps);
-        expect(result.providerIdentityOk).toBe(false);
-        expect(result.blockers).toContain("emulator_identity_mismatch");
-    });
+    it.each(["v0.9.26", "0.9.25", "v0.8.99"])(
+        "blocks an arkd whose signer runs no Arkade Script (%s)",
+        async (version) => {
+            const result = await verifyProviders(
+                config({ addressHrp: "tark" }),
+                providers(arkInfo({ version })),
+            );
+            expect(result.providerIdentityOk).toBe(false);
+            expect(result.blockers).toContain("server_version_unsupported");
+        },
+    );
 
-    it("uses the MutinyNet emulator key pinned by the SDK", async () => {
-        const pinned = defaultEmulatorPubkey(networks.mutinynet);
-        const deps = providers(arkInfo({ network: "mutinynet" }));
-        deps.emulatorProvider.getInfo = async () => ({ signerPubkey: pinned });
-        const result = await verifyProviders(config({ addressHrp: "tark" }), deps);
-        expect(bytesToHex(result.emulatorPubkey!)).toBe(pinned.slice(2));
-        expect(result.blockers).not.toContain("emulator_identity_mismatch");
-    });
+    it.each(["v0.9.27", "0.9.27", " v0.9.27 ", "v0.9.27-rc.1", "v0.10.0", "v1.0.0", "", "dev"])(
+        "accepts arkd %j: 0.9.27 or later, with or without a v, or a version it cannot read",
+        async (version) => {
+            const result = await verifyProviders(
+                config({ addressHrp: "tark" }),
+                providers(arkInfo({ version })),
+            );
+            expect(result.blockers).toEqual([]);
+        },
+    );
 });

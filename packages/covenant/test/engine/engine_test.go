@@ -1,5 +1,5 @@
-// Executes the committed covenant vectors in the emulator's arkade engine, through
-// the ReadArkadeScript -> Execute path its SubmitTx uses. Run via run.mjs.
+// Executes the committed covenant vectors in the Arkade Script engine arkd's signer
+// runs, through the ReadArkadeScript -> Execute path. Run via run.mjs.
 package taxi_test
 
 import (
@@ -17,18 +17,19 @@ import (
 	"github.com/arkade-os/emulator/pkg/arkade"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
 )
 
 const (
-	leafRecycle = 0
-	leafRefund  = 2
-	leafReclaim = 3
-	leafRenew   = 5
+	leafRecycle  = 0
+	leafPurchase = 1
+	leafRefund   = 2
+	leafReclaim  = 3
+	leafRenew    = 4
 	coinSats    = int64(1000)
 )
 
@@ -47,8 +48,10 @@ type vector struct {
 		AssetIndex           uint16  `json:"assetIndex"`
 		ReceiverFareCurrency *string `json:"receiverFareCurrency"`
 		ReceiverFareUnits    uint64  `json:"receiverFareUnits"`
+		ClaimMode            *string `json:"claimMode"`
 	} `json:"params"`
 	Recycle  string   `json:"recycle"`
+	Purchase string   `json:"purchase"`
 	Refund   string   `json:"refund"`
 	Reclaim  string   `json:"reclaim"`
 	Renew    string   `json:"renew"`
@@ -57,9 +60,8 @@ type vector struct {
 }
 
 type fixture struct {
-	ServerKey   string   `json:"serverKey"`
-	EmulatorKey string   `json:"emulatorKey"`
-	Cases       []vector `json:"cases"`
+	ServerKey string   `json:"serverKey"`
+	Cases     []vector `json:"cases"`
 }
 
 func load(t *testing.T) fixture {
@@ -190,7 +192,7 @@ func run(t *testing.T, f fixture, v vector, leaf, script []byte, s spend) error 
 	ptx.Inputs[s.vin].TaprootLeafScript = []*psbt.TaprootTapLeafScript{
 		{Script: leaf, LeafVersion: txscript.BaseLeafVersion},
 	}
-	program, err := arkade.ReadArkadeScript(ptx, pubkey(t, f.EmulatorKey), entry)
+	program, err := arkade.ReadArkadeScript(ptx, pubkey(t, f.ServerKey), entry)
 	if err != nil {
 		return err
 	}
@@ -264,12 +266,12 @@ func TestInputOneValue(t *testing.T) {
 			}{
 				"refund": {decode(t, v.Leaves[leafRefund]), refund, twoInputs(t, v, walletScript(9), v.Params.Topup)},
 				"refund under recycle's signer set": {
-					multisig(t, pubkey(t, f.ServerKey), arkade.ComputeArkadeScriptPublicKey(
-						pubkey(t, f.EmulatorKey), arkade.ArkadeScriptHash(refund))),
+					multisig(t, arkade.ComputeArkadeScriptPublicKey(
+						pubkey(t, f.ServerKey), arkade.ArkadeScriptHash(refund))),
 					refund, twoInputs(t, v, walletScript(9), v.Params.Topup),
 				},
 			}
-			if v.Params.ReceiverFareCurrency == nil {
+			if v.Params.ReceiverFareCurrency == nil && v.Params.ClaimMode == nil {
 				cases["recycle"] = struct {
 					leaf, script []byte
 					valid        spend
@@ -482,6 +484,39 @@ func TestRenew(t *testing.T) {
 					c.intent = message
 					requireRejected(t, run(t, f, v, leaf, script, c))
 				})
+			}
+		})
+	}
+}
+
+// The mode is a literal in both claim scripts, so the forbidden claim fails in the
+// script itself; nothing but the engine stands between a spender and that leaf.
+func TestClaimMode(t *testing.T) {
+	f := load(t)
+	for _, v := range f.Cases {
+		t.Run(v.Name, func(t *testing.T) {
+			purchase := spend{
+				ins:      []*wire.TxOut{{Value: lockup(v), PkScript: decode(t, v.PkScript)}},
+				outs:     []*wire.TxOut{{Value: lockup(v), PkScript: p2tr(decode(t, v.Params.ReceiverKey))}},
+				assetIn:  []uint64{7},
+				assetOut: []uint64{7},
+			}
+			purchaseErr := run(t, f, v, decode(t, v.Leaves[leafPurchase]), decode(t, v.Purchase), purchase)
+			recycle := twoInputs(t, v, p2tr(decode(t, v.Params.ReceiverKey)), v.Params.Topup)
+			recycleErr := run(t, f, v, decode(t, v.Leaves[leafRecycle]), decode(t, v.Recycle), recycle)
+			mode := ""
+			if v.Params.ClaimMode != nil {
+				mode = *v.Params.ClaimMode
+			}
+			switch mode {
+			case "recycle":
+				requireRejected(t, purchaseErr)
+			case "purchase":
+				require.NoError(t, purchaseErr)
+				requireRejected(t, recycleErr)
+			default:
+				require.NoError(t, purchaseErr)
+				require.NoError(t, recycleErr)
 			}
 		})
 	}

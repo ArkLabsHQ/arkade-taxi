@@ -1,0 +1,4 @@
+time="2026-12-09T22:03:55Z" level=debug msg="method=/ark.v1.IndexerService/GetVirtualTxs duration=1ms metadata={\"x-sdk-version\":\"ts-sdk/0.5.21\"}"
+time="2026-12-09T22:03:55Z" level=warning msg="offchain tx 60b80ca8211b88ee630c9748e0cf407adc30be5b6789ff6ab4becc94af266bf5 failed" error="FORFEIT_CLOSURE_LOCKED (11): closure is CLTV locked, 1796853984 > 1796853658 (block time)"
+time="2026-12-09T22:03:55Z" level=warning msg="method=/ark.v1.ArkService/SubmitTx duration=23ms metadata={\"x-build-version\":\"0.9.9\",\"x-digest\":\"4a3ebe8dd7bf1c53df6d191185cbadb5f88c2c6dc89c86e40de0c762c07ba5cb\",\"x-sdk-version\":\"ts-sdk/0.5.21\"}" error="FORFEIT_CLOSURE_LOCKED (11): closure is CLTV locked, 1796853984 > 1796853658 (block time)"
+time="2026-12-09T22:03:55Z" level=debug msg="added or updated offchain tx 60b80ca8211b88ee630c9748e0cf407adc30be5b6789ff6ab4becc94af266bf5"

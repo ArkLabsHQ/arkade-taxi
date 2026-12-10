@@ -14,10 +14,8 @@ export interface TaxiConfig {
     adminOperator?: string;
     arkdUrl: string;
     indexerUrl: string;
-    emulatorUrl: string;
     esploraUrl?: string;
     publicArkdUrl?: string;
-    publicEmulatorUrl?: string;
     minExpiryHeadroomBlocks: bigint;
     recoveryBroadcastBlocks: bigint;
     recoveryCriticalBlocks: bigint;
@@ -51,6 +49,9 @@ export interface TaxiConfig {
     delegateeUrl?: string;
     /** How long before a covenant coin expires it is renewed, by either. */
     renewalBeforeExpirySeconds: bigint;
+    /** The Executor's `EXECUTOR_RESERVE`: it renews this long before expiry, not at the
+     * template's window, and the keeper and alarms wait for it (`renewalWindows`). */
+    executorReserveSeconds: bigint;
     logLevel: LogLevel;
 }
 
@@ -61,7 +62,6 @@ export interface RuntimeConfig extends TaxiConfig {
     networkName: keyof typeof ESPLORA_URL;
     esploraUrl: string;
     serverPubkey: Uint8Array;
-    emulatorPubkey: Uint8Array;
     dust: bigint;
     vtxoMinAmount: bigint;
     addressHrp: string;
@@ -78,9 +78,7 @@ export const SHOWN_CONFIG = {
     dbPath: "TAXI_DB_PATH",
     arkdUrl: "TAXI_ARKD_URL",
     indexerUrl: "TAXI_ARKD_URL",
-    emulatorUrl: "TAXI_EMULATOR_URL",
     publicArkdUrl: "TAXI_PUBLIC_ARKD_URL",
-    publicEmulatorUrl: "TAXI_PUBLIC_EMULATOR_URL",
     operatorMinReserveSats: "TAXI_OPERATOR_MIN_RESERVE_SATS",
     minExpiryHeadroomBlocks: "TAXI_MIN_EXPIRY_HEADROOM_BLOCKS",
     recoveryBroadcastBlocks: "TAXI_RECOVERY_BROADCAST_BLOCKS",
@@ -97,13 +95,13 @@ export const SHOWN_CONFIG = {
     custodyWindowSeconds: "TAXI_CUSTODY_WINDOW_SECONDS",
     delegateeUrl: "TAXI_DELEGATEE_URL",
     renewalBeforeExpirySeconds: "TAXI_RENEWAL_BEFORE_EXPIRY_SECONDS",
+    executorReserveSeconds: "TAXI_EXECUTOR_RESERVE_SECONDS",
     logLevel: "TAXI_LOG_LEVEL",
     operatorKey: null,
     operatorSignerKey: null,
     networkName: null,
     esploraUrl: "TAXI_ESPLORA_URL",
     serverPubkey: null,
-    emulatorPubkey: null,
     dust: null,
     vtxoMinAmount: null,
     addressHrp: null,
@@ -219,10 +217,8 @@ const SCHEMA = z
             .refine((s) => !ACTOR_CONTROL_CHARS.test(s), "must not contain control characters")
             .optional(),
         TAXI_ARKD_URL: url,
-        TAXI_EMULATOR_URL: url,
         TAXI_ESPLORA_URL: url.optional(),
         TAXI_PUBLIC_ARKD_URL: url.optional(),
-        TAXI_PUBLIC_EMULATOR_URL: url.optional(),
         TAXI_MIN_EXPIRY_HEADROOM_BLOCKS: positiveSats.default("144"),
         TAXI_RECOVERY_BROADCAST_BLOCKS: positiveSats.default("72"),
         TAXI_RECOVERY_CRITICAL_BLOCKS: positiveSats.default("12"),
@@ -253,6 +249,8 @@ const SCHEMA = z
         TAXI_RENEWAL_BEFORE_EXPIRY_SECONDS: positiveSats
             .refine((v) => v <= 4_294_967_295n, "must fit a uint32")
             .default("259200"),
+        // The Executor's own EXECUTOR_RESERVE default, 15 minutes.
+        TAXI_EXECUTOR_RESERVE_SECONDS: positiveSats.default("900"),
         TAXI_LOG_LEVEL: z.enum(LOG_LEVELS).default("info"),
     })
     .superRefine((v, ctx) => {
@@ -282,6 +280,15 @@ const SCHEMA = z
                 code: z.ZodIssueCode.custom,
                 path: ["TAXI_VTXO_RENEWAL_THRESHOLD_SECONDS"],
                 message: "must exceed TAXI_MIN_EXPIRY_HEADROOM_SECONDS",
+            });
+        }
+        // The keeper waits a third of the reserve past the Executor's renewal; only the
+        // watcher's pass shows that renewal, so that wait must span one.
+        if (v.TAXI_EXECUTOR_RESERVE_SECONDS * 1000n < 3n * BigInt(v.TAXI_RECONCILE_INTERVAL_MS)) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["TAXI_EXECUTOR_RESERVE_SECONDS"],
+                message: "must be at least three TAXI_RECONCILE_INTERVAL_MS",
             });
         }
         if (v.TAXI_RECOVERY_CRITICAL_BLOCKS >= v.TAXI_RECOVERY_BROADCAST_BLOCKS) {
@@ -320,10 +327,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): TaxiConfig {
         adminOperator: v.TAXI_ADMIN_OPERATOR,
         arkdUrl: v.TAXI_ARKD_URL,
         indexerUrl: v.TAXI_ARKD_URL,
-        emulatorUrl: v.TAXI_EMULATOR_URL,
         ...(v.TAXI_ESPLORA_URL ? { esploraUrl: v.TAXI_ESPLORA_URL } : {}),
         ...(v.TAXI_PUBLIC_ARKD_URL ? { publicArkdUrl: v.TAXI_PUBLIC_ARKD_URL } : {}),
-        ...(v.TAXI_PUBLIC_EMULATOR_URL ? { publicEmulatorUrl: v.TAXI_PUBLIC_EMULATOR_URL } : {}),
         minExpiryHeadroomBlocks: v.TAXI_MIN_EXPIRY_HEADROOM_BLOCKS,
         recoveryBroadcastBlocks: v.TAXI_RECOVERY_BROADCAST_BLOCKS,
         recoveryCriticalBlocks: v.TAXI_RECOVERY_CRITICAL_BLOCKS,
@@ -341,6 +346,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): TaxiConfig {
         custodyWindowSeconds: v.TAXI_CUSTODY_WINDOW_SECONDS,
         ...(v.TAXI_DELEGATEE_URL ? { delegateeUrl: v.TAXI_DELEGATEE_URL } : {}),
         renewalBeforeExpirySeconds: v.TAXI_RENEWAL_BEFORE_EXPIRY_SECONDS,
+        executorReserveSeconds: v.TAXI_EXECUTOR_RESERVE_SECONDS,
         logLevel: v.TAXI_LOG_LEVEL,
     };
 }
@@ -361,13 +367,7 @@ export async function resolveRuntimeConfig(
         ]);
     }
     const verified = await verifyProviders(cfg, providers);
-    if (
-        verified.blockers.length ||
-        !verified.info ||
-        !verified.network ||
-        !verified.serverPubkey ||
-        !verified.emulatorPubkey
-    )
+    if (verified.blockers.length || !verified.info || !verified.network || !verified.serverPubkey)
         throw new Error(
             `operator payout provider verification failed: ${verified.blockers.join(", ")}`,
         );
@@ -383,7 +383,6 @@ export async function resolveRuntimeConfig(
         networkName,
         esploraUrl: cfg.esploraUrl ?? ESPLORA_URL[networkName],
         serverPubkey: verified.serverPubkey,
-        emulatorPubkey: verified.emulatorPubkey,
         dust: verified.info.dust,
         vtxoMinAmount: verified.info.vtxoMinAmount,
         addressHrp: verified.network.hrp,

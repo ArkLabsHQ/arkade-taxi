@@ -27,8 +27,8 @@ export type FillOwnerKeys = Partial<Record<FillOwner, readonly string[]>>;
 
 const asCoreKeys = (ownerKeys: FillOwnerKeys): CoreOwnerKeys => ownerKeys as CoreOwnerKeys;
 
-/** `null` for every input the Taxi does not own, which is what marks the
- * provider-gated ones for the emulator route. */
+/** `null` for every input the Taxi does not own; a script packet entry then marks
+ * the provider-gated ones. */
 export function sealFillGraph(plan: {
     arkTx: string;
     checkpoints: readonly string[];
@@ -63,10 +63,10 @@ export function prepareFillSubmission(args: {
     });
 }
 
-/** Empty when no input is provider-gated, which selects the arkd route. */
+/** The operator key each provider-gated input names, tweaked by its script; empty when none is. */
 export function fillCosignerKeys(args: {
     expected: JointGraph;
-    emulatorXOnly: string;
+    serverXOnly: string;
 }): Map<number, string> {
     return providerCore({ ...args, template: FILL_TEMPLATE });
 }

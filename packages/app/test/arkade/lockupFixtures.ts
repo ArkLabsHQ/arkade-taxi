@@ -36,7 +36,6 @@ export function buildRequest(): LockupBuildRequest {
     const covenant = new DustCovenantScript({
         params,
         serverKey,
-        emulatorKey: config().emulatorPubkey,
         vtxoMinAmount: 10n,
     });
     const expiry = V2_DEADLINE + 86_401n;

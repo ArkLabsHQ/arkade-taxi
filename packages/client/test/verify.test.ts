@@ -206,28 +206,22 @@ describe("verifyQuote — recovery recipient", () => {
 });
 
 // Without this the address check below is self-consistent and worthless: an
-// operator naming an emulator it controls would derive an address that agrees.
+// operator naming a signer it controls would derive an address that agrees.
 describe("verifyQuote — trusted key pinning", () => {
     it("rejects an info serverKey the caller does not trust", () => {
         rejects({ trustedServerKey: otherKey }, "UNTRUSTED_SERVER_KEY");
     });
 
-    it("rejects an info emulatorKey the caller does not trust", () => {
-        rejects({ trustedEmulatorKey: otherKey }, "UNTRUSTED_EMULATOR_KEY");
-    });
-
-    it("rejects an operator-controlled emulator even though its address is self-consistent", () => {
+    it("rejects an operator-controlled server key even though its address is self-consistent", () => {
         const forged = {
-            info: { ...info(), emulatorKey: bytesToHex(otherKey) },
+            info: { ...info(), serverKey: bytesToHex(otherKey) },
             quote: {
                 ...quote(),
-                covenantAddress: addressFor(params(), { serverKey, emulatorKey: otherKey }),
+                covenantAddress: addressFor(params(), { serverKey: otherKey }),
             },
         };
-        expect(addressFor(params(), { serverKey, emulatorKey: otherKey })).not.toBe(
-            quote().covenantAddress,
-        );
-        rejects(forged, "UNTRUSTED_EMULATOR_KEY");
+        expect(addressFor(params(), { serverKey: otherKey })).not.toBe(quote().covenantAddress);
+        rejects(forged, "UNTRUSTED_SERVER_KEY");
     });
 
     it("rejects a protocol version it does not speak", () => {

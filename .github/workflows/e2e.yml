@@ -65,7 +65,7 @@ jobs:
                   done
                   exit 1
 
-            - name: Build packages for the release tarballs
+            - name: Build packages for the packed tarballs
               run: pnpm -r build
 
             - name: Run the complete production-artifact E2E suite
@@ -97,6 +97,7 @@ jobs:
                       e2e-artifacts/isolated/*/fill-undersigned-foreign-input.json
                       e2e-artifacts/isolated/*/fill-pending-accepted-quarantine.json
                       e2e-artifacts/isolated/*/keeper-renewal.json
+                      e2e-artifacts/isolated/*/executor-renewal.json
                       e2e-artifacts/isolated/*/proxy-events.json
                       e2e-artifacts/isolated/*/boundary-diagnostics.jsonl
                   if-no-files-found: warn
@@ -111,7 +112,7 @@ jobs:
             - uses: actions/checkout@v5
               with:
                   repository: ArkLabsHQ/arkade-regtest
-                  ref: 185da8e2863fb461d12b898a0a692b0623476254
+                  ref: 206768d2ca85068d460f6ae8316c8d5d2cf9e8bf
                   path: arkade-regtest
                   persist-credentials: false
             - uses: pnpm/action-setup@v4
@@ -123,11 +124,16 @@ jobs:
             - run: pnpm -r build
             - run: docker build -t arkade-taxi:regtest .
             - run: pnpm regtest:up:client
+            - name: Assert no emulator runs
+              run: |
+                  if docker ps --format '{{.Names}} {{.Image}}' | grep -i emulator; then
+                    exit 1
+                  fi
             - run: pnpm regtest:test:client
             - name: Capture shared-regtest logs
               if: failure()
               run: |
-                  for service in arkd arkd-wallet emulator taxi; do
+                  for service in arkd arkd-wallet arkd-signer taxi; do
                     docker logs --tail 200 "$service" 2>&1 || true
                   done
             - name: Stop shared-regtest

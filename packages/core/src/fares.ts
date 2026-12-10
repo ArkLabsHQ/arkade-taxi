@@ -77,7 +77,7 @@ export class FareError extends Error {
 }
 
 /** Canonical key for an asset id. The group index is part of it deliberately —
- * the emulator's identity is the (txid, index) pair, so a txid-only key would
+ * an asset's identity is the (txid, index) pair, so a txid-only key would
  * match a group the operator never listed. */
 export const assetIdKey = (id: AssetIdRef): string =>
     `${[...id.txid].map((b) => b.toString(16).padStart(2, "0")).join("")}:${id.groupIndex}`;

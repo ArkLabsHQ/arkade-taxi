@@ -70,8 +70,6 @@ export async function bootstrapActors(config = process.env) {
         "base",
         "--profile",
         "ark",
-        "--profile",
-        "emulator",
         "exec",
         "-T",
         "arkd",

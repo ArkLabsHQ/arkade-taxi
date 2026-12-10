@@ -37,6 +37,7 @@ import {
     lockupSats,
     payoutPkScript,
     recycleFare,
+    type CovenantSpendInput,
     type ReceiverFare,
 } from "@arkade-taxi/covenant";
 import {
@@ -60,7 +61,6 @@ import {
     NOW,
     operatorTree,
     policy as basePolicy,
-    providerEmulatorKey,
     senderKey,
     serverKey,
     V2_DEADLINE,
@@ -85,9 +85,9 @@ const numberToBytes = (value: bigint): Uint8Array =>
 const serverIdentity = SingleKey.fromPrivateKey(new Uint8Array(32).fill(4));
 const senderIdentity = SingleKey.fromPrivateKey(new Uint8Array(32).fill(2));
 
-const emulatorIdentity = (script: Uint8Array): SingleKey => {
+const operatorIdentity = (script: Uint8Array): SingleKey => {
     const curve = secp256k1.Point.CURVE();
-    const original = bytesToNumber(new Uint8Array(32).fill(5));
+    const original = bytesToNumber(new Uint8Array(32).fill(4));
     const point = secp256k1.Point.BASE.multiply(original);
     const normalized = (point.y & 1n) === 0n ? original : curve.n - original;
     return SingleKey.fromPrivateKey(
@@ -150,7 +150,7 @@ async function setup(
     observeLockup = true,
     mutateGraph?: (
         graph: ReturnType<typeof buildOffchainTx>,
-        context: { emulatorScript: Uint8Array; spendPacket?: asset.Packet },
+        context: { covenantScript: Uint8Array; spendPacket?: asset.Packet },
     ) => void,
     locktime?: bigint,
     receiverLeaf?: Uint8Array,
@@ -221,7 +221,6 @@ async function setup(
     const covenant = new DustCovenantScript({
         params: request.params,
         serverKey: cfg.serverPubkey,
-        emulatorKey: cfg.emulatorPubkey,
         vtxoMinAmount: cfg.vtxoMinAmount,
     });
     request.covenantAddress = covenant.address(cfg.addressHrp, cfg.serverPubkey).encode();
@@ -304,7 +303,9 @@ async function setup(
                   ),
               ]).serialize()
             : undefined;
-        const inputs = [covenantSpendInput(covenant, leaf, outpoint, lockupValue, covenantPacket)];
+        const inputs: CovenantSpendInput[] = [
+            covenantSpendInput(covenant, leaf, outpoint, lockupValue, covenantPacket),
+        ];
         const destination = new Uint8Array([0x51, 0x20, ...request.params.receiverKey]);
         const { operatorSats, assetFare } = recycleFare(request.params);
         // Leaf 2 spends a second coin the covenant never names, so the harness
@@ -379,7 +380,7 @@ async function setup(
         } else {
             throw new Error(`watcher fixture: unhandled spend kind ${kind}`);
         }
-        const emulatorScript =
+        const covenantScript =
             leaf === Leaf.Recovery
                 ? (covenant.covenant.reclaim ?? covenant.covenant.refund)
                 : covenant.covenant[
@@ -412,7 +413,7 @@ async function setup(
             : undefined;
         const extension = Extension.create([
             ...(spendPacket ? [spendPacket] : []),
-            EmulatorPacket.create([{ vin: 0, script: emulatorScript }]),
+            EmulatorPacket.create([{ vin: 0, script: covenantScript }]),
         ]).txOut();
         const threeReturns = outputs.filter(({ script }) => script[0] === 0x6a).length === 2;
         const graph = buildOffchainTx(
@@ -424,19 +425,22 @@ async function setup(
             graph.arkTx.updateOutput(graph.arkTx.outputsLength - 1, extension);
             graph.arkTx.addOutput(P2A);
         }
-        mutateGraph?.(graph, { emulatorScript, ...(spendPacket ? { spendPacket } : {}) });
-        let ark = await serverIdentity.sign(
-            graph.arkTx,
-            Array.from({ length: graph.arkTx.inputsLength }, (_, index) => index),
-        );
-        ark = await emulatorIdentity(emulatorScript).sign(ark, [0]);
+        mutateGraph?.(graph, { covenantScript, ...(spendPacket ? { spendPacket } : {}) });
+        let ark = await operatorIdentity(covenantScript).sign(graph.arkTx, [0]);
+        if (ark.inputsLength > 1)
+            ark = await serverIdentity.sign(
+                ark,
+                Array.from({ length: ark.inputsLength - 1 }, (_, index) => index + 1),
+            );
         if (kind === "refunded") ark = await senderIdentity.sign(ark, [0]);
         if (receiverSource && hex.encode(receiverOwner) !== hex.encode(serverKey))
             ark = await receiverIdentity.sign(ark, [1]);
         const checkpoints = await Promise.all(
             graph.checkpoints.map(async (checkpoint, index) => {
-                let signed = await serverIdentity.sign(checkpoint, [0]);
-                if (index === 0) signed = await emulatorIdentity(emulatorScript).sign(signed, [0]);
+                let signed =
+                    index === 0
+                        ? await operatorIdentity(covenantScript).sign(checkpoint, [0])
+                        : await serverIdentity.sign(checkpoint, [0]);
                 if (index === 0 && kind === "refunded")
                     signed = await senderIdentity.sign(signed, [0]);
                 if (
@@ -814,7 +818,7 @@ describe("canonical covenant observation", () => {
         },
     );
 
-    it("ignores an emulator response arriving after a validated purchase wins", async () => {
+    it("ignores an arkd response arriving after a validated purchase wins", async () => {
         const state = await setup("purchased");
         const runner = createRecoveryRunner({
             advances: state.advances,
@@ -824,10 +828,15 @@ describe("canonical covenant observation", () => {
             now: () => NOW + 3,
             leaseSeconds: 30,
             backoffSeconds: 1,
-            emulator: {
+            ark: {
+                finalizeTx: async () => {},
                 submitTx: async (arkTx, checkpoints) => {
                     await state.watcher.catchUp();
-                    return { signedArkTx: arkTx, signedCheckpointTxs: checkpoints };
+                    return {
+                        arkTxid: Transaction.fromPSBT(base64.decode(arkTx)).id,
+                        finalArkTx: arkTx,
+                        signedCheckpointTxs: checkpoints,
+                    };
                 },
             },
         });
@@ -1387,7 +1396,6 @@ describe("canonical covenant observation", () => {
         const twin = new DustCovenantScript({
             params: { ...params, paymentSats: 999n },
             serverKey: config().serverPubkey,
-            emulatorKey: config().emulatorPubkey,
             vtxoMinAmount: config().vtxoMinAmount,
         });
         expect(twin.address(config().addressHrp, config().serverPubkey).encode()).toBe(
@@ -1838,12 +1846,12 @@ describe("canonical covenant observation", () => {
             ":memory:",
             false,
             true,
-            (graph, { emulatorScript }) => {
+            (graph, { covenantScript }) => {
                 graph.arkTx.updateOutput(
                     1,
                     Extension.create([
                         new UnknownPacket(99, new Uint8Array([1])),
-                        EmulatorPacket.create([{ vin: 0, script: emulatorScript }]),
+                        EmulatorPacket.create([{ vin: 0, script: covenantScript }]),
                     ]).txOut(),
                 );
             },
@@ -1865,11 +1873,11 @@ describe("canonical covenant observation", () => {
             ":memory:",
             true,
             true,
-            (graph, { emulatorScript, spendPacket }) => {
+            (graph, { covenantScript, spendPacket }) => {
                 graph.arkTx.updateOutput(
                     1,
                     Extension.create([
-                        EmulatorPacket.create([{ vin: 0, script: emulatorScript }]),
+                        EmulatorPacket.create([{ vin: 0, script: covenantScript }]),
                         spendPacket!,
                     ]).txOut(),
                 );
@@ -2931,9 +2939,6 @@ describe("proceeds of a receiver-paid recycle", () => {
                 assertRecovery: async () => {},
                 providers: {
                     arkProvider: wallet.arkProvider,
-                    emulatorProvider: {
-                        getInfo: async () => ({ signerPubkey: hex.encode(providerEmulatorKey) }),
-                    },
                     indexerProvider: state.indexer,
                 },
                 storage: {

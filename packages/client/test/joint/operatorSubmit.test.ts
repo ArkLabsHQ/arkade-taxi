@@ -228,4 +228,65 @@ describe("direct Ark fill submission", () => {
         expect(f.submitTx).toHaveBeenCalledOnce();
         expect(f.finalizeTx).toHaveBeenCalledOnce();
     });
+
+    it("merges a reclaim-shaped CLTV-multisig leaf and refuses a CSV-multisig one before submitting", async () => {
+        const operator = identities[2]!;
+        const operatorKey = await operator.xOnlyPublicKey();
+        const unroll = CSVMultisigTapscript.encode({
+            timelock: { type: "blocks", value: 10n },
+            pubkeys: [operatorKey],
+        });
+        const submitLeaf = (leaf: Uint8Array) => {
+            const tree = new VtxoScript([leaf]);
+            const graph = buildOffchainTx(
+                [
+                    {
+                        txid: "0c".repeat(32),
+                        vout: 0,
+                        value: 1_000,
+                        tapLeafScript: tree.leaves[0]!,
+                        tapTree: tree.encode(),
+                    },
+                ],
+                [{ script: tree.pkScript, amount: 1_000n }],
+                unroll,
+            );
+            const submitTx = vi.fn(async () => ({
+                arkTxid: graph.arkTx.id,
+                finalArkTx: encode(await operator.sign(graph.arkTx, [0])),
+                signedCheckpointTxs: [encode(await operator.sign(graph.checkpoints[0]!, [0]))],
+            }));
+            const finalizeTx = vi.fn(async () => {});
+            const provider = { submitTx, finalizeTx } as Pick<
+                ArkProvider,
+                "submitTx" | "finalizeTx"
+            >;
+            const outcome = createOperatorSubmitter(provider).submitTx(
+                encode(graph.arkTx),
+                graph.checkpoints.map(encode),
+            );
+            return { arkTxid: graph.arkTx.id, outcome, submitTx, finalizeTx };
+        };
+
+        const reclaim = submitLeaf(
+            CLTVMultisigTapscript.encode({ absoluteTimelock: 800_000n, pubkeys: [operatorKey] })
+                .script,
+        );
+        const merged = await reclaim.outcome;
+        expect(parse(merged.signedArkTx).getInput(0).tapScriptSig).toHaveLength(1);
+        expect(reclaim.finalizeTx).toHaveBeenCalledWith(
+            reclaim.arkTxid,
+            merged.signedCheckpointTxs,
+        );
+
+        const csv = submitLeaf(
+            CSVMultisigTapscript.encode({
+                timelock: { type: "blocks", value: 144n },
+                pubkeys: [operatorKey],
+            }).script,
+        );
+        await expect(csv.outcome).rejects.toThrow(/no canonical multisig spend leaf/);
+        expect(csv.submitTx).not.toHaveBeenCalled();
+        expect(csv.finalizeTx).not.toHaveBeenCalled();
+    });
 });

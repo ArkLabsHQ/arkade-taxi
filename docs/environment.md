@@ -18,20 +18,19 @@ deliberate — it refuses to guess a price.
 
 ## Variables
 
-| Variable                     | Default             | Required | Shape                        |
-| ---------------------------- | ------------------- | -------- | ---------------------------- |
-| `TAXI_DB_PATH`               | `:memory:`          | no       | path                         |
-| `TAXI_HTTP_PORT`             | `8080`              | no       | 1–65535                      |
-| `TAXI_ADMIN_PORT`            | —                   | no       | 1–65535                      |
-| `TAXI_ADMIN_OPERATOR`        | —                   | no       | name, 1–128 characters       |
-| `TAXI_ARKD_URL`              | —                   | **yes**  | absolute URL                 |
-| `TAXI_EMULATOR_URL`          | —                   | **yes**  | absolute URL                 |
-| `TAXI_ESPLORA_URL`           | SDK network default | no       | absolute URL                 |
-| `TAXI_PUBLIC_ARKD_URL`       | TAXI_ARKD_URL       | no       | absolute URL                 |
-| `TAXI_PUBLIC_EMULATOR_URL`   | TAXI_EMULATOR_URL   | no       | absolute URL                 |
-| `TAXI_OPERATOR_PRIVKEY`      | —                   | **yes**  | 64 hex (32-byte private key) |
-| `TAXI_LOG_LEVEL`             | `info`              | no       | `trace`…`fatal`              |
-| `TAXI_PROCEEDS_MAX_FEE_SATS` | `0`                 | no       | non-negative integer sats    |
+| Variable                        | Default             | Required | Shape                                                |
+| ------------------------------- | ------------------- | -------- | ---------------------------------------------------- |
+| `TAXI_DB_PATH`                  | `:memory:`          | no       | path                                                 |
+| `TAXI_HTTP_PORT`                | `8080`              | no       | 1–65535                                              |
+| `TAXI_ADMIN_PORT`               | —                   | no       | 1–65535                                              |
+| `TAXI_ADMIN_OPERATOR`           | —                   | no       | name, 1–128 characters                               |
+| `TAXI_ARKD_URL`                 | —                   | **yes**  | absolute URL                                         |
+| `TAXI_ESPLORA_URL`              | SDK network default | no       | absolute URL                                         |
+| `TAXI_PUBLIC_ARKD_URL`          | TAXI_ARKD_URL       | no       | absolute URL                                         |
+| `TAXI_OPERATOR_PRIVKEY`         | —                   | **yes**  | 64 hex (32-byte private key)                         |
+| `TAXI_LOG_LEVEL`                | `info`              | no       | `trace`…`fatal`                                      |
+| `TAXI_PROCEEDS_MAX_FEE_SATS`    | `0`                 | no       | non-negative integer sats                            |
+| `TAXI_EXECUTOR_RESERVE_SECONDS` | `900`               | no       | seconds, at least three `TAXI_RECONCILE_INTERVAL_MS` |
 
 A missing or malformed value raises `ConfigError` at boot, listing every
 offending variable at once rather than the first one.
@@ -42,11 +41,11 @@ except `TAXI_OPERATOR_PRIVKEY`. A URL is shown without credentials or query.
 Changing a value means restarting with the new environment.
 
 Taxi uses `TAXI_ARKD_URL` for the SDK's integrated indexer. `TAXI_ESPLORA_URL`
-overrides the SDK's default Esplora endpoint for the verified network. The public
-provider URL overrides control the endpoints advertised to clients in `/v1/info`;
-Taxi still connects to its configured internal providers. The verified network
-selects the address HRP and emulator trust anchor; arkd supplies its signer,
-dust, minimum VTXO amount and unilateral exit delay through `GET /v1/info`.
+overrides the SDK's default Esplora endpoint for the verified network.
+`TAXI_PUBLIC_ARKD_URL` overrides the arkd endpoint advertised to clients in
+`/v1/info`; Taxi still connects to `TAXI_ARKD_URL`. The verified network selects
+the address HRP; arkd supplies its signer, version, dust, minimum VTXO amount
+and unilateral exit delay through `GET /v1/info`.
 
 Runtime budgets are positive decimal integers. Height budgets are
 `TAXI_MIN_EXPIRY_HEADROOM_BLOCKS=144`, `TAXI_RECOVERY_BROADCAST_BLOCKS=72`, and
@@ -135,26 +134,30 @@ must still be reachable only through the authenticating proxy.
 The value is trimmed. An empty one, one longer than 128 characters, or one with a
 control character stops startup.
 
-### `TAXI_ARKD_URL` and `TAXI_EMULATOR_URL`
+### `TAXI_ARKD_URL`
 
-Where the Arkade Service and the emulator live. Both absolute URLs.
+Where the Arkade Service lives. An absolute URL.
 
 Pointing at the wrong instance is worse than pointing at nothing. Taxi pins the
-signer returned by arkd at startup, while the emulator identity must match the
-key pinned for arkd's advertised network by `@arkade-os/sdk`. Later refreshes
-fail closed if the signer, network, limits or capabilities drift.
+signer returned by arkd at startup. Later refreshes fail closed if the signer,
+network, limits or capabilities drift.
 
-The emulator is on the critical path for the operator's **own** recovery, not
-only for claims. Every leaf but the emergency exit, including the timelocked
-`recovery` one, is `Multisig[server, ⊕script]` — an emulator that is
-unreachable when a sweep is due means the advance cannot be recovered at all.
-Monitor it like a dependency you cannot route around, because it is one.
+arkd must be 0.9.27 or later, whose signer runs the covenants' Arkade Script.
+When arkd's `version` parses (a leading `v` is accepted, as in `v0.9.27`) and is
+older, startup and readiness fail with `server_version_unsupported`. An empty or
+unparseable version passes: mutinynet's arkd reports an empty one.
+
+arkd is on the critical path for the operator's **own** recovery, not only for
+claims. Every leaf but the emergency exit, including the timelocked reclaim,
+needs arkd's signer — an arkd that is unreachable when a sweep is due means the
+advance cannot be recovered at all. Monitor it like a dependency you cannot
+route around, because it is one.
 
 ### `TAXI_OPERATOR_PRIVKEY`
 
 A 32-byte secp256k1 private key, 64 lowercase hex. The operator signs its own
 funding inputs at lockup with it, and the key co-signs every covenant's
-emergency exit (leaf 4). Keep it until every advance quoted under it is
+emergency exit (leaf 5). Keep it until every advance quoted under it is
 terminal: retiring it early makes those exits unspendable.
 
 Malformed or invalid keys stop startup. After verifying the provider identity,
@@ -186,24 +189,26 @@ and restart for a fee-charging deployment. Each created job persists its exact
 fee and authorization; changing the environment cannot widen an in-flight job.
 Ambiguous intents retain reservations for reconciliation, including after restart.
 
+### `TAXI_EXECUTOR_RESERVE_SECONDS`
+
+The Executor's `EXECUTOR_RESERVE`, in seconds. The default, 900, is the
+Executor's own. It acts only while an Executor renews covenants
+(`TAXI_DELEGATEE_URL`), and must be at least three `TAXI_RECONCILE_INTERVAL_MS`
+or startup fails. Set it to the Executor's value: the
+[runbook](runbook.md#renewal-through-an-executor) explains the timing it drives.
+
 ### Provider identities and network parameters
 
-Taxi derives the emulator key from `@arkade-os/sdk` using the network returned by
-arkd. There is deliberately no `TAXI_EMULATOR_PUBKEY`: the deployment must not
-replace a network trust anchor already pinned by the SDK. Taxi still fetches the
-emulator's `GET /v1/info` and refuses startup unless its `signerPubkey` matches
-the SDK key. Networks without an SDK-pinned emulator key cannot start Taxi.
-
-arkd also serves the Arkade operator signer on `GET /v1/info`. Taxi normalizes
-that key, pins it in the resolved runtime configuration and uses it to derive
-the operator payout address. No duplicate server-key environment variable is
-accepted.
+arkd serves the Arkade operator key, its signer's key, on `GET /v1/info`. Taxi
+normalizes that key, pins it in the resolved runtime configuration, tweaks every
+covenant leaf from it and uses it to derive the operator payout address. No
+server-key environment variable is accepted.
 
 Wrong here and the taproot address derives cleanly and is unspendable by anyone.
-The leaves name a server or an emulator that will not sign, so neither the
-receiver's claim, nor the sender's refund, nor the operator's recovery can be
-satisfied. Funds sent to it are pinned. Verify these against the endpoints
-before the first lockup, not after.
+The leaves name a key no running signer holds, so neither the receiver's claim,
+nor the sender's refund, nor the operator's recovery can be satisfied. Funds
+sent to it are pinned. Verify it against the endpoint before the first lockup,
+not after.
 
 The dust unit the operator fronts and the minimum virtual-output amount also
 come from the verified arkd info. Taxi refuses startup if either is non-positive

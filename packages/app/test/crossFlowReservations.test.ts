@@ -11,7 +11,6 @@ import {
     type Database,
 } from "@arkade-taxi/db";
 import { ArkAddress } from "@arkade-os/sdk";
-import { bytesToHex } from "@arkade-taxi/protocol";
 import { unionReservedOutpoints } from "../src/arkade/reservedOutpoints";
 import { totalExposure } from "../src/exposure";
 import { selectOperatorFunding } from "../src/arkade/inventory";
@@ -29,7 +28,6 @@ import {
     MemoryAdvances,
     NOW,
     operatorTree,
-    providerEmulatorKey,
     policy as basePolicy,
     quoteBody,
     quoteInfrastructure,
@@ -550,9 +548,6 @@ describe("cross-flow wiring through production quote paths", () => {
                 assertRecovery: async () => {},
                 providers: {
                     arkProvider: wallet.arkProvider,
-                    emulatorProvider: {
-                        getInfo: async () => ({ signerPubkey: bytesToHex(providerEmulatorKey) }),
-                    },
                     indexerProvider: { getVtxos: async () => ({ vtxos: coins }) },
                 },
                 storage: {

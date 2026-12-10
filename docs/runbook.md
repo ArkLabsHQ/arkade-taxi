@@ -71,18 +71,19 @@ raw claims, receiver keys, proofs and exception payloads are not logged.
 
 ## Deployment
 
-### First v1 deployment
+### First deployment
 
-Taxi has one initial schema. Start v1 with a new database path and the matching
-`1.1.6` client, covenant and protocol packages. Existing development or unsupported
-databases, and any database created before the [schema runner](#schema-migrations),
-are refused without schema or data conversion. Preserve any development
-records needed for investigation; the service does not erase them automatically.
+Taxi has one initial schema. Start with a new database path and client, covenant
+and protocol packages built from the service's commit. Existing development
+databases, including any created before the [schema runner](#schema-migrations),
+are refused without schema or data conversion.
+Preserve any development records needed for investigation; the service does not
+erase them automatically.
 
 Verify the tested image, package hashes, policy, startup reconciliation and
 readiness before admitting payments. Keep the database on its persistent volume.
 
-Build and verify the release before admitting funds:
+Build and verify the image before admitting funds:
 
 ```bash
 pnpm -r build
@@ -91,7 +92,7 @@ pnpm test
 pnpm format:check
 pnpm e2e:stack
 node e2e/assert-ran.mjs e2e-results.json
-docker build -t arkade-taxi:release-candidate .
+docker build -t arkade-taxi:local .
 ```
 
 The complete E2E uses the production image and packed client. Retain
@@ -117,10 +118,10 @@ docker run --name taxi --restart unless-stopped \
   --env TAXI_ADMIN_PORT=8081 \
   -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:8081:8081 \
-  arkade-taxi:release-candidate
+  arkade-taxi:local
 ```
 
-Use an immutable image digest for deployed releases. The image runs as
+Deploy by immutable image digest, not by tag. The image runs as
 `10001:10001`, defaults to `/data/taxi.db`, and starts `dist/cli.js serve`.
 Graceful termination drains owned work and preserves durable intents. Do not
 start another writer against the same database during shutdown or restore.
@@ -139,27 +140,53 @@ which keeps per-operator attribution. If the proxy forwards neither, set
 [`TAXI_ADMIN_OPERATOR`](environment.md#taxi_admin_operator) and Taxi attributes every
 console change to that one name.
 
-Pin the Arkade Service public key independently of Taxi. Taxi obtains the
-emulator trust anchor from the SDK entry for arkd's advertised network and
-checks the live emulator against it. Taxi resolves and pins arkd's signer,
-network, dust and minimum amount; it uses arkd's integrated indexer and the
-SDK network's Esplora URL and address HRP. Taxi closes admission on provider
+Pin the Arkade operator key independently of Taxi. Taxi resolves and pins
+arkd's signer, network, dust and minimum amount, and refuses an arkd older than
+0.9.27 with `server_version_unsupported`; it uses arkd's integrated indexer and
+the SDK network's Esplora URL and address HRP. Taxi closes admission on provider
 identity, parameter or capability drift. Clients independently verify the same
 trust facts before signing.
 
-With `TAXI_DELEGATEE_URL` set, covenants renew through that Executor (v0.0.5).
+A covenant renewal cannot pay an intent fee. Run arkd with its intent fees at
+zero; otherwise the keeper fails with `arkd charges N sats per renewal and a
+covenant renewal cannot pay a fee: set arkd's intent fees to zero, or covenants
+expire unrenewed`.
+
+### Renewal through an Executor
+
+With `TAXI_DELEGATEE_URL` set, covenants renew through that Executor (v0.0.7).
 It must hold the Taxi's renewal template,
-`6eb1a0333929e447ad37b927df3c8ea5073ec82da1186e6b45ef9dcf6e070673`. The Taxi
-uploads it when missing, which the Executor's public port accepts only with
-`EXECUTOR_PUBLIC_REGISTRY=true`. Otherwise install it through the Executor's
-admin API: `POST /v1/template` on the admin port, with `document` holding the
-text of `packages/app/test/fixtures/executor-v0.0.5/renew.template.json` as a
-string. The Taxi checks this once, at startup: if the upload is refused, the
-template is disabled or the Executor is unreachable, it logs `delegatee
-unavailable, covenants renew in process` at error level, naming the template
-id, and renews covenants itself. A template disabled while the Taxi runs shows
-as `covenant renewal failed` errors instead. Either way, restart the Taxi once
-the Executor is fixed to return to delegation.
+`896afb74cd4b62bcb27eb77f3f60d0940cd452c2bce90aeb86a695253c8a8a1c`, which
+declares the whole covenant artifact with every constructor input a template
+variable. The Taxi uploads it when missing, which the Executor's public port
+accepts only with `EXECUTOR_PUBLIC_REGISTRY=true`. Otherwise install it through
+the Executor's admin API: `POST /v1/template` on the admin port, with `document`
+holding the text of
+`packages/app/test/fixtures/executor-v0.0.7/renew.template.json` as a string.
+The Taxi checks this once, at startup: if the upload is refused, the template is
+disabled or the Executor is unreachable, it logs `delegatee unavailable,
+covenants renew in process` at error level, naming the template id, and renews
+covenants itself. A template disabled while the Taxi runs shows as `covenant
+renewal failed` errors instead. Either way, restart the Taxi once the Executor
+is fixed to return to delegation.
+
+The Executor renews a coin at `expiry − min(EXECUTOR_RESERVE, template window)`,
+where `EXECUTOR_RESERVE` is its own setting (default 15 minutes). The template
+window, its `before_expiry_seconds` (the Taxi's
+`TAXI_RENEWAL_BEFORE_EXPIRY_SECONDS`), only makes the coin eligible. Keep the
+reserve well below arkd's VTXO tree expiry: at or above it, every renewed coin
+is due at once, the Executor renews each session, and its intents hold the coin
+so receivers' claims are refused as busy. Set
+`TAXI_EXECUTOR_RESERVE_SECONDS` to the Executor's `EXECUTOR_RESERVE`. While an
+Executor is registered, the Taxi gives it a third of that lead past its renewal
+time: the in-process keeper and the coin-expiry alarms (the warning, and the
+critical one that pauses quoting) hold back until `lead − lead/3` seconds before
+expiry, 600 s at the 900 s default, and the critical alarm comes at half that.
+Past that handover the keeper renews in process. One rule, `renewalWindows` in
+`packages/core/src/renewal.ts`, drives both. Without an Executor nothing
+changes: the keeper renews at `TAXI_RENEWAL_BEFORE_EXPIRY_SECONDS`, capped at
+half the coin's life, and the alarms use `TAXI_RECOVERY_BROADCAST_SECONDS` and
+`TAXI_RECOVERY_CRITICAL_SECONDS`.
 
 ### Schema migrations
 
@@ -185,7 +212,8 @@ To change the schema, add `packages/db/src/migrations/0002_<name>.ts` exporting
 `migrations/index.ts`, and pin its checksum in `packages/db/test/migrate.test.ts`.
 Never edit a migration that has shipped: every start checks its checksum. There
 is no down path, so [back up](#backup-and-restore) the database before deploying
-a build that adds one.
+a build that adds one. `0001` is edited in place until the first production
+deployment; from then on it is frozen, and every change adds `0002`.
 
 ## Liveness, readiness and first admission
 
@@ -244,8 +272,11 @@ Deadlines are tagged `height` or `time`. A covenant's own CLTV is always
 `time`; a funding batch expiry may be either. Compare height with verified chain
 height and time with chain median time past, never wall-clock time or a guessed
 blocks-to-seconds conversion. Warning defaults are 72 blocks or 43,200 seconds
-remaining; critical defaults are 12 blocks or 7,200 seconds. The independent
-minimum admission headroom defaults are 144 blocks and 86,400 seconds.
+remaining; critical defaults are 12 blocks or 7,200 seconds. While an Executor
+renews, the coin-expiry alarms' seconds thresholds are capped at its
+[handover](#renewal-through-an-executor), and critical at half of it. The
+independent minimum admission headroom defaults are 144 blocks and 86,400
+seconds.
 
 Alert on `recovery_deadline_warning` and `covenant_renewal_missing`, and page
 immediately on `recovery_deadline_critical`, `covenant_renewal_stopped`,
@@ -256,7 +287,7 @@ automatically pause new admission. Recovery continues while admission is paused
 or inventory is unsafe, provided recovery identities and chain clocks verify.
 
 At warning: pause, inspect the exact advance/outpoint and deadline domain, check
-Arkade Service/emulator availability and the inferred provider facts, then rescan.
+arkd and arkd-signer availability and the inferred provider facts, then rescan.
 Inspect the durable submission/recovery phase, failure code, attempt count and
 next attempt. If retryable and no live lease exists, use the matching retry
 operation. At critical: retain the pause, prioritize restoring the existing
@@ -295,10 +326,20 @@ For `locking`, the worker resumes `claimed`, `prepared` or `responded` facts.
 A lost submit response can be reconciled by authenticated lookup of the exact
 pending signed graph. `failed` phases require diagnosis; the
 service will not manufacture missing signed facts. For `recovering`, a
-prepared graph survives a timeout and restart; a submitted graph waits for
+`prepared` graph survives a timeout and restart; a `responded` one, which arkd
+has signed, is finished by `finalizeTx` alone; a `submitted` graph waits for
 canonical observation. Do not edit leases, phases or signed artifacts by hand.
 For a spent covenant still shown active, rescan and inspect the actual spending
 transaction. The watcher verifies its leaf and outputs before classifying it.
+
+`recovery_response_lost` means arkd accepted a reclaim whose submit answer was
+lost before the Taxi recorded it. arkd refuses the same graph as `duplicated
+offchain tx`, and the Taxi holds none of its signed checkpoints, so it cannot
+finalize. The advance stays `recovering` and the sweeper blocker stays raised
+while the Taxi retries with backoff, in case arkd drops the pending transaction.
+Investigate: the reclaim's txid is the advance's `recovery_expected_txid` column
+(status and admin views redact it from the failure detail); check that
+transaction's state in arkd.
 
 Pause closes new admission, including new lockup acceptance. Existing durable
 work, claims, refunds and recovery continue. Let unsubmitted quotes expire and

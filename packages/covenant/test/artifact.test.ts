@@ -1,7 +1,12 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { CSVMultisigTapscript, MultisigTapscript, arkade } from "@arkade-os/sdk";
+import {
+    CLTVMultisigTapscript,
+    CSVMultisigTapscript,
+    MultisigTapscript,
+    arkade,
+} from "@arkade-os/sdk";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { hex } from "@scure/base";
 import { DustCovenantScript, Leaf } from "../src/vtxo";
@@ -10,7 +15,6 @@ import type { DustCovenantParams } from "../src/params";
 
 const key = (fill: number) => schnorr.getPublicKey(new Uint8Array(32).fill(fill));
 const SERVER = key(4);
-const EMULATOR = key(5);
 
 const params = (over: Partial<DustCovenantParams> = {}): DustCovenantParams => ({
     receiverKey: key(1),
@@ -26,7 +30,6 @@ const params = (over: Partial<DustCovenantParams> = {}): DustCovenantParams => (
 
 const opts = (p: DustCovenantParams = params()) => ({
     serverKey: SERVER,
-    emulatorKey: EMULATOR,
     params: p,
     vtxoMinAmount: 330n,
 });
@@ -53,13 +56,12 @@ const SHAPES: Record<string, DustCovenantParams> = {
 
 const compile = (p: DustCovenantParams) =>
     new arkade.ArkadeProgramScript(
-        arkade.programFromArtifact(DUST_COVENANT_ARTIFACT),
-        dustCovenantArgs(p, SERVER),
-        {
-            serverKey: SERVER,
-            emulatorKey: EMULATOR,
-        },
+        arkade.programFromArtifact(DUST_COVENANT_ARTIFACT, { singleOperatorKey: true }),
+        { ...dustCovenantArgs(p), operatorKey: SERVER },
+        { operatorKey: SERVER },
     );
+
+const tweaked = (script: Uint8Array) => arkade.computeArkadeScriptPublicKey(SERVER, script);
 
 describe("the covenant is compiled from Arkade source", () => {
     const onDisk = JSON.parse(
@@ -74,13 +76,12 @@ describe("the covenant is compiled from Arkade source", () => {
     });
 
     it("carries the compiler and source that produced it", () => {
-        expect(onDisk.compiler).toMatchObject({ name: "arkadec", version: "0.1.0" });
+        expect(onDisk.compiler).toMatchObject({ name: "arkadec", version: "0.1.1" });
         expect(onDisk.source.entry).toBe("dust_covenant.ark");
         // A wall-clock stamp would break the committed-diff gate on every run.
         expect(onDisk).not.toHaveProperty("updatedAt");
     });
 
-    // arkadec lists covenant groups before plain tapscript; vtxo.ts sets leaf order.
     it("declares the covenant groups in leaf order, then the exit as plain tapscript", () => {
         expect(DUST_COVENANT_ARTIFACT.functions.map((f) => f.name)).toEqual([
             "recycle",
@@ -94,13 +95,14 @@ describe("the covenant is compiled from Arkade source", () => {
             expect(group.arkade !== undefined, group.name).toBe(group.name !== "exit");
     });
 
-    it("keeps six leaves with Renew after Exit, for every covenant shape", () => {
+    it("keeps six leaves in the artifact's order, Renew before Exit, for every covenant shape", () => {
         for (const [name, p] of Object.entries(SHAPES)) {
             const s = new DustCovenantScript(opts(p));
             expect(s.scripts, name).toHaveLength(6);
+            expect(hex.encode(s.pkScript), name).toBe(hex.encode(compile(p).pkScript));
         }
-        expect(Leaf.Exit).toBe(4);
-        expect(Leaf.Renew).toBe(5);
+        expect(Leaf.Renew).toBe(4);
+        expect(Leaf.Exit).toBe(5);
     });
 
     it("takes every leaf from the artifact, the exit byte-identical to the hand-built one", () => {
@@ -112,21 +114,61 @@ describe("the covenant is compiled from Arkade source", () => {
                 [Leaf.Purchase, "purchase"],
                 [Leaf.RefundSender, "repayRefund"],
                 [Leaf.Recovery, "reclaimWhole"],
-                [Leaf.Exit, "exit"],
                 [Leaf.Renew, "renew"],
-            ] as const) {
-                if (p.claimMode !== undefined && (leaf === Leaf.Purchase || leaf === Leaf.Recycle))
-                    continue;
+                [Leaf.Exit, "exit"],
+            ] as const)
                 expect(hex.encode(s.scripts[leaf]), `${name}/${fn}`).toBe(
                     hex.encode(c.functionByName(fn)!.leafScript),
                 );
-            }
             expect(s.scripts[Leaf.Exit]).toEqual(
                 CSVMultisigTapscript.encode({
                     timelock: p.exitDelay,
                     pubkeys: [p.senderKey, p.operatorSignerKey],
                 }).script,
             );
+        }
+    });
+
+    it("names only arkd's key, tweaked by the leaf's own script, beside the sender's", () => {
+        for (const [name, p] of Object.entries(SHAPES)) {
+            const s = new DustCovenantScript(opts(p));
+            const keys = (leaf: Leaf) =>
+                MultisigTapscript.decode(s.scripts[leaf]).params.pubkeys.map((k) => hex.encode(k));
+            expect(keys(Leaf.Recycle), name).toEqual([hex.encode(tweaked(s.covenant.recycle))]);
+            expect(keys(Leaf.Purchase), name).toEqual([hex.encode(tweaked(s.covenant.purchase))]);
+            expect(keys(Leaf.RefundSender), name).toEqual([
+                hex.encode(p.senderKey),
+                hex.encode(tweaked(s.covenant.refund)),
+            ]);
+            expect(keys(Leaf.Renew), name).toEqual([hex.encode(tweaked(s.covenant.renew))]);
+            const reclaim = CLTVMultisigTapscript.decode(s.scripts[Leaf.Recovery]).params;
+            expect(reclaim.absoluteTimelock, name).toBe(p.locktime);
+            expect(
+                reclaim.pubkeys.map((k) => hex.encode(k)),
+                name,
+            ).toEqual([hex.encode(tweaked(s.covenant.reclaim))]);
+            for (const leaf of s.scripts)
+                expect(hex.encode(leaf), name).not.toContain(hex.encode(SERVER));
+        }
+    });
+
+    it("reveals the four other covenant scripts on every covenant spend", () => {
+        const s = new DustCovenantScript(opts());
+        const hashes = {
+            [Leaf.Recycle]: s.covenant.recycle,
+            [Leaf.Purchase]: s.covenant.purchase,
+            [Leaf.RefundSender]: s.covenant.refund,
+            [Leaf.Recovery]: s.covenant.reclaim,
+            [Leaf.Renew]: s.covenant.renew,
+        };
+        for (const [leaf, script] of Object.entries(hashes)) {
+            const others = Object.entries(hashes)
+                .filter(([other]) => other !== leaf)
+                .map(([, other]) => hex.encode(arkade.arkadeScriptHash(other)))
+                .sort();
+            const revealed = s.operatorKeyTweaks(Number(leaf) as Leaf).map((h) => hex.encode(h));
+            expect(revealed.sort(), String(leaf)).toEqual(others);
+            expect(revealed).not.toContain(hex.encode(arkade.arkadeScriptHash(script)));
         }
     });
 
@@ -162,19 +204,19 @@ describe("the covenant is compiled from Arkade source", () => {
         );
     });
 
-    it("still disables exactly the forbidden claim closure, in place", () => {
+    it("commits the claim mode to both claim scripts, and nothing else", () => {
         const open = new DustCovenantScript(opts(params({ assetId: asset })));
-        const recycleOnly = new DustCovenantScript(
-            opts(params({ assetId: asset, claimMode: "recycle" })),
+        const moded = (["recycle", "purchase"] as const).map(
+            (mode) => new DustCovenantScript(opts(params({ assetId: asset, claimMode: mode }))),
         );
-        expect(recycleOnly.scripts).toHaveLength(6);
-        expect(recycleOnly.scripts[Leaf.Recycle]).toEqual(open.scripts[Leaf.Recycle]);
-        expect(recycleOnly.scripts[Leaf.Purchase]).not.toEqual(open.scripts[Leaf.Purchase]);
-        const closure = MultisigTapscript.decode(recycleOnly.scripts[Leaf.Purchase]!);
-        expect(closure.params.pubkeys).toHaveLength(2);
-        expect(closure.params.pubkeys[1]).toEqual(
-            arkade.computeArkadeScriptPublicKey(EMULATOR, arkade.ArkadeScript.encode([0])),
-        );
+        for (const s of moded) {
+            expect(s.scripts).toHaveLength(6);
+            expect(s.covenant.recycle).not.toEqual(open.covenant.recycle);
+            expect(s.covenant.purchase).not.toEqual(open.covenant.purchase);
+            for (const leaf of [Leaf.RefundSender, Leaf.Recovery, Leaf.Exit])
+                expect(s.scripts[leaf]).toEqual(open.scripts[leaf]);
+        }
+        expect(moded[0]!.covenant.recycle).not.toEqual(moded[1]!.covenant.recycle);
     });
 
     it("is deterministic and moves the address with every bound param", () => {
@@ -190,6 +232,9 @@ describe("the covenant is compiled from Arkade source", () => {
                 new DustCovenantScript(opts()).pkScript,
             );
         }
+        expect(new DustCovenantScript({ ...opts(), serverKey: key(8) }).pkScript).not.toEqual(
+            new DustCovenantScript(opts()).pkScript,
+        );
     });
 
     it("does not bind paymentSats, which no covenant leaf reads", () => {

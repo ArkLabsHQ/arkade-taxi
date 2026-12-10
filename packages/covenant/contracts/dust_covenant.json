@@ -11,11 +11,11 @@
       "type": "pubkey"
     },
     {
-      "name": "operatorPayoutKey",
+      "name": "taxiPayoutKey",
       "type": "pubkey"
     },
     {
-      "name": "operatorSignerKey",
+      "name": "taxiExitKey",
       "type": "pubkey"
     },
     {
@@ -32,6 +32,10 @@
     },
     {
       "name": "exitDelay",
+      "type": "int"
+    },
+    {
+      "name": "claimMode",
       "type": "int"
     },
     {
@@ -60,49 +64,60 @@
           "<assetFare>",
           "<assetGidx>",
           "<assetTxid>",
-          "<hasAsset>",
           "<operatorSats>",
-          "<operatorPayoutKey>",
           "<receiverKey>",
+          "<claimMode>",
+          "2",
+          "OP_NUMNOTEQUAL",
+          "OP_VERIFY",
           "OP_PUSHCURRENTINPUTINDEX",
           "0",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "OP_INSPECTNUMINPUTS",
           "2",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "1",
           "OP_INSPECTINPUTSCRIPTPUBKEY",
           "OP_NIP",
           "1",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "1",
           "OP_INSPECTINPUTSCRIPTPUBKEY",
-          "OP_DROP",
+          "OP_SWAP",
+          "OP_DUP",
+          "OP_NIP",
+          "OP_NIP",
           "OP_OVER",
           "OP_EQUALVERIFY",
           "0",
           "OP_INSPECTOUTPUTVALUE",
-          "OP_3",
+          "OP_2",
           "OP_PICK",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "0",
           "OP_INSPECTOUTPUTSCRIPTPUBKEY",
           "OP_NIP",
           "1",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "0",
           "OP_INSPECTOUTPUTSCRIPTPUBKEY",
-          "OP_DROP",
-          "OP_ROT",
+          "OP_SWAP",
+          "OP_DUP",
+          "OP_NIP",
+          "OP_NIP",
+          "<taxiPayoutKey>",
           "OP_EQUALVERIFY",
           "1",
           "OP_INSPECTOUTPUTSCRIPTPUBKEY",
           "OP_NIP",
           "1",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "1",
           "OP_INSPECTOUTPUTSCRIPTPUBKEY",
-          "OP_DROP",
+          "OP_SWAP",
+          "OP_DUP",
+          "OP_NIP",
+          "OP_NIP",
           "OP_SWAP",
           "OP_EQUALVERIFY",
           "1",
@@ -114,9 +129,10 @@
           "OP_ADD",
           "OP_ROT",
           "OP_SUB",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
+          "<hasAsset>",
           "1",
-          "OP_EQUAL",
+          "OP_NUMEQUAL",
           "OP_IF",
           "OP_2",
           "OP_PICK",
@@ -131,31 +147,25 @@
           "OP_VERIFY",
           "OP_3",
           "OP_PICK",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "OP_ENDIF",
           "0",
           "1",
-          "OP_2",
-          "OP_PICK",
-          "OP_4",
-          "OP_PICK",
+          "OP_2OVER",
+          "OP_SWAP",
           "OP_INSPECTINASSETLOOKUP",
           "OP_NIP",
           "OP_IF",
           "1",
-          "OP_2",
-          "OP_PICK",
-          "OP_4",
-          "OP_PICK",
+          "OP_2OVER",
+          "OP_SWAP",
           "OP_INSPECTINASSETLOOKUP",
           "OP_VERIFY",
           "OP_NIP",
           "OP_ENDIF",
           "1",
-          "OP_2",
-          "OP_PICK",
-          "OP_4",
-          "OP_PICK",
+          "OP_2OVER",
+          "OP_SWAP",
           "OP_INSPECTOUTASSETLOOKUP",
           "OP_VERIFY",
           "0",
@@ -170,12 +180,11 @@
           "OP_4",
           "OP_PICK",
           "OP_SUB",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "OP_ENDIF",
-          "OP_1",
-          "OP_NIP",
-          "OP_NIP",
-          "OP_NIP"
+          "OP_2DROP",
+          "OP_DROP",
+          "OP_1"
         ]
       },
       "leaves": [
@@ -183,22 +192,14 @@
           "name": "recycle",
           "witness": [
             {
-              "name": "serverSig",
-              "type": "signature",
-              "encoding": "schnorr-64",
-              "injected": true
-            },
-            {
-              "name": "emulatorSig",
+              "name": "operatorSig",
               "type": "signature",
               "encoding": "schnorr-64",
               "injected": true
             }
           ],
           "asm": [
-            "<SERVER_KEY>",
-            "OP_CHECKSIGVERIFY",
-            "<EMULATOR_KEY:recycle>",
+            "<OPERATOR_KEY:recycle>",
             "OP_CHECKSIG"
           ]
         }
@@ -211,28 +212,34 @@
         "asm": [
           "<assetGidx>",
           "<assetTxid>",
-          "<hasAsset>",
-          "<receiverKey>",
+          "<claimMode>",
+          "1",
+          "OP_NUMNOTEQUAL",
+          "OP_VERIFY",
           "OP_PUSHCURRENTINPUTINDEX",
           "0",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "0",
           "OP_INSPECTOUTPUTSCRIPTPUBKEY",
           "OP_NIP",
           "1",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "0",
           "OP_INSPECTOUTPUTSCRIPTPUBKEY",
-          "OP_DROP",
           "OP_SWAP",
+          "OP_DUP",
+          "OP_NIP",
+          "OP_NIP",
+          "<receiverKey>",
           "OP_EQUALVERIFY",
           "0",
           "OP_INSPECTOUTPUTVALUE",
           "0",
           "OP_INSPECTINPUTVALUE",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
+          "<hasAsset>",
           "1",
-          "OP_EQUAL",
+          "OP_NUMEQUAL",
           "OP_IF",
           "0",
           "OP_OVER",
@@ -241,17 +248,14 @@
           "OP_INSPECTOUTASSETLOOKUP",
           "OP_VERIFY",
           "0",
-          "OP_2",
-          "OP_PICK",
-          "OP_4",
-          "OP_PICK",
+          "OP_2OVER",
+          "OP_SWAP",
           "OP_INSPECTINASSETLOOKUP",
           "OP_VERIFY",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "OP_ENDIF",
-          "OP_1",
-          "OP_NIP",
-          "OP_NIP"
+          "OP_2DROP",
+          "OP_1"
         ]
       },
       "leaves": [
@@ -259,22 +263,14 @@
           "name": "purchase",
           "witness": [
             {
-              "name": "serverSig",
-              "type": "signature",
-              "encoding": "schnorr-64",
-              "injected": true
-            },
-            {
-              "name": "emulatorSig",
+              "name": "operatorSig",
               "type": "signature",
               "encoding": "schnorr-64",
               "injected": true
             }
           ],
           "asm": [
-            "<SERVER_KEY>",
-            "OP_CHECKSIGVERIFY",
-            "<EMULATOR_KEY:purchase>",
+            "<OPERATOR_KEY:purchase>",
             "OP_CHECKSIG"
           ]
         }
@@ -287,46 +283,52 @@
         "asm": [
           "<assetGidx>",
           "<assetTxid>",
-          "<hasAsset>",
           "<loan>",
-          "<operatorPayoutKey>",
           "OP_PUSHCURRENTINPUTINDEX",
           "0",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "OP_INSPECTNUMINPUTS",
           "2",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "1",
           "OP_INSPECTINPUTSCRIPTPUBKEY",
           "OP_NIP",
           "1",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "1",
           "OP_INSPECTOUTPUTSCRIPTPUBKEY",
           "OP_NIP",
           "1",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "1",
           "OP_INSPECTOUTPUTSCRIPTPUBKEY",
-          "OP_DROP",
+          "OP_SWAP",
+          "OP_DUP",
+          "OP_NIP",
+          "OP_NIP",
           "1",
           "OP_INSPECTINPUTSCRIPTPUBKEY",
-          "OP_DROP",
+          "OP_SWAP",
+          "OP_DUP",
+          "OP_NIP",
+          "OP_NIP",
           "OP_EQUALVERIFY",
           "0",
           "OP_INSPECTOUTPUTVALUE",
-          "OP_2",
-          "OP_PICK",
-          "OP_EQUALVERIFY",
+          "OP_OVER",
+          "OP_NUMEQUALVERIFY",
           "0",
           "OP_INSPECTOUTPUTSCRIPTPUBKEY",
           "OP_NIP",
           "1",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "0",
           "OP_INSPECTOUTPUTSCRIPTPUBKEY",
-          "OP_DROP",
           "OP_SWAP",
+          "OP_DUP",
+          "OP_NIP",
+          "OP_NIP",
+          "<taxiPayoutKey>",
           "OP_EQUALVERIFY",
           "1",
           "OP_INSPECTOUTPUTVALUE",
@@ -337,33 +339,28 @@
           "OP_ADD",
           "OP_ROT",
           "OP_SUB",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
+          "<hasAsset>",
           "1",
-          "OP_EQUAL",
+          "OP_NUMEQUAL",
           "OP_IF",
           "0",
           "1",
-          "OP_2",
-          "OP_PICK",
-          "OP_4",
-          "OP_PICK",
+          "OP_2OVER",
+          "OP_SWAP",
           "OP_INSPECTINASSETLOOKUP",
           "OP_NIP",
           "OP_IF",
           "1",
-          "OP_2",
-          "OP_PICK",
-          "OP_4",
-          "OP_PICK",
+          "OP_2OVER",
+          "OP_SWAP",
           "OP_INSPECTINASSETLOOKUP",
           "OP_VERIFY",
           "OP_NIP",
           "OP_ENDIF",
           "1",
-          "OP_2",
-          "OP_PICK",
-          "OP_4",
-          "OP_PICK",
+          "OP_2OVER",
+          "OP_SWAP",
           "OP_INSPECTOUTASSETLOOKUP",
           "OP_VERIFY",
           "0",
@@ -375,11 +372,10 @@
           "OP_VERIFY",
           "OP_ROT",
           "OP_ADD",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "OP_ENDIF",
-          "OP_1",
-          "OP_NIP",
-          "OP_NIP"
+          "OP_2DROP",
+          "OP_1"
         ]
       },
       "leaves": [
@@ -387,29 +383,21 @@
           "name": "repayRefund",
           "witness": [
             {
-              "name": "serverSig",
-              "type": "signature",
-              "encoding": "schnorr-64",
-              "injected": true
-            },
-            {
               "name": "senderSig",
               "type": "signature",
               "encoding": "schnorr-64"
             },
             {
-              "name": "emulatorSig",
+              "name": "operatorSig",
               "type": "signature",
               "encoding": "schnorr-64",
               "injected": true
             }
           ],
           "asm": [
-            "<SERVER_KEY>",
-            "OP_CHECKSIGVERIFY",
             "<senderKey>",
             "OP_CHECKSIGVERIFY",
-            "<EMULATOR_KEY:repayRefund>",
+            "<OPERATOR_KEY:repayRefund>",
             "OP_CHECKSIG"
           ]
         }
@@ -422,28 +410,30 @@
         "asm": [
           "<assetGidx>",
           "<assetTxid>",
-          "<hasAsset>",
-          "<operatorPayoutKey>",
           "OP_PUSHCURRENTINPUTINDEX",
           "0",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "0",
           "OP_INSPECTOUTPUTSCRIPTPUBKEY",
           "OP_NIP",
           "1",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "0",
           "OP_INSPECTOUTPUTSCRIPTPUBKEY",
-          "OP_DROP",
           "OP_SWAP",
+          "OP_DUP",
+          "OP_NIP",
+          "OP_NIP",
+          "<taxiPayoutKey>",
           "OP_EQUALVERIFY",
           "0",
           "OP_INSPECTOUTPUTVALUE",
           "0",
           "OP_INSPECTINPUTVALUE",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
+          "<hasAsset>",
           "1",
-          "OP_EQUAL",
+          "OP_NUMEQUAL",
           "OP_IF",
           "0",
           "OP_OVER",
@@ -452,17 +442,14 @@
           "OP_INSPECTOUTASSETLOOKUP",
           "OP_VERIFY",
           "0",
-          "OP_2",
-          "OP_PICK",
-          "OP_4",
-          "OP_PICK",
+          "OP_2OVER",
+          "OP_SWAP",
           "OP_INSPECTINASSETLOOKUP",
           "OP_VERIFY",
-          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
           "OP_ENDIF",
-          "OP_1",
-          "OP_NIP",
-          "OP_NIP"
+          "OP_2DROP",
+          "OP_1"
         ]
       },
       "leaves": [
@@ -470,13 +457,7 @@
           "name": "reclaimWhole",
           "witness": [
             {
-              "name": "serverSig",
-              "type": "signature",
-              "encoding": "schnorr-64",
-              "injected": true
-            },
-            {
-              "name": "emulatorSig",
+              "name": "operatorSig",
               "type": "signature",
               "encoding": "schnorr-64",
               "injected": true
@@ -486,9 +467,7 @@
             "<locktime>",
             "OP_CHECKLOCKTIMEVERIFY",
             "OP_DROP",
-            "<SERVER_KEY>",
-            "OP_CHECKSIGVERIFY",
-            "<EMULATOR_KEY:reclaimWhole>",
+            "<OPERATOR_KEY:reclaimWhole>",
             "OP_CHECKSIG"
           ]
         }
@@ -527,22 +506,14 @@
           "name": "renew",
           "witness": [
             {
-              "name": "serverSig",
-              "type": "signature",
-              "encoding": "schnorr-64",
-              "injected": true
-            },
-            {
-              "name": "emulatorSig",
+              "name": "operatorSig",
               "type": "signature",
               "encoding": "schnorr-64",
               "injected": true
             }
           ],
           "asm": [
-            "<SERVER_KEY>",
-            "OP_CHECKSIGVERIFY",
-            "<EMULATOR_KEY:renew>",
+            "<OPERATOR_KEY:renew>",
             "OP_CHECKSIG"
           ]
         }
@@ -560,7 +531,7 @@
               "encoding": "schnorr-64"
             },
             {
-              "name": "operatorSig",
+              "name": "taxiSig",
               "type": "signature",
               "encoding": "schnorr-64"
             }
@@ -571,25 +542,26 @@
             "OP_DROP",
             "<senderKey>",
             "OP_CHECKSIGVERIFY",
-            "<operatorSignerKey>",
+            "<taxiExitKey>",
             "OP_CHECKSIG"
           ]
         }
       ]
     }
   ],
+  "codeHash": "sha256:53907dba06cb4afac6ddce4c033c6c34b1eefa1220260157ca9f59d785d7a3ff",
   "source": {
     "entry": "dust_covenant.ark",
     "files": {
-      "dust_covenant.ark": "// One artifact covers both the bitcoin and the asset shape: `hasAsset` and\n// `assetFare` are constructor params, so each branch is committed to by the\n// merkle root.\npragma arkade ^0.1.0;\n\ncontract DustCovenant(\n  pubkey receiverKey,\n  pubkey senderKey,\n  pubkey operatorPayoutKey,\n  pubkey operatorSignerKey,\n  int operatorSats,\n  int loan,\n  int locktime,\n  // The raw BIP68 sequence, pushed as-is: 86016 s is 4194472, not 86016.\n  int exitDelay,\n  int hasAsset,\n  bytes32 assetTxid,\n  int assetGidx,\n  int assetFare\n) {\n  // in[0] covenant, in[1] receiver account. out[0] repays the operator and any\n  // sats fare, out[1] is the receiver's merged account.\n  function recycle() {\n    require(this.activeInputIndex == 0);\n    require(tx.numInputs == 2);\n    require(tx.inputs[1].witnessVersion == 1);\n    require(tx.inputs[1].scriptPubKey == receiverKey);\n    require(tx.outputs[0].value == operatorSats);\n    require(tx.outputs[0].witnessVersion == 1);\n    require(tx.outputs[0].scriptPubKey == operatorPayoutKey);\n    require(tx.outputs[1].witnessVersion == 1);\n    require(tx.outputs[1].scriptPubKey == receiverKey);\n    require(\n      tx.outputs[1].value == tx.inputs[0].value + tx.inputs[1].value - operatorSats\n    );\n    if (hasAsset == 1) {\n      if (assetFare > 0) {\n        require(tx.outputs[0].assets.lookup(assetTxid, assetGidx) == assetFare);\n      }\n      int carried = 0;\n      if (tx.inputs[1].assets.has(assetTxid, assetGidx)) {\n        carried = tx.inputs[1].assets.lookup(assetTxid, assetGidx);\n      }\n      require(\n        tx.outputs[1].assets.lookup(assetTxid, assetGidx) ==\n          tx.inputs[0].assets.lookup(assetTxid, assetGidx) + carried - assetFare\n      );\n    }\n  }\n\n  // Pins no input count. It reads only in[0], and out[0] is tied to in[0]'s\n  // value and asset amount, so an extra input cannot divert the covenant.\n  function purchase() {\n    require(this.activeInputIndex == 0);\n    require(tx.outputs[0].witnessVersion == 1);\n    require(tx.outputs[0].scriptPubKey == receiverKey);\n    require(tx.outputs[0].value == tx.inputs[0].value);\n    if (hasAsset == 1) {\n      require(\n        tx.outputs[0].assets.lookup(assetTxid, assetGidx) ==\n          tx.inputs[0].assets.lookup(assetTxid, assetGidx)\n      );\n    }\n  }\n\n  // in[0] covenant, in[1] the refunder's own coin, out[1] back to in[1]'s\n  // script. senderKey cannot stand in for it: that is the signing identity on\n  // this leaf, not a wallet address.\n  function repayRefund() {\n    require(this.activeInputIndex == 0);\n    require(tx.numInputs == 2);\n    require(tx.inputs[1].witnessVersion == 1);\n    require(tx.outputs[1].witnessVersion == 1);\n    require(tx.outputs[1].scriptPubKey == tx.inputs[1].scriptPubKey);\n    require(tx.outputs[0].value == loan);\n    require(tx.outputs[0].witnessVersion == 1);\n    require(tx.outputs[0].scriptPubKey == operatorPayoutKey);\n    require(tx.outputs[1].value == tx.inputs[0].value + tx.inputs[1].value - loan);\n    if (hasAsset == 1) {\n      int carried = 0;\n      if (tx.inputs[1].assets.has(assetTxid, assetGidx)) {\n        carried = tx.inputs[1].assets.lookup(assetTxid, assetGidx);\n      }\n      require(\n        tx.outputs[1].assets.lookup(assetTxid, assetGidx) ==\n          tx.inputs[0].assets.lookup(assetTxid, assetGidx) + carried\n      );\n    }\n  }\n\n  function repayRefund(\n    signature serverSig,\n    signature senderSig,\n    signature emulatorSig\n  ) tapscript {\n    require(checkMultisig([server, senderKey, emulator], [serverSig, senderSig, emulatorSig]));\n  }\n\n  // Purchase with the operator as payee, so a stranger's broadcast only pays\n  // the Taxi.\n  function reclaimWhole() {\n    require(this.activeInputIndex == 0);\n    require(tx.outputs[0].witnessVersion == 1);\n    require(tx.outputs[0].scriptPubKey == operatorPayoutKey);\n    require(tx.outputs[0].value == tx.inputs[0].value);\n    if (hasAsset == 1) {\n      require(\n        tx.outputs[0].assets.lookup(assetTxid, assetGidx) ==\n          tx.inputs[0].assets.lookup(assetTxid, assetGidx)\n      );\n    }\n  }\n\n  function reclaimWhole(signature serverSig, signature emulatorSig) tapscript {\n    require(after(locktime));\n    require(checkMultisig([server, emulator], [serverSig, emulatorSig]));\n  }\n\n  function exit(signature senderSig, signature operatorSig) tapscript {\n    require(older(exitDelay));\n    require(checkMultisig([senderKey, operatorSignerKey], [senderSig, operatorSig]));\n  }\n\n  // No clock: liveness is what keeps the coin unswept, so renewal stays open to\n  // anyone. Without the register check an off-chain self-send would satisfy the\n  // tunnel while leaving batch expiry exactly where it was.\n  function renew() {\n    require(tx.intent.field(\"type\") == \"register\");\n    require(tx.intent.field(\"onchain_output_indexes\") == \"[]\");\n    require(!tx.intent.has(\"cosigners_public_keys.1\"));\n    require(this.tunnel(this.activeInputIndex - 1));\n  }\n}\n"
+      "dust_covenant.ark": "// One artifact covers both the bitcoin and the asset shape: `hasAsset` and\n// `assetFare` are constructor params, so each branch is committed to by the\n// merkle root. `claimMode` likewise: 0 allows both claims, 1 recycle only,\n// 2 purchase only.\npragma arkade ^0.1.0;\n\ncontract DustCovenant(\n  pubkey receiverKey,\n  pubkey senderKey,\n  pubkey taxiPayoutKey,\n  pubkey taxiExitKey,\n  int operatorSats,\n  int loan,\n  int locktime,\n  // The raw BIP68 sequence, pushed as-is: 86016 s is 4194472, not 86016.\n  int exitDelay,\n  int claimMode,\n  int hasAsset,\n  bytes32 assetTxid,\n  int assetGidx,\n  int assetFare\n) {\n  // in[0] covenant, in[1] receiver account. out[0] repays the operator and any\n  // sats fare, out[1] is the receiver's merged account.\n  function recycle() {\n    require(claimMode != 2);\n    require(this.activeInputIndex == 0);\n    require(tx.numInputs == 2);\n    require(tx.inputs[1].witnessVersion == 1);\n    require(tx.inputs[1].script.program == receiverKey);\n    require(tx.outputs[0].value == operatorSats);\n    require(tx.outputs[0].witnessVersion == 1);\n    require(tx.outputs[0].script.program == taxiPayoutKey);\n    require(tx.outputs[1].witnessVersion == 1);\n    require(tx.outputs[1].script.program == receiverKey);\n    require(\n      tx.outputs[1].value == tx.inputs[0].value + tx.inputs[1].value - operatorSats\n    );\n    if (hasAsset == 1) {\n      if (assetFare > 0) {\n        require(tx.outputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) == assetFare);\n      }\n      int carried = 0;\n      if (tx.inputs[1].assets.has(AssetId { txid: assetTxid, gidx: assetGidx })) {\n        carried = tx.inputs[1].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx });\n      }\n      require(\n        tx.outputs[1].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) ==\n          tx.inputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) + carried - assetFare\n      );\n    }\n  }\n\n  // Pins no input count. It reads only in[0], and out[0] is tied to in[0]'s\n  // value and asset amount, so an extra input cannot divert the covenant.\n  function purchase() {\n    require(claimMode != 1);\n    require(this.activeInputIndex == 0);\n    require(tx.outputs[0].witnessVersion == 1);\n    require(tx.outputs[0].script.program == receiverKey);\n    require(tx.outputs[0].value == tx.inputs[0].value);\n    if (hasAsset == 1) {\n      require(\n        tx.outputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) ==\n          tx.inputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx })\n      );\n    }\n  }\n\n  // in[0] covenant, in[1] the refunder's own coin, out[1] back to in[1]'s\n  // script. senderKey cannot stand in for it: that is the signing identity on\n  // this leaf, not a wallet address.\n  function repayRefund() {\n    require(this.activeInputIndex == 0);\n    require(tx.numInputs == 2);\n    require(tx.inputs[1].witnessVersion == 1);\n    require(tx.outputs[1].witnessVersion == 1);\n    require(tx.outputs[1].script.program == tx.inputs[1].script.program);\n    require(tx.outputs[0].value == loan);\n    require(tx.outputs[0].witnessVersion == 1);\n    require(tx.outputs[0].script.program == taxiPayoutKey);\n    require(tx.outputs[1].value == tx.inputs[0].value + tx.inputs[1].value - loan);\n    if (hasAsset == 1) {\n      int carried = 0;\n      if (tx.inputs[1].assets.has(AssetId { txid: assetTxid, gidx: assetGidx })) {\n        carried = tx.inputs[1].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx });\n      }\n      require(\n        tx.outputs[1].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) ==\n          tx.inputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) + carried\n      );\n    }\n  }\n\n  function repayRefund(signature senderSig, signature operatorSig) tapscript {\n    require(checkMultisig([senderKey, tweak(operator, repayRefund)], [senderSig, operatorSig]));\n  }\n\n  // Purchase with the operator as payee, so a stranger's broadcast only pays\n  // the Taxi.\n  function reclaimWhole() {\n    require(this.activeInputIndex == 0);\n    require(tx.outputs[0].witnessVersion == 1);\n    require(tx.outputs[0].script.program == taxiPayoutKey);\n    require(tx.outputs[0].value == tx.inputs[0].value);\n    if (hasAsset == 1) {\n      require(\n        tx.outputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) ==\n          tx.inputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx })\n      );\n    }\n  }\n\n  function reclaimWhole(signature operatorSig) tapscript {\n    require(after(locktime));\n    require(checkSig(operatorSig, tweak(operator, reclaimWhole)));\n  }\n\n  function exit(signature senderSig, signature taxiSig) tapscript {\n    require(older(exitDelay));\n    require(checkMultisig([senderKey, taxiExitKey], [senderSig, taxiSig]));\n  }\n\n  // No clock: liveness is what keeps the coin unswept, so renewal stays open to\n  // anyone. Without the register check an off-chain self-send would satisfy the\n  // tunnel while leaving batch expiry exactly where it was.\n  function renew() {\n    require(tx.proof.field(\"type\") == \"register\");\n    require(tx.proof.field(\"onchain_output_indexes\") == \"[]\");\n    require(!tx.proof.has(\"cosigners_public_keys.1\"));\n    require(this.tunnel(this.activeInputIndex - 1));\n  }\n}\n"
     }
   },
   "compiler": {
     "name": "arkadec",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "options": {
       "optimize": true
     }
   },
-  "fingerprint": "sha256:74e3414aa8bb9a69bb740b724a6c1ffd06b28656ac7a43007e18c922a59f5ec2"
+  "fingerprint": "sha256:c9e001562d325681c9021bde3f6ef752b5167bc7564a4fcafa64a12ca30f9a81"
 }

@@ -10,14 +10,7 @@ import {
 import { verifyProviders } from "../src/arkade/providers";
 import { sanitizeOperationalError } from "../src/errors";
 import { bytesToHex } from "@arkade-taxi/protocol";
-import {
-    ArkAddress,
-    DefaultVtxo,
-    SingleKey,
-    defaultEmulatorPubkey,
-    ESPLORA_URL,
-    networks,
-} from "@arkade-os/sdk";
+import { ArkAddress, DefaultVtxo, SingleKey, ESPLORA_URL, networks } from "@arkade-os/sdk";
 import { operatorPrivkey, serverKey } from "./fixtures";
 import { arkInfo } from "./arkade/fixtures";
 
@@ -25,7 +18,6 @@ const HEX32 = "11".repeat(32);
 
 const env = (over: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
     TAXI_ARKD_URL: "https://arkd.example",
-    TAXI_EMULATOR_URL: "https://emulator.example",
     TAXI_OPERATOR_PRIVKEY: "03".repeat(32),
     ...over,
 });
@@ -153,9 +145,20 @@ describe("loadConfig", () => {
         expect(cfg.operatorPrivkey).toHaveLength(32);
     });
 
-    it("does not require an emulator key already pinned by the SDK", () => {
-        const cfg = loadConfig(env({ TAXI_EMULATOR_PUBKEY: undefined }));
-        expect("emulatorPubkey" in cfg).toBe(false);
+    it("ignores a 1.x emulator URL and takes the Executor's reserve, at least three reconcile passes long", () => {
+        const cfg = loadConfig(env({ TAXI_EMULATOR_URL: "https://emulator.example" }));
+        expect(Object.keys(cfg).filter((key) => /emulator/i.test(key))).toEqual([]);
+        expect(cfg.executorReserveSeconds).toBe(900n);
+        expect(
+            loadConfig(
+                env({ TAXI_EXECUTOR_RESERVE_SECONDS: "90", TAXI_RECONCILE_INTERVAL_MS: "30000" }),
+            ).executorReserveSeconds,
+        ).toBe(90n);
+        expect(() =>
+            loadConfig(
+                env({ TAXI_EXECUTOR_RESERVE_SECONDS: "89", TAXI_RECONCILE_INTERVAL_MS: "30000" }),
+            ),
+        ).toThrow(/TAXI_EXECUTOR_RESERVE_SECONDS/);
     });
 
     it("does not require provider facts derived from arkd and the SDK", () => {
@@ -283,7 +286,7 @@ describe("aggregated validation", () => {
             }
         })();
         expect(err!.issues.map((i) => i.variable)).toEqual(
-            expect.arrayContaining(["TAXI_ARKD_URL", "TAXI_EMULATOR_URL", "TAXI_OPERATOR_PRIVKEY"]),
+            expect.arrayContaining(["TAXI_ARKD_URL", "TAXI_OPERATOR_PRIVKEY"]),
         );
     });
 
@@ -295,24 +298,17 @@ describe("aggregated validation", () => {
                     getInfo: async () =>
                         arkInfo({ dust: 330n, vtxoMinAmount: 331n, signerPubkey: HEX32 }),
                 },
-                emulatorProvider: {
-                    getInfo: async () => ({
-                        signerPubkey: defaultEmulatorPubkey(networks.regtest),
-                    }),
-                },
             }),
         ).rejects.toThrow(/provider_limits_invalid/);
     });
 });
 
 describe("resolveRuntimeConfig", () => {
-    const pinned = defaultEmulatorPubkey(networks.regtest);
     const configured = () => loadConfig(env());
     const providers = (info = arkInfo()) => ({
         arkProvider: {
             getInfo: async () => ({ ...info, signerPubkey: bytesToHex(serverKey) }),
         },
-        emulatorProvider: { getInfo: async () => ({ signerPubkey: pinned }) },
     });
 
     it.each([5n, 1024n])(
@@ -359,15 +355,13 @@ describe("resolveRuntimeConfig", () => {
             arkProvider: {
                 getInfo: async () => arkInfo({ signerPubkey: "11".repeat(32) }),
             },
-            emulatorProvider: { getInfo: async () => ({ signerPubkey: pinned }) },
         });
         expect(result.blockers).toContain("server_identity_mismatch");
     });
 
-    it("derives the emulator key from the Arkade network pinned by the SDK", async () => {
+    it("derives the network and provider facts from arkd", async () => {
         const cfg = await resolveRuntimeConfig(configured(), {
             arkProvider: { getInfo: async () => arkInfo() },
-            emulatorProvider: { getInfo: async () => ({ signerPubkey: pinned }) },
         });
         expect(cfg.networkName).toBe("regtest");
         expect(cfg.indexerUrl).toBe(cfg.arkdUrl);
@@ -376,7 +370,6 @@ describe("resolveRuntimeConfig", () => {
             loadConfig(env({ TAXI_ESPLORA_URL: "http://mempool_web:8080/api" })),
             {
                 arkProvider: { getInfo: async () => arkInfo() },
-                emulatorProvider: { getInfo: async () => ({ signerPubkey: pinned }) },
             },
         );
         expect(configuredEsplora.esploraUrl).toBe("http://mempool_web:8080/api");
@@ -387,7 +380,6 @@ describe("resolveRuntimeConfig", () => {
         expect(cfg.dust).toBe(330n);
         expect(cfg.vtxoMinAmount).toBe(10n);
         expect(cfg.addressHrp).toBe(networks.regtest.hrp);
-        expect(bytesToHex(cfg.emulatorPubkey)).toBe(pinned.slice(2));
     });
 
     it("classifies every config key as shown in the console or secret", async () => {

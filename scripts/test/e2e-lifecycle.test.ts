@@ -49,7 +49,6 @@ describe("E2E artifact lifecycle", () => {
             ["arkd-signer", ["logs", "--no-color", "--tail", "300", "arkd-signer"]],
             ["redis", ["logs", "--no-color", "--tail", "300", "redis"]],
             ["arkd", ["logs", "--no-color", "--tail", "300", "arkd"]],
-            ["emulator", ["logs", "--no-color", "--tail", "300", "emulator"]],
         ]);
         const successStart = source.indexOf("const skipped = results.numPendingTests");
         const success = source.slice(

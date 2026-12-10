@@ -122,11 +122,6 @@ export const idleFillDeps = (over: Partial<FillDeps>): FillDeps =>
         taxiIdentity: () => {
             throw new Error("fill route is not driven by this suite");
         },
-        emulator: {
-            submitTx: async () => {
-                throw new Error("fill route is not driven by this suite");
-            },
-        },
         arkProvider: {
             submitTx: async () => {
                 throw new Error("fill route is not driven by this suite");

@@ -62,6 +62,7 @@ describe("live E2E result gate", () => {
             "fill-undersigned-foreign-input",
             "fill-pending-accepted-quarantine",
             "covenant-keeper-renewal-claim",
+            "covenant-executor-renewal-claim",
         ]);
         expect(readScenarioIds().filter((id: string) => isolated.includes(id))).toEqual([]);
         // One stack per file, each validated against exactly what it registers,
@@ -77,6 +78,9 @@ describe("live E2E result gate", () => {
         ]);
         expect(isolatedScenarioIds("e2e/keeper-renewal.e2e.test.ts")).toEqual([
             "covenant-keeper-renewal-claim",
+        ]);
+        expect(isolatedScenarioIds("e2e/executor-renewal.e2e.test.ts")).toEqual([
+            "covenant-executor-renewal-claim",
         ]);
         expect(() => isolatedScenarioIds("e2e/receiver-paid-fill.e2e.test.ts")).toThrow(
             /no classified isolated scenario/,

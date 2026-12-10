@@ -6,7 +6,7 @@ import DatabaseCtor, { type Database } from "better-sqlite3";
 import { MIGRATIONS, SchemaDriftError, migrate, type Migration } from "../src/index";
 import { PRE_RUNNER_SCHEMA } from "./preRunnerSchema";
 
-const BASELINE_CHECKSUM = "2253defd14981069fbc8a737f32f1cc9fc7434f92738473fc4d9a802a8da62c9";
+const BASELINE_CHECKSUM = "14d86c525134901b31905511fc68bbeca80345fea0d719a7d1330f86bc4c35f0";
 
 const dir = mkdtempSync(join(tmpdir(), "taxi-migrate-"));
 const handles: Database[] = [];

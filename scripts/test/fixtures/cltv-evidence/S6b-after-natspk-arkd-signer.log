@@ -1,0 +1,7 @@
+time="2026-12-09T22:06:33Z" level=debug msg="gRPC method: /signer.v1.SignerService/SignOffchainTx"
+time="2026-12-09T22:06:33Z" level=debug msg="executing arkade script: 00200000000000000000000000000000000000000000000000000000000000000000cd009d00d177519d00d17c76777720913b9dc84fa21ee873c744522a853b091c6ad0299d2507b131f66efb28d9a4988800cf00c99d00519c6300785379ef6900707cf2699d686d51" ark_txid=8bd35ba16d6b9817b1086f64b836082926d3e4b8d676439e4ac52880625ed945 input_index=0
+time="2026-12-09T22:06:33Z" level=debug msg="execution of 00200000000000000000000000000000000000000000000000000000000000000000cd009d00d177519d00d17c76777720913b9dc84fa21ee873c744522a853b091c6ad0299d2507b131f66efb28d9a4988800cf00c99d00519c6300785379ef6900707cf2699d686d51 succeeded" ark_txid=8bd35ba16d6b9817b1086f64b836082926d3e4b8d676439e4ac52880625ed945 input_index=0
+time="2026-12-09T22:06:33Z" level=debug msg="gRPC method: /signer.v1.SignerService/GetPubkey"
+time="2026-12-09T22:06:33Z" level=debug msg="gRPC method: /signer.v1.SignerService/GetPubkey"
+time="2026-12-09T22:06:33Z" level=debug msg="gRPC method: /signer.v1.SignerService/GetPubkey"
+time="2026-12-09T22:06:33Z" level=debug msg="gRPC method: /signer.v1.SignerService/GetPubkey"

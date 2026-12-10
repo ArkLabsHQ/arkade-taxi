@@ -31,7 +31,7 @@ import {
 } from "./fixtures";
 
 const COVENANT = "taxi-dust-covenant";
-const SERVICES = ["arkd", "emulator"];
+const SERVICES = ["arkd", "arkd-signer"];
 
 const post = async (path: string) => {
     const response = await fetch(`${required("TAXI_E2E_ADMIN_URL")}/admin/api/${path}`, {
@@ -67,7 +67,6 @@ liveScenario("covenant-unilateral-exit-with-arkd-down", async () => {
         const serverKey = hex.decode(live.info.serverKey);
         const covenant = new DustCovenantScript({
             serverKey,
-            emulatorKey: hex.decode(live.info.emulatorKey),
             vtxoMinAmount: BigInt(live.info.vtxoMinAmount),
             params,
         });
@@ -142,10 +141,11 @@ liveScenario("covenant-unilateral-exit-with-arkd-down", async () => {
             setOwnedServices(project, [service], "pause");
         }
         // A paused service never answers, so a bounded read stands in for a refused one.
-        for (const url of [required("TAXI_E2E_ARKD_URL"), required("TAXI_E2E_EMULATOR_URL")])
-            await expect(
-                fetch(`${url}/v1/info`, { signal: AbortSignal.timeout(5_000) }),
-            ).rejects.toThrow();
+        await expect(
+            fetch(`${required("TAXI_E2E_ARKD_URL")}/v1/info`, {
+                signal: AbortSignal.timeout(5_000),
+            }),
+        ).rejects.toThrow();
 
         // prepare() broadcast the splitter; an executor that cannot see it yet re-sends it.
         const splitter = pkg.steps.find((step) => step.kind === "broadcast")!;

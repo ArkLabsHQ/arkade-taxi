@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+    PROTOCOL_VERSION,
     quoteParamsFromWire,
     quoteParamsToWire,
     type AssetIdWire,
@@ -121,12 +122,10 @@ const ruleWire = (): AssetRuleWire => ({
 });
 
 const infoWire = (): InfoResponse => ({
-    protocolVersion: 1,
+    protocolVersion: PROTOCOL_VERSION,
     operatorKey,
     serverKey: hex32("04"),
-    emulatorKey: hex32("05"),
     arkdUrl: "https://arkd.example",
-    emulatorUrl: "https://emulator.example",
     dust: "330",
     vtxoMinAmount: "10",
     assetRules: [],

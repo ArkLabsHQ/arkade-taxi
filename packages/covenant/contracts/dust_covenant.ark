@@ -1,18 +1,20 @@
 // One artifact covers both the bitcoin and the asset shape: `hasAsset` and
 // `assetFare` are constructor params, so each branch is committed to by the
-// merkle root.
+// merkle root. `claimMode` likewise: 0 allows both claims, 1 recycle only,
+// 2 purchase only.
 pragma arkade ^0.1.0;
 
 contract DustCovenant(
   pubkey receiverKey,
   pubkey senderKey,
-  pubkey operatorPayoutKey,
-  pubkey operatorSignerKey,
+  pubkey taxiPayoutKey,
+  pubkey taxiExitKey,
   int operatorSats,
   int loan,
   int locktime,
   // The raw BIP68 sequence, pushed as-is: 86016 s is 4194472, not 86016.
   int exitDelay,
+  int claimMode,
   int hasAsset,
   bytes32 assetTxid,
   int assetGidx,
@@ -21,29 +23,30 @@ contract DustCovenant(
   // in[0] covenant, in[1] receiver account. out[0] repays the operator and any
   // sats fare, out[1] is the receiver's merged account.
   function recycle() {
+    require(claimMode != 2);
     require(this.activeInputIndex == 0);
     require(tx.numInputs == 2);
     require(tx.inputs[1].witnessVersion == 1);
-    require(tx.inputs[1].scriptPubKey == receiverKey);
+    require(tx.inputs[1].script.program == receiverKey);
     require(tx.outputs[0].value == operatorSats);
     require(tx.outputs[0].witnessVersion == 1);
-    require(tx.outputs[0].scriptPubKey == operatorPayoutKey);
+    require(tx.outputs[0].script.program == taxiPayoutKey);
     require(tx.outputs[1].witnessVersion == 1);
-    require(tx.outputs[1].scriptPubKey == receiverKey);
+    require(tx.outputs[1].script.program == receiverKey);
     require(
       tx.outputs[1].value == tx.inputs[0].value + tx.inputs[1].value - operatorSats
     );
     if (hasAsset == 1) {
       if (assetFare > 0) {
-        require(tx.outputs[0].assets.lookup(assetTxid, assetGidx) == assetFare);
+        require(tx.outputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) == assetFare);
       }
       int carried = 0;
-      if (tx.inputs[1].assets.has(assetTxid, assetGidx)) {
-        carried = tx.inputs[1].assets.lookup(assetTxid, assetGidx);
+      if (tx.inputs[1].assets.has(AssetId { txid: assetTxid, gidx: assetGidx })) {
+        carried = tx.inputs[1].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx });
       }
       require(
-        tx.outputs[1].assets.lookup(assetTxid, assetGidx) ==
-          tx.inputs[0].assets.lookup(assetTxid, assetGidx) + carried - assetFare
+        tx.outputs[1].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) ==
+          tx.inputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) + carried - assetFare
       );
     }
   }
@@ -51,14 +54,15 @@ contract DustCovenant(
   // Pins no input count. It reads only in[0], and out[0] is tied to in[0]'s
   // value and asset amount, so an extra input cannot divert the covenant.
   function purchase() {
+    require(claimMode != 1);
     require(this.activeInputIndex == 0);
     require(tx.outputs[0].witnessVersion == 1);
-    require(tx.outputs[0].scriptPubKey == receiverKey);
+    require(tx.outputs[0].script.program == receiverKey);
     require(tx.outputs[0].value == tx.inputs[0].value);
     if (hasAsset == 1) {
       require(
-        tx.outputs[0].assets.lookup(assetTxid, assetGidx) ==
-          tx.inputs[0].assets.lookup(assetTxid, assetGidx)
+        tx.outputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) ==
+          tx.inputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx })
       );
     }
   }
@@ -71,29 +75,25 @@ contract DustCovenant(
     require(tx.numInputs == 2);
     require(tx.inputs[1].witnessVersion == 1);
     require(tx.outputs[1].witnessVersion == 1);
-    require(tx.outputs[1].scriptPubKey == tx.inputs[1].scriptPubKey);
+    require(tx.outputs[1].script.program == tx.inputs[1].script.program);
     require(tx.outputs[0].value == loan);
     require(tx.outputs[0].witnessVersion == 1);
-    require(tx.outputs[0].scriptPubKey == operatorPayoutKey);
+    require(tx.outputs[0].script.program == taxiPayoutKey);
     require(tx.outputs[1].value == tx.inputs[0].value + tx.inputs[1].value - loan);
     if (hasAsset == 1) {
       int carried = 0;
-      if (tx.inputs[1].assets.has(assetTxid, assetGidx)) {
-        carried = tx.inputs[1].assets.lookup(assetTxid, assetGidx);
+      if (tx.inputs[1].assets.has(AssetId { txid: assetTxid, gidx: assetGidx })) {
+        carried = tx.inputs[1].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx });
       }
       require(
-        tx.outputs[1].assets.lookup(assetTxid, assetGidx) ==
-          tx.inputs[0].assets.lookup(assetTxid, assetGidx) + carried
+        tx.outputs[1].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) ==
+          tx.inputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) + carried
       );
     }
   }
 
-  function repayRefund(
-    signature serverSig,
-    signature senderSig,
-    signature emulatorSig
-  ) tapscript {
-    require(checkMultisig([server, senderKey, emulator], [serverSig, senderSig, emulatorSig]));
+  function repayRefund(signature senderSig, signature operatorSig) tapscript {
+    require(checkMultisig([senderKey, tweak(operator, repayRefund)], [senderSig, operatorSig]));
   }
 
   // Purchase with the operator as payee, so a stranger's broadcast only pays
@@ -101,33 +101,33 @@ contract DustCovenant(
   function reclaimWhole() {
     require(this.activeInputIndex == 0);
     require(tx.outputs[0].witnessVersion == 1);
-    require(tx.outputs[0].scriptPubKey == operatorPayoutKey);
+    require(tx.outputs[0].script.program == taxiPayoutKey);
     require(tx.outputs[0].value == tx.inputs[0].value);
     if (hasAsset == 1) {
       require(
-        tx.outputs[0].assets.lookup(assetTxid, assetGidx) ==
-          tx.inputs[0].assets.lookup(assetTxid, assetGidx)
+        tx.outputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx }) ==
+          tx.inputs[0].assets.lookup(AssetId { txid: assetTxid, gidx: assetGidx })
       );
     }
   }
 
-  function reclaimWhole(signature serverSig, signature emulatorSig) tapscript {
+  function reclaimWhole(signature operatorSig) tapscript {
     require(after(locktime));
-    require(checkMultisig([server, emulator], [serverSig, emulatorSig]));
+    require(checkSig(operatorSig, tweak(operator, reclaimWhole)));
   }
 
-  function exit(signature senderSig, signature operatorSig) tapscript {
+  function exit(signature senderSig, signature taxiSig) tapscript {
     require(older(exitDelay));
-    require(checkMultisig([senderKey, operatorSignerKey], [senderSig, operatorSig]));
+    require(checkMultisig([senderKey, taxiExitKey], [senderSig, taxiSig]));
   }
 
   // No clock: liveness is what keeps the coin unswept, so renewal stays open to
   // anyone. Without the register check an off-chain self-send would satisfy the
   // tunnel while leaving batch expiry exactly where it was.
   function renew() {
-    require(tx.intent.field("type") == "register");
-    require(tx.intent.field("onchain_output_indexes") == "[]");
-    require(!tx.intent.has("cosigners_public_keys.1"));
+    require(tx.proof.field("type") == "register");
+    require(tx.proof.field("onchain_output_indexes") == "[]");
+    require(!tx.proof.has("cosigners_public_keys.1"));
     require(this.tunnel(this.activeInputIndex - 1));
   }
 }

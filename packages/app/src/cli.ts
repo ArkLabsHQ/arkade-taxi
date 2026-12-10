@@ -20,8 +20,8 @@ import { ProductionSponsoredLockupBuilder } from "./sponsoredQuotes";
 import { createSweeper } from "./sweeper";
 import { createAdminApp, createApp, type ServerDeps } from "./server";
 import { createOperatorRuntime } from "./arkade/operatorWallet";
-import { SingleKey, networks } from "@arkade-os/sdk";
-import { advanceKind, computeReceivables } from "@arkade-taxi/core";
+import { SingleKey, arkade, networks } from "@arkade-os/sdk";
+import { advanceKind, computeReceivables, renewalWindows } from "@arkade-taxi/core";
 import { createSubmissionResumer, productionLockupSubmitter } from "./arkade/submit";
 import { createLockupReconciler } from "./reconciler";
 import { custodySolvencyView } from "./custody";
@@ -169,7 +169,7 @@ async function runServe(): Promise<void> {
     const intervalSeconds = Math.max(1, Math.ceil(config.reconcileIntervalMs / 1000));
     const recovery = createRecoveryRunner({
         advances,
-        emulator: runtime.providers.emulatorProvider,
+        ark: runtime.providers.arkProvider,
         indexer: runtime.providers.indexerProvider,
         config,
         workerId: randomUUID(),
@@ -177,11 +177,43 @@ async function runServe(): Promise<void> {
         leaseSeconds: Math.max(30, intervalSeconds * 2),
         backoffSeconds: intervalSeconds,
     });
+    // One rule for the keeper and the alarms: while the Executor renews, both wait for it.
+    const windows = renewalWindows(
+        {
+            dueSeconds: config.renewalBeforeExpirySeconds,
+            warningSeconds: config.recoveryBroadcastSeconds,
+            criticalSeconds: config.recoveryCriticalSeconds,
+        },
+        delegatee ? { reserveSeconds: config.executorReserveSeconds } : undefined,
+    );
+    let renewalClient: Promise<arkade.Arkade> | undefined;
+    const keeper = covenantKeeper({
+        client: () =>
+            (renewalClient ??= arkade.Arkade.connect({
+                arkade: runtime.providers.arkProvider,
+                indexer: runtime.providers.indexerProvider,
+                network: networks[config.networkName],
+            }).catch((error: unknown) => {
+                renewalClient = undefined;
+                throw error;
+            })),
+        indexer: runtime.providers.indexerProvider,
+        config,
+        windows,
+        now: seconds,
+        signal: shutdown.signal,
+        onRenewed: (id, commitmentTxid) =>
+            log.info({ advanceId: id, commitmentTxid }, "covenant renewed"),
+    });
+    const delegation = delegatee
+        ? delegationRenewal({ ...delegatee, config, now: seconds })
+        : undefined;
     const sweeper = createSweeper({
         advances,
         recovery,
         now: seconds,
         config,
+        renewalWindows: windows,
         policy,
         canRecover: (advance) => watcher.isRecoverable(advance.id),
         observed: (advance) => watcher.observedCovenant(advance.id),
@@ -200,21 +232,9 @@ async function runServe(): Promise<void> {
                 },
                 "v2 covenant renewal is overdue",
             ),
-        renewal: delegatee
-            ? delegationRenewal({ ...delegatee, config, now: seconds })
-            : covenantKeeper({
-                  providers: {
-                      arkProvider: runtime.providers.arkProvider,
-                      emulator: runtime.providers.emulatorProvider,
-                      indexer: runtime.providers.indexerProvider,
-                      network: networks[config.networkName],
-                  },
-                  config,
-                  now: seconds,
-                  signal: shutdown.signal,
-                  onRenewed: (id, commitmentTxid) =>
-                      log.info({ advanceId: id, commitmentTxid }, "covenant renewed"),
-              }),
+        renewal: delegation
+            ? (advance, seen) => delegation(advance) ?? keeper(advance, seen)
+            : keeper,
         onRenewalError: (id, error) =>
             log.error({ advanceId: id, error: error.message }, "covenant renewal failed"),
     });
@@ -339,7 +359,6 @@ async function runServe(): Promise<void> {
                     throw new ServiceError("runtime_unsafe", 503, "operator wallet unavailable");
                 return wallet.identity;
             },
-            emulator: runtime.providers.emulatorProvider,
             arkProvider: runtime.providers.arkProvider,
             providerLimits,
             getServerUnroll: runtime.getServerUnroll,

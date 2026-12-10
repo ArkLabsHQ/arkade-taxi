@@ -67,7 +67,7 @@ export interface HealthResponse {
             network: string | null;
             identityOk: boolean;
             serverPubkey: string;
-            emulatorPubkey: string;
+            version: string | null;
         };
         inventory?: {
             usableSats: string;
@@ -279,7 +279,7 @@ export function operationalSnapshot(
                                             : null,
                                         identityOk: runtime.provider.identityOk,
                                         serverPubkey: runtime.provider.serverPubkey,
-                                        emulatorPubkey: runtime.provider.emulatorPubkey,
+                                        version: runtime.provider.version,
                                     },
                                 }
                               : {}),
@@ -444,9 +444,7 @@ export function createRoutes(deps: RouteDeps): Hono {
                 protocolVersion: PROTOCOL_VERSION,
                 operatorKey: bytesToHex(cfg.operatorKey),
                 serverKey: bytesToHex(cfg.serverPubkey),
-                emulatorKey: bytesToHex(cfg.emulatorPubkey),
                 arkdUrl: cfg.publicArkdUrl ?? cfg.arkdUrl,
-                emulatorUrl: cfg.publicEmulatorUrl ?? cfg.emulatorUrl,
                 dust: satsToWire(cfg.dust),
                 vtxoMinAmount: satsToWire(cfg.vtxoMinAmount),
                 assetRules: p.assetRules.map(assetRuleToWire),

@@ -127,7 +127,6 @@ export async function quotedFill(live: Live) {
                 fundingExpiry: { kind: "time", value: floor },
                 payer: "receiver",
                 trustedServerKey: hex.decode(live.info.serverKey),
-                trustedEmulatorKey: hex.decode(live.info.emulatorKey),
                 dust,
                 vtxoMinAmount: BigInt(live.info.vtxoMinAmount),
                 hrp: "tark",
@@ -160,7 +159,7 @@ export async function quotedFill(live: Live) {
         wantAsset: sdkAssetId,
         receiveAddress: quote.covenantAddress,
         taker: hex.decode(takerKey),
-        emulatorPubkey: live.emulatorPin,
+        emulatorPubkey: live.operatorPin,
     });
     const depositTxid = await maker.wallet.send({
         address: offer.address,
@@ -226,8 +225,9 @@ export async function quotedFill(live: Live) {
         .getEmulatorPacket()
         ?.entries.find(({ vin }) => vin === depositIndex);
     expect(entry).toBeDefined();
-    const emulator = hex.decode(live.info.emulatorKey);
-    const gateKey = hex.encode(arkade.computeArkadeScriptPublicKey(emulator, entry!.script));
+    const gateKey = hex.encode(
+        arkade.computeArkadeScriptPublicKey(hex.decode(live.info.serverKey), entry!.script),
+    );
     const fulfill = scriptFromTapLeafScript(planned.getInput(depositIndex).tapLeafScript![0]!);
     expect(MultisigTapscript.decode(fulfill).params.pubkeys.map(hex.encode)).toEqual([
         takerKey,

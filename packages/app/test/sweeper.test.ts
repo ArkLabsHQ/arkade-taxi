@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Advance } from "@arkade-taxi/core";
+import { renewalWindows, type Advance } from "@arkade-taxi/core";
 import { createSweeper, type RecoveryRunner, type SweeperDeps } from "../src/sweeper";
 import { RecoveryArtifactError } from "../src/arkade/recovery";
-import { covenantKeeper, type RenewalProviders } from "../src/arkade/renewal";
+import { covenantKeeper } from "../src/arkade/renewal";
 import { advance, config, MemoryAdvances, NOW, policy as basePolicy } from "./fixtures";
 
 const HEIGHT = 900_000n;
@@ -543,8 +543,10 @@ describe("renewal race", () => {
                 ...(createdAt === undefined ? {} : { createdAt }),
             }),
             renewal: covenantKeeper({
-                providers: { indexer: { getVtxos } } as unknown as RenewalProviders,
+                client: vi.fn(),
+                indexer: { getVtxos },
                 config: config(),
+                windows: { dueSeconds: config().renewalBeforeExpirySeconds },
                 now: () => NOW,
                 signal: new AbortController().signal,
                 onRenewed: vi.fn(),
@@ -564,6 +566,39 @@ describe("renewal race", () => {
         ]);
         expect(paused).toBe(true);
         expect(getVtxos).not.toHaveBeenCalled();
+    });
+
+    it("raises no renewal alarm before the Executor's handover, then warns and pauses", async () => {
+        v2();
+        let remaining = 3_600n;
+        const sweeper = createSweeper({
+            ...deps(),
+            renewalWindows: renewalWindows(
+                {
+                    dueSeconds: config().renewalBeforeExpirySeconds,
+                    warningSeconds: config().recoveryBroadcastSeconds,
+                    criticalSeconds: config().recoveryCriticalSeconds,
+                },
+                { reserveSeconds: 900n },
+            ),
+            observed: () => ({
+                swept: false,
+                expiry: { kind: "time", value: BigInt(NOW) + remaining },
+            }),
+        });
+        for (const [left, severity] of [
+            [3_600n, "eligible"],
+            [601n, "eligible"],
+            [600n, "warning"],
+            [300n, "critical"],
+        ] as const) {
+            remaining = left;
+            await sweeper.tick(HEIGHT, BigInt(NOW));
+            expect(sweeper.status().deadlines, String(left)).toEqual([
+                expect.objectContaining({ advanceId: "v2", severity }),
+            ]);
+            expect(paused).toBe(severity === "critical");
+        }
     });
 
     // A matured deadline is reclaimed rather than alarmed on, even where the
@@ -866,7 +901,7 @@ describe("renewal hook", () => {
 
     it("reports each distinct renewal failure once and never fails the tick", async () => {
         locked("v2", DEADLINE + 1_000_000n);
-        const failures = ["arkd down", "arkd down", "emulator refused"];
+        const failures = ["arkd down", "arkd down", "signer refused"];
         const renewal = vi.fn(async () => {
             throw new Error(failures.shift() ?? "arkd down");
         });
@@ -881,7 +916,7 @@ describe("renewal hook", () => {
         expect(renewal).toHaveBeenCalledTimes(3);
         expect(onRenewalError.mock.calls.map(([id, error]) => [id, error.message])).toEqual([
             ["v2", "arkd down"],
-            ["v2", "emulator refused"],
+            ["v2", "signer refused"],
         ]);
         expect(sweeper.status()).toMatchObject({ lastError: null, failedTotal: 0 });
     });

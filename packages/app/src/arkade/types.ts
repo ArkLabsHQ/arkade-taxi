@@ -9,7 +9,8 @@ export interface RuntimeSafety {
         network: string | null;
         identityOk: boolean;
         serverPubkey: string;
-        emulatorPubkey: string;
+        /** arkd's reported version, `""` where it reports none. */
+        version: string | null;
     };
     inventory?: {
         usableSats: bigint;

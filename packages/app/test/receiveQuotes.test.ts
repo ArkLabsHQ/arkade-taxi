@@ -570,7 +570,6 @@ describe("createReceiveQuote: payer receiver", () => {
         });
         const scriptOpts = {
             serverKey: cfg.serverPubkey,
-            emulatorKey: cfg.emulatorPubkey,
             vtxoMinAmount: cfg.vtxoMinAmount,
         };
         const covenantAddress = new DustCovenantScript({ ...scriptOpts, params: built })

@@ -492,18 +492,13 @@ export const createClaimWatch = (args: {
         clientFor: (url) => taxiClient(url, fetchImpl),
         trust: {
             serverKey: ctx.serverKey,
-            emulatorKey: ctx.emulatorKey,
             vtxoMinAmount: ctx.vtxoMinAmount,
             hrp: ctx.hrp,
         },
-        spendConfig: async (client) => {
-            const [{ emulatorUrl }, height] = await Promise.all([
-                client.info(),
-                ctx.locktimeDomain === "height" ? ctx.clock() : undefined,
-            ]);
+        spendConfig: async () => {
+            const height = ctx.locktimeDomain === "height" ? await ctx.clock() : undefined;
             return {
                 arkdUrl,
-                emulatorUrl,
                 network,
                 serverUnrollScript,
                 ...(height === undefined ? {} : { chainHeight: Number(height) }),
