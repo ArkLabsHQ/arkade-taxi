@@ -379,7 +379,7 @@ export function jointTxChecks(reject: (detail: string) => never) {
             setArkPsbtField(expectedArk, index, VtxoTaprootTree, checkpointTree.encode());
             // Byte-exact against `buildOffchainTx`: it reveals the hashes on the
             // ark-tx input spending checkpoint `index`, not on the checkpoint.
-            if (input.operatorKeyTweaks)
+            if (input.operatorKeyTweaks?.length)
                 setArkPsbtField(expectedArk, index, OperatorKeyTweak, input.operatorKeyTweaks);
         }
         for (const output of outputs) expectedArk.addOutput(output);
