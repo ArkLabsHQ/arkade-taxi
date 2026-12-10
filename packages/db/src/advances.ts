@@ -154,7 +154,7 @@ interface AdvanceRow {
     submitted_at: bigint | null;
     recovery_txid: string | null;
     recovery_submitted_at: bigint | null;
-    recovery_phase: "prepared" | "submitted" | "failed" | null;
+    recovery_phase: "prepared" | "responded" | "submitted" | "failed" | null;
     recovery_graph_digest: string | null;
     recovery_expected_txid: string | null;
     recovery_prepared_ark_tx: string | null;
@@ -336,7 +336,7 @@ function fromRow(r: AdvanceRow): Advance {
         throw new Error(`advance ${r.id}: unknown submission phase`);
     if (
         r.recovery_phase !== null &&
-        !["prepared", "submitted", "failed"].includes(r.recovery_phase)
+        !["prepared", "responded", "submitted", "failed"].includes(r.recovery_phase)
     )
         throw new Error(`advance ${r.id}: unknown recovery phase`);
     const sponsored = r.kind === "sponsored";
@@ -728,7 +728,10 @@ export class AdvanceRepository {
             .transaction(() => {
                 const current = this.get(id);
                 if (!current) return "not_found" as const;
-                if (current.state !== "recovering" || current.recoveryPhase !== "prepared")
+                if (
+                    current.state !== "recovering" ||
+                    (current.recoveryPhase !== "prepared" && current.recoveryPhase !== "responded")
+                )
                     return "incompatible" as const;
                 if (
                     current.recoveryLeaseOwner !== undefined &&
@@ -738,7 +741,8 @@ export class AdvanceRepository {
                 const changed = this.#db
                     .prepare(
                         `UPDATE advances SET recovery_next_attempt_at = ?, updated_at = max(updated_at, ?)
-                         WHERE id = ? AND state = 'recovering' AND recovery_phase = 'prepared'
+                         WHERE id = ? AND state = 'recovering'
+                         AND recovery_phase IN ('prepared', 'responded')
                          AND (recovery_lease_owner IS NULL OR recovery_lease_until <= ?)`,
                     )
                     .run(at, at, id, at).changes;
@@ -886,13 +890,16 @@ export class AdvanceRepository {
                         ).changes;
                     return changed === 1 ? this.get(id) : undefined;
                 }
-                if (current.state !== "recovering" || current.recoveryPhase !== "prepared")
+                if (
+                    current.state !== "recovering" ||
+                    (current.recoveryPhase !== "prepared" && current.recoveryPhase !== "responded")
+                )
                     return undefined;
                 const changed = this.#db
                     .prepare(
                         `UPDATE advances SET recovery_lease_owner = ?, recovery_lease_token = ?,
                          recovery_lease_until = ? WHERE id = ? AND state = 'recovering'
-                         AND recovery_phase = 'prepared'
+                         AND recovery_phase IN ('prepared', 'responded')
                          AND (recovery_lease_owner IS NULL OR recovery_lease_until <= ?)
                          AND (recovery_next_attempt_at IS NULL OR recovery_next_attempt_at <= ?)`,
                     )
@@ -939,11 +946,35 @@ export class AdvanceRepository {
             this.#db
                 .prepare(
                     `UPDATE advances SET recovery_lease_until = ? WHERE id = ?
-                     AND state = 'recovering' AND recovery_phase = 'prepared'
+                     AND state = 'recovering' AND recovery_phase IN ('prepared', 'responded')
                      AND recovery_lease_owner = ? AND recovery_lease_token = ?
                      AND recovery_lease_until > ?`,
                 )
                 .run(leaseUntil, id, owner, token, at).changes === 1
+        );
+    }
+
+    /** arkd signed the prepared reclaim; kept before `finalizeTx`, which needs these checkpoints. */
+    recordRecoveryResponded(
+        id: string,
+        owner: string,
+        token: string,
+        signedArkTx: string,
+        signedCheckpoints: string[],
+        at: number,
+    ): boolean {
+        assertNativeAccess(this.#db);
+        return (
+            this.#db
+                .prepare(
+                    `UPDATE advances SET recovery_phase = 'responded', recovery_response_ark_tx = ?,
+                     recovery_response_checkpoints_json = ?, failure_code = NULL,
+                     failure_detail = NULL, updated_at = max(updated_at, ?)
+                     WHERE id = ? AND state = 'recovering' AND recovery_phase = 'prepared'
+                     AND recovery_lease_owner = ? AND recovery_lease_token = ?`,
+                )
+                .run(signedArkTx, JSON.stringify(signedCheckpoints), at, id, owner, token)
+                .changes === 1
         );
     }
 
@@ -966,7 +997,8 @@ export class AdvanceRepository {
                      recovery_lease_token = NULL, recovery_lease_until = NULL,
                      recovery_next_attempt_at = NULL,
                      failure_code = NULL, failure_detail = NULL, updated_at = max(updated_at, ?)
-                     WHERE id = ? AND state = 'recovering' AND recovery_phase = 'prepared'
+                     WHERE id = ? AND state = 'recovering'
+                     AND recovery_phase IN ('prepared', 'responded')
                      AND recovery_expected_txid = ? AND recovery_lease_owner = ?
                      AND recovery_lease_token = ?`,
                 )
@@ -1002,7 +1034,7 @@ export class AdvanceRepository {
                      recovery_lease_owner = NULL, recovery_lease_token = NULL,
                      recovery_lease_until = NULL, failure_code = ?, failure_detail = ?,
                      updated_at = max(updated_at, ?) WHERE id = ? AND state = 'recovering'
-                     AND recovery_phase = 'prepared' AND recovery_lease_owner = ?
+                     AND recovery_phase IN ('prepared', 'responded') AND recovery_lease_owner = ?
                      AND recovery_lease_token = ?`,
                 )
                 .run(at, nextAttemptAt, code, detail, at, id, owner, token).changes === 1

@@ -49,4 +49,10 @@ export {
     type FareSpec,
     type ResolvedClaimMode,
 } from "./fares";
-export { renewable, renewalDue } from "./renewal";
+export {
+    executorHandoverSeconds,
+    renewable,
+    renewalDue,
+    renewalWindows,
+    type RenewalWindows,
+} from "./renewal";

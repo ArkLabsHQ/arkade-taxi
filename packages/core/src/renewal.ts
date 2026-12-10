@@ -31,3 +31,38 @@ export const renewalDue = (
             (half < window.beforeExpirySeconds ? half : window.beforeExpirySeconds)
     );
 };
+
+export interface RenewalWindows {
+    /** Seconds before expiry the renewal is due. */
+    dueSeconds: bigint;
+    /** Seconds before expiry an unrenewed coin raises a warning, then pauses quoting. */
+    warningSeconds: bigint;
+    criticalSeconds: bigint;
+}
+
+/**
+ * The Executor renews at expiry minus the smaller of its reserve and the template's window,
+ * and is given a third of that lead to land. Until this many seconds before expiry the renewal
+ * is the Executor's: neither the keeper nor an alarm acts on it.
+ */
+export const executorHandoverSeconds = (reserveSeconds: bigint, windowSeconds: bigint): bigint => {
+    const lead = reserveSeconds < windowSeconds ? reserveSeconds : windowSeconds;
+    if (lead <= 0n) throw new Error("the Executor's renewal lead must be positive");
+    return lead - lead / 3n;
+};
+
+const min = (a: bigint, b: bigint): bigint => (a < b ? a : b);
+
+/** The keeper's and the alarms' windows, held back to the Executor's handover when one renews. */
+export const renewalWindows = (
+    windows: RenewalWindows,
+    executor?: { reserveSeconds: bigint },
+): RenewalWindows => {
+    if (!executor) return windows;
+    const handover = executorHandoverSeconds(executor.reserveSeconds, windows.dueSeconds);
+    return {
+        dueSeconds: min(windows.dueSeconds, handover),
+        warningSeconds: min(windows.warningSeconds, handover),
+        criticalSeconds: min(windows.criticalSeconds, handover / 2n),
+    };
+};

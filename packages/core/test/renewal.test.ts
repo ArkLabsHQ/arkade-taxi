@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Advance } from "../src/types";
-import { renewable, renewalDue } from "../src/renewal";
+import { executorHandoverSeconds, renewable, renewalDue, renewalWindows } from "../src/renewal";
 
 const NOW = 1_800_000_000n;
 const GUARD = 43_200n;
@@ -90,5 +90,47 @@ describe("renewalDue", () => {
         expect(renewalDue(advance(), expiring(NOW + half + 1n, NOW - half + 1n), NOW, WINDOW)).toBe(
             false,
         );
+    });
+});
+
+describe("the Executor's handover", () => {
+    const RESERVE = 900n;
+    const WINDOWS = { dueSeconds: 259_200n, warningSeconds: 43_200n, criticalSeconds: 7_200n };
+    const expiry = NOW + 10_000_000n;
+    const coin = { expiry: { kind: "time" as const, value: expiry }, createdAt: NOW - 30_000_000n };
+    const held = renewalWindows(WINDOWS, { reserveSeconds: RESERVE });
+    const dueAt = (remaining: bigint) =>
+        renewalDue(
+            advance({
+                locktime: expiry * 2n,
+                recoveryLocktime: { kind: "time", value: expiry * 2n },
+            }),
+            coin,
+            expiry - remaining,
+            {
+                beforeExpirySeconds: held.dueSeconds,
+                guardSeconds: GUARD,
+            },
+        );
+
+    it("gives the Executor a third of its reserve past its own renewal time", () => {
+        expect(executorHandoverSeconds(RESERVE, 259_200n)).toBe(600n);
+        expect(executorHandoverSeconds(RESERVE, 300n)).toBe(200n);
+        expect(() => executorHandoverSeconds(0n, 259_200n)).toThrow(/positive/);
+    });
+
+    it("keeps the keeper and both alarms back until the handover, then lets them act", () => {
+        expect(held).toEqual({ dueSeconds: 600n, warningSeconds: 600n, criticalSeconds: 300n });
+        expect(dueAt(RESERVE)).toBe(false);
+        expect(dueAt(601n)).toBe(false);
+        expect(dueAt(600n)).toBe(true);
+    });
+
+    it("changes nothing without an Executor, and leads from the window when it is the shorter", () => {
+        expect(renewalWindows(WINDOWS)).toEqual(WINDOWS);
+        expect(renewalWindows(WINDOWS, { reserveSeconds: 900_000n })).toEqual({
+            ...WINDOWS,
+            dueSeconds: 172_800n,
+        });
     });
 });

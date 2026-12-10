@@ -59,7 +59,7 @@ CREATE TABLE advances (
     observation_stable_count INTEGER NOT NULL DEFAULT 0,
     observation_stable_tip_height INTEGER,
     recovery_locktime_kind TEXT CHECK (recovery_locktime_kind IN ('height', 'time')),
-    recovery_phase TEXT CHECK (recovery_phase IN ('prepared', 'submitted', 'failed')),
+    recovery_phase TEXT CHECK (recovery_phase IN ('prepared', 'responded', 'submitted', 'failed')),
     recovery_graph_digest TEXT,
     recovery_expected_txid TEXT,
     recovery_prepared_ark_tx TEXT,
