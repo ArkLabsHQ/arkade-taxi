@@ -10,7 +10,7 @@ fail the run.
 
 ## Packages this suite runs against
 
-The lockfile pins published SDK `0.5.6` and swap `0.1.6` packages with their
+The lockfile pins published SDK `0.5.21` and swap `0.1.23` packages with their
 registry integrity hashes. The harness packs this checkout's client, covenant
 and protocol packages and installs those three tarballs in a fresh consumer.
 It checks their identities, verifies the consumer resolves each local tarball,

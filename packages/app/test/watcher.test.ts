@@ -37,6 +37,7 @@ import {
     lockupSats,
     payoutPkScript,
     recycleFare,
+    type CovenantSpendInput,
     type ReceiverFare,
 } from "@arkade-taxi/covenant";
 import {
@@ -302,7 +303,9 @@ async function setup(
                   ),
               ]).serialize()
             : undefined;
-        const inputs = [covenantSpendInput(covenant, leaf, outpoint, lockupValue, covenantPacket)];
+        const inputs: CovenantSpendInput[] = [
+            covenantSpendInput(covenant, leaf, outpoint, lockupValue, covenantPacket),
+        ];
         const destination = new Uint8Array([0x51, 0x20, ...request.params.receiverKey]);
         const { operatorSats, assetFare } = recycleFare(request.params);
         // Leaf 2 spends a second coin the covenant never names, so the harness

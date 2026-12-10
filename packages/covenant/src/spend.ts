@@ -64,7 +64,7 @@ export function covenantSpendInput(
     outpoint: Outpoint,
     value: bigint,
     assetPacket?: Uint8Array,
-): CovenantSpendInput {
+): CovenantSpendInput & { operatorKeyTweaks: Uint8Array[] } {
     if (!/^[0-9a-f]{64}$/.test(outpoint.txid))
         throw new Error("covenant spend: txid must be 32-byte lowercase hex");
     if (!Number.isSafeInteger(outpoint.vout) || outpoint.vout < 0 || outpoint.vout > 0xffffffff)

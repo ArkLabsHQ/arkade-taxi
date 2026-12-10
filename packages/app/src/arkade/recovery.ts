@@ -67,6 +67,13 @@ export class RecoveryResponseLostError extends Error {
     readonly code = "recovery_response_lost";
 }
 
+/** arkd's refusal of a graph it already holds. It has no error name of its own, so the
+ * sweeper-recovery-after-locktime e2e pins this wording against the pinned arkd. */
+export const isDuplicatedOffchainTx = (cause: unknown): boolean =>
+    isArkError(cause) &&
+    cause.name === "INVALID_ARK_PSBT" &&
+    cause.message.includes("duplicated offchain tx");
+
 /** The transaction that created a renewed covenant's coin, which its reclaim attaches. */
 export async function renewedCovenantSource(
     outpoint: { txid: string },
@@ -602,7 +609,7 @@ function buildRecoveryIntentUnchecked(
     });
     setArkPsbtField(ark, 0, VtxoTaprootTree, checkpointTree.encode());
     setArkPsbtField(ark, 0, PrevArkTxField, coin.prevTx);
-    setArkPsbtField(ark, 0, OperatorKeyTweak, input.operatorKeyTweaks!);
+    setArkPsbtField(ark, 0, OperatorKeyTweak, input.operatorKeyTweaks);
     outputs.forEach((output) => ark.addOutput(output));
     ark.addOutput(P2A);
     const arkTx = base64.encode(ark.toPSBT());
@@ -873,8 +880,7 @@ export function createRecoveryRunner(deps: {
                                     `advance ${advance.id}: arkd's recovery answer does not verify`,
                                     { cause },
                                 );
-                            throw isArkError(cause) &&
-                                cause.message.includes("duplicated offchain tx")
+                            throw isDuplicatedOffchainTx(cause)
                                 ? new RecoveryResponseLostError(
                                       `arkd holds recovery ${intent.expectedTxid} unfinalized and its signed checkpoints were lost`,
                                       { cause },

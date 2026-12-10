@@ -5,7 +5,7 @@ import { RestArkProvider, Transaction } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import type { Advance } from "@arkade-taxi/core";
 import { loanSats, lockupSats } from "@arkade-taxi/covenant";
-import { buildRecoveryIntent } from "../packages/app/src/arkade/recovery";
+import { buildRecoveryIntent, isDuplicatedOffchainTx } from "../packages/app/src/arkade/recovery";
 import { loadConfig, resolveRuntimeConfig } from "../packages/app/src/config";
 import { mineBlocks } from "../scripts/e2e-mine.mjs";
 import { matchRecoveryEvidence, readOwnedRecoveryLogs } from "../scripts/lib/cltv-evidence.mjs";
@@ -216,6 +216,10 @@ liveScenario("sweeper-recovery-after-locktime", async () => {
         const { tx, row } = await terminal(live, locked, "recovered", intent.expectedTxid);
         expect(row.recoveryTxid).toBe(intent.expectedTxid);
         expect(row.recoveryPhase).toBe("submitted");
+        const resubmitted = await new RestArkProvider(required("TAXI_E2E_ARKD_URL"))
+            .submitTx(intent.arkTx, intent.checkpoints)
+            .catch((error: unknown) => error);
+        expect(isDuplicatedOffchainTx(resubmitted)).toBe(true);
         const lockup = lockupSats(locked.verified.params);
         const owed = lockup - loanSats(locked.verified.params);
         // Payout, script packet, anchor: the payer is repaid through custody.
