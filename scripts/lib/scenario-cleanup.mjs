@@ -40,7 +40,11 @@ export async function unwindAll(items, release) {
         }
     }
     if (errors.length)
-        throw new AggregateError(errors, "owned advance cleanup failed", { cause: errors[0] });
+        throw new AggregateError(
+            errors,
+            `owned advance cleanup failed: ${errors.map((error) => error?.message ?? String(error)).join("; ")}`,
+            { cause: errors[0] },
+        );
 }
 
 export function ownCleanup(cleanup) {
