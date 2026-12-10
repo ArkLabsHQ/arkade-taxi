@@ -179,6 +179,10 @@ export interface FundingInputWire {
      * one output per group at this input's vout, sorted by asset ID. */
     assetPacket?: string;
     expiry: { kind: "time" | "height"; value: string };
+    /** The Arkade Script hashes spending this coin reveals, so arkd recognizes its
+     * own key tweaked by a function leaf the spend does not take. Absent, never an
+     * empty array, so an operator predating it sees today's exact shape. */
+    operatorKeyTweaks?: string[];
 }
 
 export interface CovenantSpendInputWire {

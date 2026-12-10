@@ -355,6 +355,34 @@ describe("funding input wire", () => {
     ])("rejects malformed funding %j", (over) => {
         expect(() => fundingCodec.fundingInputFromWire({ ...wire, ...over })).toThrow();
     });
+
+    const tweak = "ab".repeat(32);
+    it("round-trips operator key tweaks", () => {
+        const tweaked = { ...wire, operatorKeyTweaks: [tweak, "cd".repeat(32)] };
+        const decoded = fundingCodec.fundingInputFromWire(tweaked);
+        expect(decoded.operatorKeyTweaks).toHaveLength(2);
+        expect(fundingCodec.fundingInputToWire(decoded)).toEqual(tweaked);
+    });
+    it("omits the field for a coin that needs no tweak", () => {
+        const decoded = fundingCodec.fundingInputFromWire(wire);
+        expect(decoded.operatorKeyTweaks).toBeUndefined();
+        expect(fundingCodec.fundingInputToWire(decoded)).toEqual(wire);
+        expect(
+            fundingCodec.fundingInputToWire({ ...decoded, operatorKeyTweaks: [] }),
+        ).not.toHaveProperty("operatorKeyTweaks");
+    });
+    it.each([
+        [[]],
+        [Array.from({ length: 17 }, () => tweak)],
+        [[tweak.slice(2)]],
+        [[tweak + "ab"]],
+        [[tweak, 1]],
+        [tweak],
+    ])("rejects malformed operator key tweaks %j", (tweaks) => {
+        expect(() =>
+            fundingCodec.fundingInputFromWire({ ...wire, operatorKeyTweaks: tweaks }),
+        ).toThrow(/operatorKeyTweaks/);
+    });
 });
 
 describe("covenant spend input wire", () => {
