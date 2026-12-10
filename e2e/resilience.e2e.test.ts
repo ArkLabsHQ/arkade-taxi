@@ -255,6 +255,7 @@ liveScenario("dropped-submit-response", async () => {
         verified: offered.verified,
         identity: live.actors.sender.identity,
     });
+    const since = Date.now();
     await control("configure", {
         target: "arkd",
         path: "/v1/tx/submit",
@@ -287,6 +288,15 @@ liveScenario("dropped-submit-response", async () => {
         expect(vtxos[0].isSpent).toBe(true);
         expect(vtxos[0].arkTxId).toBe(locked.lockup.txid);
     }
+    // One proxy serves the whole stack and its log is never cleared, so bound the window to
+    // this lockup. Matching every action keeps the dropped submit as the positive control.
+    const arkd = (await control("events")).events.filter(
+        (event: any) => event.target === "arkd" && event.at >= since,
+    );
+    const calls = (path: string) => arkd.filter((event: any) => event.path === path);
+    expect(calls("/v1/tx/submit").length).toBeGreaterThan(0);
+    expect(calls("/v1/tx/finalize")).toEqual([]);
+    expect(calls("/v1/tx/pending")).toEqual([]);
     await purchase(live, locked);
 });
 

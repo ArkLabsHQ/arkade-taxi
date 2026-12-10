@@ -56,8 +56,6 @@ export const COLUMNS = [
     "signed_lockup_envelope",
     "prepared_ark_tx",
     "prepared_checkpoints_json",
-    "server_final_ark_tx",
-    "server_checkpoints_json",
     "submission_lease_owner",
     "submission_lease_token",
     "submission_lease_until",
@@ -137,12 +135,10 @@ interface AdvanceRow {
     unsigned_lockup_id: string | null;
     submission_key: string | null;
     signed_envelope_digest: string | null;
-    submission_phase: "claimed" | "prepared" | "responded" | "finalized" | "failed" | null;
+    submission_phase: "claimed" | "prepared" | "finalized" | "failed" | null;
     signed_lockup_envelope: string | null;
     prepared_ark_tx: string | null;
     prepared_checkpoints_json: string | null;
-    server_final_ark_tx: string | null;
-    server_checkpoints_json: string | null;
     submission_lease_owner: string | null;
     submission_lease_token: string | null;
     submission_lease_until: bigint | null;
@@ -282,8 +278,6 @@ function toParams(a: Advance): AdvanceParams {
         prepared_checkpoints_json: a.preparedCheckpoints
             ? JSON.stringify(a.preparedCheckpoints)
             : null,
-        server_final_ark_tx: a.serverFinalArkTx ?? null,
-        server_checkpoints_json: a.serverCheckpoints ? JSON.stringify(a.serverCheckpoints) : null,
         submission_lease_owner: a.submissionLeaseOwner ?? null,
         submission_lease_token: a.submissionLeaseToken ?? null,
         submission_lease_until: a.submissionLeaseUntil ?? null,
@@ -331,7 +325,7 @@ function fromRow(r: AdvanceRow): Advance {
         throw new Error(`advance ${r.id}: unknown kind`);
     if (
         r.submission_phase !== null &&
-        !["claimed", "prepared", "responded", "finalized", "failed"].includes(r.submission_phase)
+        !["claimed", "prepared", "finalized", "failed"].includes(r.submission_phase)
     )
         throw new Error(`advance ${r.id}: unknown submission phase`);
     if (
@@ -441,9 +435,6 @@ function fromRow(r: AdvanceRow): Advance {
     if (r.prepared_ark_tx !== null) a.preparedArkTx = r.prepared_ark_tx;
     if (r.prepared_checkpoints_json !== null)
         a.preparedCheckpoints = stringArray(r.prepared_checkpoints_json, r.id);
-    if (r.server_final_ark_tx !== null) a.serverFinalArkTx = r.server_final_ark_tx;
-    if (r.server_checkpoints_json !== null)
-        a.serverCheckpoints = stringArray(r.server_checkpoints_json, r.id);
     if (r.submission_lease_owner !== null) a.submissionLeaseOwner = r.submission_lease_owner;
     if (r.submission_lease_token !== null) a.submissionLeaseToken = r.submission_lease_token;
     if (r.submission_lease_until !== null)
@@ -685,13 +676,10 @@ export class AdvanceRepository {
                     // copy must still carry the persisted operator signature.
                     return this.#db
                         .prepare(
-                            `UPDATE advances SET submission_phase = CASE
-                             WHEN server_final_ark_tx IS NULL THEN 'prepared' ELSE 'responded' END,
+                            `UPDATE advances SET submission_phase = 'prepared',
                              submission_next_attempt_at = ?, updated_at = max(updated_at, ?)
                              WHERE id = ? AND state = 'locking' AND submission_phase = 'failed'
                              AND prepared_ark_tx IS NOT NULL AND prepared_checkpoints_json IS NOT NULL
-                             AND (server_final_ark_tx IS NULL OR
-                                  (server_checkpoints_json IS NOT NULL AND ark_txid IS NOT NULL))
                              AND submission_lease_owner IS NULL`,
                         )
                         .run(at, at, id).changes === 1
@@ -700,7 +688,7 @@ export class AdvanceRepository {
                 if (
                     current.state !== "locking" ||
                     !current.submissionPhase ||
-                    !["claimed", "prepared", "responded"].includes(current.submissionPhase)
+                    !["claimed", "prepared"].includes(current.submissionPhase)
                 )
                     return "incompatible" as const;
                 if (
@@ -713,7 +701,7 @@ export class AdvanceRepository {
                     .prepare(
                         `UPDATE advances SET submission_next_attempt_at = ?, updated_at = max(updated_at, ?)
                          WHERE id = ? AND state = 'locking'
-                         AND submission_phase IN ('claimed', 'prepared', 'responded')
+                         AND submission_phase IN ('claimed', 'prepared')
                          AND (submission_lease_owner IS NULL OR submission_lease_until <= ?)`,
                     )
                     .run(at, at, id, at).changes;
@@ -762,7 +750,7 @@ export class AdvanceRepository {
         const row = this.#db
             .prepare<[string, string, number, string, number, number], AdvanceRow>(
                 `UPDATE advances SET submission_lease_owner = ?, submission_lease_token = ?, submission_lease_until = ?
-                 WHERE id = ? AND state = 'locking' AND submission_phase IN ('claimed', 'prepared', 'responded')
+                 WHERE id = ? AND state = 'locking' AND submission_phase IN ('claimed', 'prepared')
                  AND (submission_lease_owner IS NULL OR submission_lease_until <= ?)
                  AND (submission_next_attempt_at IS NULL OR submission_next_attempt_at <= ?)
                  RETURNING *`,
@@ -776,7 +764,7 @@ export class AdvanceRepository {
         id: string,
         owner: string,
         token: string,
-        phase: "claimed" | "prepared" | "responded",
+        phase: "claimed" | "prepared",
         at: number,
         leaseUntil: number,
     ): boolean {
@@ -813,42 +801,26 @@ export class AdvanceRepository {
         );
     }
 
-    recordSubmissionResponse(
+    recordSubmissionFinalized(
         id: string,
         owner: string,
         token: string,
         arkTxid: string,
-        finalArkTx: string,
-        checkpoints: string[],
         at: number,
     ): boolean {
         assertNativeAccess(this.#db);
         return (
             this.#db
                 .prepare(
-                    `UPDATE advances SET submission_phase = 'responded', ark_txid = ?,
-                     server_final_ark_tx = ?, server_checkpoints_json = ?, updated_at = max(updated_at, ?)
-                     WHERE id = ? AND state = 'locking' AND submission_phase = 'prepared'
-                     AND submission_lease_owner = ? AND submission_lease_token = ?`,
-                )
-                .run(arkTxid, finalArkTx, JSON.stringify(checkpoints), at, id, owner, token)
-                .changes === 1
-        );
-    }
-
-    recordSubmissionFinalized(id: string, owner: string, token: string, at: number): boolean {
-        assertNativeAccess(this.#db);
-        return (
-            this.#db
-                .prepare(
-                    `UPDATE advances SET submission_phase = 'finalized', finalized_at = ?,
+                    `UPDATE advances SET submission_phase = 'finalized', ark_txid = ?,
+                     finalized_at = ?,
                      submission_lease_owner = NULL, submission_lease_token = NULL,
                      submission_lease_until = NULL,
                      failure_code = NULL, failure_detail = NULL, updated_at = max(updated_at, ?)
-                     WHERE id = ? AND state = 'locking' AND submission_phase = 'responded'
+                     WHERE id = ? AND state = 'locking' AND submission_phase = 'prepared'
                      AND submission_lease_owner = ? AND submission_lease_token = ?`,
                 )
-                .run(at, at, id, owner, token).changes === 1
+                .run(arkTxid, at, at, id, owner, token).changes === 1
         );
     }
 
@@ -1119,6 +1091,39 @@ export class AdvanceRepository {
                         )
                         .run(at, code, detail, at, id, owner, token).changes === 1;
                 if (changed) this.#policy.update({ paused: true }, "submission");
+                return changed;
+            })
+            .immediate();
+    }
+
+    /** Ends one lockup that can never land, without pausing admission. */
+    cancelSubmission(
+        id: string,
+        owner: string,
+        token: string,
+        code: string,
+        detail: string,
+        at: number,
+    ): boolean {
+        assertNativeAccess(this.#db);
+        return this.#db
+            .transaction(() => {
+                const changed =
+                    this.#db
+                        .prepare(
+                            `UPDATE advances SET state = 'expired', submission_phase = 'failed',
+                             submission_attempts = submission_attempts + 1,
+                             submission_last_attempt_at = ?, submission_next_attempt_at = NULL,
+                             submission_lease_owner = NULL, submission_lease_token = NULL,
+                             submission_lease_until = NULL, failure_code = ?, failure_detail = ?,
+                             updated_at = max(updated_at, ?) WHERE id = ? AND state = 'locking'
+                             AND submission_lease_owner = ? AND submission_lease_token = ?`,
+                        )
+                        .run(at, code, detail, at, id, owner, token).changes === 1;
+                if (changed)
+                    this.#db
+                        .prepare("DELETE FROM operator_input_reservations WHERE advance_id = ?")
+                        .run(id);
                 return changed;
             })
             .immediate();

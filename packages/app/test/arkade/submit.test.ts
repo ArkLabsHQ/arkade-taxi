@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,15 +7,17 @@ import { runInNewContext } from "node:vm";
 import {
     SingleKey,
     Transaction,
-    VtxoTaprootTree,
     asset,
     verifyTapscriptSignatures,
     type ArkProvider,
+    type GetVtxosOptions,
     type Identity,
+    type Outpoint,
+    type VirtualCoin,
 } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
-import { RawPSBTV0 } from "@scure/btc-signer/psbt.js";
 import type { Advance } from "@arkade-taxi/core";
+import type { SubmissionOutcome } from "@arkade-taxi/client";
 import { DustCovenantScript } from "@arkade-taxi/covenant";
 import { AdvanceRepository, PolicyRepository, ReservationRepository } from "@arkade-taxi/db";
 import { openTestStore } from "@arkade-taxi/db/testing";
@@ -27,6 +28,7 @@ import {
     productionLockupSubmitter,
     validateLockupSubmission,
     validatePersistedLockupGraph,
+    type ValidatedLockupSubmission,
 } from "../../src/arkade/submit";
 import { decodeLockupEnvelope, encodeLockupEnvelope } from "../../src/arkade/psbt";
 import { createLockupReconciler } from "../../src/reconciler";
@@ -39,7 +41,7 @@ import {
     senderKey,
     serverKey,
 } from "../fixtures";
-import { buildRequest, operatorTree, receiverPays, senderTree, unroll } from "./lockupFixtures";
+import { buildRequest, operatorTree, receiverPays, unroll } from "./lockupFixtures";
 
 const openDatabase = (path: string) => openTestStore(path).db;
 
@@ -100,7 +102,6 @@ const advance = (): Advance => {
 };
 
 const provider = () => {
-    const finalizeTx = vi.fn<ArkProvider["finalizeTx"]>(async () => {});
     const submitTx = vi.fn<ArkProvider["submitTx"]>(async (ark, checkpoints) => {
         const tx = Transaction.fromPSBT(base64.decode(ark));
         const finalArkTx = await serverIdentity.sign(
@@ -122,8 +123,36 @@ const provider = () => {
             signedCheckpointTxs,
         };
     });
-    return { submitTx, finalizeTx };
+    return { submitTx };
 };
+
+/** A fake indexer answering only for the outpoints it was told about. */
+const ledger = () => {
+    const coins = new Map<string, VirtualCoin>();
+    const getVtxos = vi.fn(async (opts?: GetVtxosOptions) => ({
+        vtxos: (opts?.outpoints ?? [])
+            .map((o) => coins.get(`${o.txid}:${o.vout}`))
+            .filter((coin): coin is VirtualCoin => coin !== undefined),
+    }));
+    return {
+        indexer: { getVtxos },
+        getVtxos,
+        put(o: Outpoint, facts: Partial<VirtualCoin> = {}) {
+            coins.set(`${o.txid}:${o.vout}`, {
+                txid: o.txid,
+                vout: o.vout,
+                isUnrolled: false,
+                ...facts,
+            } as VirtualCoin);
+        },
+    };
+};
+
+const graphInputs = (validated: { unsignedCheckpoints: Transaction[] }): Outpoint[] =>
+    validated.unsignedCheckpoints.map((checkpoint) => {
+        const input = checkpoint.getInput(0);
+        return { txid: hex.encode(input.txid!), vout: input.index! };
+    });
 
 describe("persisted-fact submission validation", () => {
     it("reconstructs receiver-owned asset recovery terms", async () => {
@@ -245,7 +274,12 @@ describe("persisted-fact submission validation", () => {
             expect(validated.operatorSignerKey).toEqual(await operatorIdentity.xOnlyPublicKey());
             expect(validated.operatorSignerKey).not.toEqual(persisted.operatorKey);
             const external = provider();
-            const submitter = productionLockupSubmitter(cfg, operatorIdentity, external);
+            const submitter = productionLockupSubmitter(
+                cfg,
+                operatorIdentity,
+                external,
+                ledger().indexer,
+            );
             const prepared = await submitter.prepare(validated);
             const signed = Transaction.fromPSBT(base64.decode(prepared.arkTx));
             expect(signed.getInput(1).tapScriptSig!.map(([key]) => hex.encode(key.pubKey))).toEqual(
@@ -383,578 +417,133 @@ describe("persisted-fact submission validation", () => {
 });
 
 describe("public provider submission", () => {
-    it("recovers a dropped HTTP submit response through an authenticated exact pending graph", async () => {
-        const external = provider();
-        let pending: Awaited<ReturnType<ArkProvider["submitTx"]>> | undefined;
-        let lookup: any;
-        let effects = 0;
-        const server = createServer(async (request, response) => {
-            const chunks: Buffer[] = [];
-            for await (const chunk of request) chunks.push(Buffer.from(chunk));
-            const body = JSON.parse(Buffer.concat(chunks).toString());
-            if (request.url === "/submit") {
-                pending = await external.submitTx(body.arkTx, body.checkpoints);
-                effects++;
-                response.destroy();
-            } else {
-                lookup = body;
-                response.setHeader("content-type", "application/json");
-                response.end(JSON.stringify([pending]));
-            }
-        });
-        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-        const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-        const post = async (path: string, body: unknown) =>
-            fetch(`${url}/${path}`, { method: "POST", body: JSON.stringify(body) }).then((r) =>
-                r.json(),
-            );
-        const submitter = createLockupSubmitter({
-            identity: operatorIdentity,
-            provider: {
-                ...external,
-                submitTx: (arkTx, checkpoints) => post("submit", { arkTx, checkpoints }),
-                getPendingTxs: (intent: unknown) => post("pending", intent),
-            },
-            serverPubkey: serverKey,
-        });
-        const validated = validateLockupSubmission(advance(), await signedEnvelope(), config());
-        try {
-            expect(await submitter.submit(validated)).toEqual({
-                arkTxid: validated.outpoint.txid,
-                outpoint: validated.outpoint,
-            });
-            expect(effects).toBe(1);
-            expect(external.finalizeTx).toHaveBeenCalledTimes(1);
-            expect(lookup.message).toEqual({ type: "get-pending-tx", expire_at: 0 });
-            const proof = Transaction.fromPSBT(base64.decode(lookup.proof));
-            expect(proof.inputsLength).toBe(validated.operatorInputIndexes.length + 1);
-            for (const [offset, index] of validated.operatorInputIndexes.entries()) {
-                const original = validated.unsignedCheckpoints[index]!.getInput(0);
-                expect(proof.getInput(offset + 1).txid).toEqual(original.txid);
-                expect(proof.getInput(offset + 1).index).toBe(original.index);
-                expect(() =>
-                    verifyTapscriptSignatures(
-                        proof,
-                        offset + 1,
-                        [hex.encode(operatorKey)],
-                        [],
-                        [1],
-                    ),
-                ).not.toThrow();
-            }
-        } finally {
-            server.closeAllConnections();
-            await new Promise<void>((resolve) => server.close(() => resolve()));
-        }
-    });
+    const oneShot = (
+        external: ReturnType<typeof provider>,
+        indexer: ReturnType<typeof ledger>["indexer"],
+        identity: Identity = operatorIdentity,
+    ) => createLockupSubmitter({ identity, provider: { submitTx: external.submitTx }, indexer });
 
-    it.each([
-        "missing",
-        "duplicate",
-        "wrong txid",
-        "missing server signature",
-        "changed checkpoint",
-    ])("rejects a %s pending lookup response without finalizing", async (failure) => {
+    it("submits the prepared owner checkpoints", async () => {
         const external = provider();
-        const getPendingTxs = vi.fn<ArkProvider["getPendingTxs"]>();
-        const submitter = createLockupSubmitter({
-            identity: operatorIdentity,
-            provider: { ...external, getPendingTxs },
-            serverPubkey: serverKey,
-        });
+        const led = ledger();
+        const submitter = oneShot(external, led.indexer);
         const validated = validateLockupSubmission(advance(), await signedEnvelope(), config());
         const prepared = await submitter.prepare(validated);
-        const response = await external.submitTx(
-            prepared.arkTx,
-            validated.unsignedCheckpoints.map((tx) => base64.encode(tx.toPSBT())),
-        );
-        let candidates = [response];
-        if (failure === "missing") candidates = [];
-        if (failure === "duplicate") candidates = [response, response];
-        if (failure === "wrong txid") candidates = [{ ...response, arkTxid: "ff".repeat(32) }];
-        if (failure === "missing server signature") response.finalArkTx = prepared.arkTx;
-        if (failure === "changed checkpoint") {
-            const changed = Transaction.fromPSBT(base64.decode(response.signedCheckpointTxs[0]!));
-            changed.updateInput(0, { tapScriptSig: undefined });
-            changed.updateOutput(0, { amount: changed.getOutput(0).amount! + 1n });
-            response.signedCheckpointTxs[0] = base64.encode(
-                (await serverIdentity.sign(changed, [0])).toPSBT(),
-            );
-        }
-        getPendingTxs.mockResolvedValue(candidates);
-        external.submitTx.mockRejectedValue(new Error("duplicated offchain tx"));
-        await expect(submitter.submitPrepared(validated, prepared)).rejects.toThrow();
-        expect(getPendingTxs).toHaveBeenCalledTimes(1);
-        expect(external.finalizeTx).not.toHaveBeenCalled();
+
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("finalized");
+        expect(external.submitTx).toHaveBeenCalledTimes(1);
+        const [arkTx, checkpoints] = external.submitTx.mock.calls[0]!;
+        expect(arkTx).toBe(prepared.arkTx);
+        expect(checkpoints).toEqual(prepared.ownerCheckpoints);
+        checkpoints.forEach((encoded, index) => {
+            const checkpoint = Transaction.fromPSBT(base64.decode(encoded));
+            const owner = validated.senderInputIndexes.includes(index) ? senderKey : operatorKey;
+            expect(checkpoint.getInput(0).tapScriptSig).toHaveLength(1);
+            verifyTapscriptSignatures(checkpoint, 0, [hex.encode(owner)], [], [0]);
+        });
+        expect(led.getVtxos).not.toHaveBeenCalled();
     });
 
-    it.each(["changed input", "missing signature"])(
-        "rejects a pending lookup proof with %s before contacting the provider",
-        async (failure) => {
-            const external = provider();
-            const getPendingTxs = vi.fn<ArkProvider["getPendingTxs"]>();
-            let lookup = false;
-            const identity = Object.assign(Object.create(operatorIdentity), {
-                sign: async (tx: Transaction, indexes: number[]) => {
-                    if (!lookup) return operatorIdentity.sign(tx, indexes);
-                    if (failure === "missing signature") return tx;
-                    tx.updateInput(1, { index: tx.getInput(1).index! + 1 });
-                    return operatorIdentity.sign(tx, indexes);
-                },
-            }) as Identity;
-            const submitter = createLockupSubmitter({
-                identity,
-                provider: { ...external, getPendingTxs },
-                serverPubkey: serverKey,
-            });
-            const validated = validateLockupSubmission(advance(), await signedEnvelope(), config());
-            const prepared = await submitter.prepare(validated);
-            lookup = true;
-            external.submitTx.mockRejectedValue(new Error("duplicated offchain tx"));
-            await expect(submitter.submitPrepared(validated, prepared)).rejects.toMatchObject({
-                permanentCode: "lockup_submission_invalid_pending_proof",
-            });
-            expect(getPendingTxs).not.toHaveBeenCalled();
-            expect(external.finalizeTx).not.toHaveBeenCalled();
-        },
-    );
-
-    it("signs only independently derived operator ownership and finalizes matched checkpoints", async () => {
+    it("signs only independently derived operator ownership and submits once", async () => {
         const external = provider();
         const sign = vi.fn(operatorIdentity.sign.bind(operatorIdentity));
         const identity = Object.assign(Object.create(operatorIdentity), { sign }) as Identity;
-        const submitter = createLockupSubmitter({
-            identity,
-            provider: external,
-            serverPubkey: serverKey,
-        });
-
+        const submitter = oneShot(external, ledger().indexer, identity);
         const validated = validateLockupSubmission(advance(), await signedEnvelope(), config());
+
         const result = await submitter.submit(validated);
 
         expect(sign.mock.calls[0]?.[1]).toEqual(validated.operatorInputIndexes);
         expect(sign.mock.calls.slice(1).map((call) => call[1])).toEqual([[0]]);
         expect(external.submitTx).toHaveBeenCalledTimes(1);
-        expect(external.finalizeTx).toHaveBeenCalledTimes(1);
         expect(result).toEqual({ arkTxid: validated.outpoint.txid, outpoint: validated.outpoint });
     });
 
-    it("rejects a mismatched server txid without finalizing", async () => {
+    it("finalizes a lost reply whose output is indexed without resubmitting", async () => {
         const external = provider();
-        external.submitTx.mockImplementationOnce(async () => ({
+        const led = ledger();
+        external.submitTx.mockRejectedValue(new Error("socket hang up"));
+        const submitter = oneShot(external, led.indexer);
+        const validated = validateLockupSubmission(advance(), await signedEnvelope(), config());
+        const prepared = await submitter.prepare(validated);
+        led.put(validated.outpoint);
+
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("finalized");
+        expect(external.submitTx).toHaveBeenCalledTimes(1);
+    });
+
+    it("reads unspent inputs as absent and resubmits the identical payload", async () => {
+        const external = provider();
+        const led = ledger();
+        external.submitTx.mockRejectedValue(new Error("timeout"));
+        const submitter = oneShot(external, led.indexer);
+        const validated = validateLockupSubmission(advance(), await signedEnvelope(), config());
+        const prepared = await submitter.prepare(validated);
+        for (const input of graphInputs(validated)) led.put(input);
+
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("absent");
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("absent");
+        expect(external.submitTx.mock.calls[0]).toEqual(external.submitTx.mock.calls[1]);
+    });
+
+    it("reads inputs spent by the expected txid as pending", async () => {
+        const external = provider();
+        const led = ledger();
+        external.submitTx.mockRejectedValue(new Error("timeout"));
+        const submitter = oneShot(external, led.indexer);
+        const validated = validateLockupSubmission(advance(), await signedEnvelope(), config());
+        const prepared = await submitter.prepare(validated);
+        for (const input of graphInputs(validated))
+            led.put(input, { isSpent: true, arkTxId: validated.outpoint.txid });
+
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("pending");
+    });
+
+    it("reads an input spent by another txid as a conflict", async () => {
+        const external = provider();
+        const led = ledger();
+        external.submitTx.mockRejectedValue(new Error("VTXO_ALREADY_SPENT"));
+        const submitter = oneShot(external, led.indexer);
+        const validated = validateLockupSubmission(advance(), await signedEnvelope(), config());
+        const prepared = await submitter.prepare(validated);
+        const inputs = graphInputs(validated);
+        led.put(inputs[0]!, { isSpent: true, arkTxId: validated.outpoint.txid });
+        led.put(inputs[1]!, { isSpent: true, arkTxId: "ff".repeat(32) });
+
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("conflict");
+        await expect(submitter.submit(validated)).rejects.toMatchObject({
+            outcome: "conflict",
+            permanentCode: undefined,
+        });
+    });
+
+    it("treats a reply naming another txid as an observation, not a response failure", async () => {
+        const external = provider();
+        const led = ledger();
+        external.submitTx.mockResolvedValue({
             arkTxid: "ff".repeat(32),
             finalArkTx: "bad",
             signedCheckpointTxs: [],
-        }));
-        const submitter = createLockupSubmitter({
-            identity: operatorIdentity,
-            provider: external,
-            serverPubkey: serverKey,
         });
-        await expect(
-            submitter.submit(validateLockupSubmission(advance(), await signedEnvelope(), config())),
-        ).rejects.toMatchObject({ stage: "submit" });
-        expect(external.finalizeTx).not.toHaveBeenCalled();
-    });
-
-    it("rejects a server checkpoint response carrying a non-server signature", async () => {
-        const external = provider();
-        const implementation = external.submitTx.getMockImplementation()!;
-        external.submitTx.mockImplementationOnce(async (...args) => {
-            const response = await implementation(...args);
-            const checkpoint = await senderIdentity.sign(
-                Transaction.fromPSBT(base64.decode(response.signedCheckpointTxs[0]!)),
-                [0],
-            );
-            response.signedCheckpointTxs[0] = base64.encode(checkpoint.toPSBT());
-            return response;
-        });
-        const submitter = createLockupSubmitter({
-            identity: operatorIdentity,
-            provider: external,
-            serverPubkey: serverKey,
-        });
-
-        await expect(
-            submitter.submit(validateLockupSubmission(advance(), await signedEnvelope(), config())),
-        ).rejects.toMatchObject({ stage: "submit" });
-        expect(external.finalizeTx).not.toHaveBeenCalled();
-    });
-
-    it.each(
-        [false, true].flatMap((reordered) =>
-            ["witnessUtxo", "tapLeafScript", "ark metadata"].map((mutation) => ({
-                reordered,
-                mutation,
-            })),
-        ),
-    )(
-        "rejects a same-txid checkpoint $mutation mutation with a valid recomputed server signature (reordered=$reordered)",
-        async ({ mutation, reordered }) => {
-            const external = provider();
-            const implementation = external.submitTx.getMockImplementation()!;
-            external.submitTx.mockImplementationOnce(async (...args) => {
-                const response = await implementation(...args);
-                const checkpoint = Transaction.fromPSBT(
-                    base64.decode(response.signedCheckpointTxs[0]!),
-                );
-                checkpoint.updateInput(0, { tapScriptSig: undefined });
-                const input = checkpoint.getInput(0);
-                if (mutation === "witnessUtxo")
-                    checkpoint.updateInput(0, {
-                        witnessUtxo: {
-                            ...input.witnessUtxo!,
-                            amount: input.witnessUtxo!.amount + 1n,
-                        },
-                    });
-                if (mutation === "ark metadata") {
-                    const entries = input.unknown!.map((entry) => {
-                        const tree = VtxoTaprootTree.decode(entry);
-                        if (tree === null) return entry;
-                        const changed = Uint8Array.from(tree);
-                        // A leaf script byte, not the depth byte: depth 0 is
-                        // arkd's own encoding of a one-leaf tree.
-                        changed[changed.length - 1] ^= 1;
-                        return VtxoTaprootTree.encode(changed);
-                    });
-                    checkpoint.updateInput(0, { unknown: undefined });
-                    checkpoint.updateInput(0, { unknown: entries });
-                }
-                const signed = await serverIdentity.sign(checkpoint, [0]);
-                verifyTapscriptSignatures(signed, 0, [hex.encode(serverKey)], [], [0]);
-                if (mutation === "tapLeafScript") {
-                    const raw = RawPSBTV0.decode(signed.toPSBT());
-                    raw.inputs[0]!.tapLeafScript![0]![0].internalKey = new Uint8Array(32).fill(1);
-                    response.signedCheckpointTxs[0] = base64.encode(RawPSBTV0.encode(raw));
-                } else response.signedCheckpointTxs[0] = base64.encode(signed.toPSBT());
-                if (reordered) response.signedCheckpointTxs.reverse();
-                return response;
-            });
-            const submitter = createLockupSubmitter({
-                identity: operatorIdentity,
-                provider: external,
-                serverPubkey: serverKey,
-            });
-
-            const result = await submitter
-                .submit(validateLockupSubmission(advance(), await signedEnvelope(), config()))
-                .catch((error: unknown) => error);
-            expect(result).toBeInstanceOf(Error);
-            const refusal =
-                mutation === "tapLeafScript"
-                    ? /Taproot commitment does not match previous output/
-                    : /changed unsigned fields or metadata/;
-            expect((result as Error).cause).toMatchObject({
-                message: expect.stringMatching(refusal),
-            });
-            expect(result).toMatchObject({
-                stage: "submit",
-                permanentCode: "lockup_submission_invalid_provider_response",
-                cause: expect.objectContaining({
-                    message: expect.stringMatching(refusal),
-                }),
-            });
-            expect(external.finalizeTx).not.toHaveBeenCalled();
-        },
-    );
-
-    it("accepts a server checkpoint re-encoded with arkd's taptree depth bytes", async () => {
-        const arkd = Uint8Array.of(
-            0x00,
-            0xc0,
-            senderTree.scripts[0]!.length,
-            ...senderTree.scripts[0]!,
-        );
-        expect(arkd).not.toEqual(senderTree.encode());
-        const external = provider();
-        const implementation = external.submitTx.getMockImplementation()!;
-        external.submitTx.mockImplementationOnce(async (...args) => {
-            const response = await implementation(...args);
-            const checkpoint = Transaction.fromPSBT(
-                base64.decode(response.signedCheckpointTxs[0]!),
-            );
-            checkpoint.updateInput(0, { tapScriptSig: undefined });
-            const entries = checkpoint.getInput(0).unknown!;
-            checkpoint.updateInput(0, { unknown: undefined });
-            checkpoint.updateInput(0, {
-                unknown: entries.map((entry) =>
-                    VtxoTaprootTree.decode(entry) === null ? entry : VtxoTaprootTree.encode(arkd),
-                ),
-            });
-            response.signedCheckpointTxs[0] = base64.encode(
-                (await serverIdentity.sign(checkpoint, [0])).toPSBT(),
-            );
-            return response;
-        });
-        const submitter = createLockupSubmitter({
-            identity: operatorIdentity,
-            provider: external,
-            serverPubkey: serverKey,
-        });
-
-        const validated = validateLockupSubmission(advance(), await signedEnvelope(), config());
-        await expect(submitter.submit(validated)).resolves.toEqual({
-            arkTxid: validated.outpoint.txid,
-            outpoint: validated.outpoint,
-        });
-        expect(external.finalizeTx).toHaveBeenCalledTimes(1);
-    });
-
-    it.each([false, true])(
-        "finalizes each matching graph and owner in local order (reordered=%s)",
-        async (reordered) => {
-            const external = provider();
-            const implementation = external.submitTx.getMockImplementation()!;
-            external.submitTx.mockImplementationOnce(async (...args) => {
-                const response = await implementation(...args);
-                if (reordered) response.signedCheckpointTxs.reverse();
-                return response;
-            });
-            const submitter = createLockupSubmitter({
-                identity: operatorIdentity,
-                provider: external,
-                serverPubkey: serverKey,
-            });
-
-            const validated = validateLockupSubmission(advance(), await signedEnvelope(), config());
-            const prepared = await submitter.prepare(validated);
-            const response = await submitter.submitPrepared(validated, prepared);
-            const persisted = structuredClone(response);
-
-            await submitter.finalizePrepared(validated, prepared, persisted);
-
-            expect(external.finalizeTx).toHaveBeenCalledTimes(1);
-            const [arkTxid, encoded] = external.finalizeTx.mock.calls[0]!;
-            expect(arkTxid).toBe(validated.outpoint.txid);
-            const finalized = encoded.map((checkpoint) =>
-                Transaction.fromPSBT(base64.decode(checkpoint)),
-            );
-            expect(finalized.map((checkpoint) => checkpoint.id)).toEqual(
-                validated.unsignedCheckpoints.map((checkpoint) => checkpoint.id),
-            );
-            finalized.forEach((checkpoint, index) => {
-                const owner = validated.senderInputIndexes.includes(index)
-                    ? senderKey
-                    : operatorKey;
-                const signatures = checkpoint.getInput(0).tapScriptSig!;
-                expect(signatures).toHaveLength(2);
-                verifyTapscriptSignatures(
-                    checkpoint,
-                    0,
-                    [hex.encode(serverKey), hex.encode(owner)],
-                    [],
-                    [0],
-                );
-                const ownerCheckpoint = Transaction.fromPSBT(
-                    base64.decode(prepared.ownerCheckpoints[index]!),
-                );
-                const serverCheckpoint = response.signedCheckpointTxs
-                    .map((value) => Transaction.fromPSBT(base64.decode(value)))
-                    .find((value) => value.id === checkpoint.id)!;
-                expect(signatures).toEqual(
-                    expect.arrayContaining([
-                        ...ownerCheckpoint.getInput(0).tapScriptSig!,
-                        ...serverCheckpoint.getInput(0).tapScriptSig!,
-                    ]),
-                );
-                checkpoint.updateInput(0, { tapScriptSig: undefined });
-                expect(checkpoint.toPSBT()).toEqual(validated.unsignedCheckpoints[index]!.toPSBT());
-            });
-            expect(persisted).toEqual(response);
-        },
-    );
-
-    it.each(["duplicate", "missing", "unknown", "cross-associated server signatures"])(
-        "rejects a reordered checkpoint list with $0 before finalize",
-        async (mutation) => {
-            const external = provider();
-            const implementation = external.submitTx.getMockImplementation()!;
-            external.submitTx.mockImplementationOnce(async (...args) => {
-                const response = await implementation(...args);
-                if (mutation === "duplicate")
-                    response.signedCheckpointTxs[0] = response.signedCheckpointTxs[1]!;
-                if (mutation === "missing") response.signedCheckpointTxs.pop();
-                if (mutation === "unknown") {
-                    const checkpoint = Transaction.fromPSBT(
-                        base64.decode(response.signedCheckpointTxs[0]!),
-                    );
-                    checkpoint.updateInput(0, { tapScriptSig: undefined });
-                    checkpoint.updateInput(0, { index: 999 });
-                    response.signedCheckpointTxs[0] = base64.encode(
-                        (await serverIdentity.sign(checkpoint, [0])).toPSBT(),
-                    );
-                }
-                if (mutation === "cross-associated server signatures") {
-                    const checkpoints = response.signedCheckpointTxs.map((value) =>
-                        Transaction.fromPSBT(base64.decode(value)),
-                    );
-                    const signatures = checkpoints.map(
-                        (checkpoint) => checkpoint.getInput(0).tapScriptSig!,
-                    );
-                    checkpoints.forEach((checkpoint, index) => {
-                        checkpoint.updateInput(0, { tapScriptSig: undefined });
-                        checkpoint.updateInput(0, { tapScriptSig: signatures[1 - index] });
-                    });
-                    response.signedCheckpointTxs = checkpoints.map((checkpoint) =>
-                        base64.encode(checkpoint.toPSBT()),
-                    );
-                }
-                response.signedCheckpointTxs.reverse();
-                return response;
-            });
-            const submitter = createLockupSubmitter({
-                identity: operatorIdentity,
-                provider: external,
-                serverPubkey: serverKey,
-            });
-            const message =
-                mutation === "missing"
-                    ? /returned 1 checkpoints, expected 2/
-                    : mutation === "cross-associated server signatures"
-                      ? /signature verification failed/
-                      : /does not match any submitted checkpoint/;
-
-            await expect(
-                submitter.submit(
-                    validateLockupSubmission(advance(), await signedEnvelope(), config()),
-                ),
-            ).rejects.toMatchObject({
-                stage: "submit",
-                permanentCode: "lockup_submission_invalid_provider_response",
-                cause: expect.objectContaining({ message: expect.stringMatching(message) }),
-            });
-            expect(external.finalizeTx).not.toHaveBeenCalled();
-        },
-    );
-
-    it("rejects cross-associated persisted owner signatures after a reordered response", async () => {
-        const external = provider();
-        const implementation = external.submitTx.getMockImplementation()!;
-        external.submitTx.mockImplementationOnce(async (...args) => {
-            const response = await implementation(...args);
-            response.signedCheckpointTxs.reverse();
-            return response;
-        });
-        const submitter = createLockupSubmitter({
-            identity: operatorIdentity,
-            provider: external,
-            serverPubkey: serverKey,
-        });
+        const submitter = oneShot(external, led.indexer);
         const validated = validateLockupSubmission(advance(), await signedEnvelope(), config());
         const prepared = await submitter.prepare(validated);
-        const response = await submitter.submitPrepared(validated, prepared);
-        const checkpoints = prepared.ownerCheckpoints.map((value) =>
-            Transaction.fromPSBT(base64.decode(value)),
-        );
-        const signatures = checkpoints.map((checkpoint) => checkpoint.getInput(0).tapScriptSig!);
-        checkpoints.forEach((checkpoint, index) => {
-            checkpoint.updateInput(0, { tapScriptSig: undefined });
-            checkpoint.updateInput(0, { tapScriptSig: signatures[1 - index] });
-        });
-        prepared.ownerCheckpoints = checkpoints.map((checkpoint) =>
-            base64.encode(checkpoint.toPSBT()),
-        );
+        for (const input of graphInputs(validated)) led.put(input);
 
-        await expect(
-            submitter.finalizePrepared(validated, prepared, response),
-        ).rejects.toMatchObject({
-            stage: "finalize",
-            permanentCode: "lockup_submission_invalid_persisted_artifact",
-            cause: expect.objectContaining({ message: expect.stringMatching(/wrong owner/) }),
-        });
-        expect(external.finalizeTx).not.toHaveBeenCalled();
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("absent");
     });
 
-    it("rejects same-txid final Ark metadata mutation with valid recomputed signatures", async () => {
+    it("turns a failing observation into an ambiguous attempt with no permanent code", async () => {
         const external = provider();
-        const implementation = external.submitTx.getMockImplementation()!;
-        external.submitTx.mockImplementationOnce(async (...args) => {
-            const response = await implementation(...args);
-            let changed = Transaction.fromPSBT(base64.decode(response.finalArkTx));
-            for (let index = 0; index < changed.inputsLength; index++)
-                changed.updateInput(index, { tapScriptSig: undefined });
-            const input = changed.getInput(0);
-            changed.updateInput(0, {
-                witnessUtxo: {
-                    ...input.witnessUtxo!,
-                    amount: input.witnessUtxo!.amount + 1n,
-                },
-            });
-            changed = await senderIdentity.sign(changed, [0]);
-            changed = await operatorIdentity.sign(changed, [1]);
-            changed = await serverIdentity.sign(changed, [0, 1]);
-            response.finalArkTx = base64.encode(changed.toPSBT());
-            return response;
-        });
-        const submitter = createLockupSubmitter({
-            identity: operatorIdentity,
-            provider: external,
-            serverPubkey: serverKey,
-        });
-
-        await expect(
-            submitter.submit(validateLockupSubmission(advance(), await signedEnvelope(), config())),
-        ).rejects.toMatchObject({ stage: "submit" });
-        expect(external.finalizeTx).not.toHaveBeenCalled();
-    });
-
-    it("revalidates persisted owner checkpoint signatures before finalize", async () => {
-        const external = provider();
-        const submitter = createLockupSubmitter({
-            identity: operatorIdentity,
-            provider: external,
-            serverPubkey: serverKey,
-        });
+        external.submitTx.mockRejectedValue(new Error("timeout"));
+        const submitter = oneShot(external, ledger().indexer);
         const validated = validateLockupSubmission(advance(), await signedEnvelope(), config());
         const prepared = await submitter.prepare(validated);
-        const response = await submitter.submitPrepared(validated, prepared);
-        const changed = Transaction.fromPSBT(base64.decode(prepared.ownerCheckpoints[0]!));
-        const signatures = structuredClone(changed.getInput(0).tapScriptSig!);
-        signatures[0]![1][0] ^= 1;
-        changed.updateInput(0, { tapScriptSig: undefined });
-        changed.updateInput(0, { tapScriptSig: signatures });
 
-        await expect(
-            submitter.finalizePrepared(
-                validated,
-                {
-                    ...prepared,
-                    ownerCheckpoints: [
-                        base64.encode(changed.toPSBT()),
-                        ...prepared.ownerCheckpoints.slice(1),
-                    ],
-                },
-                response,
-            ),
-        ).rejects.toThrow();
-        expect(external.finalizeTx).not.toHaveBeenCalled();
-    });
-
-    it("retains the validated ark txid when finalization is ambiguous", async () => {
-        const external = provider();
-        external.finalizeTx.mockRejectedValueOnce(new Error("timeout"));
-        const submitter = createLockupSubmitter({
-            identity: operatorIdentity,
-            provider: external,
-            serverPubkey: serverKey,
+        await expect(submitter.submitPrepared(validated, prepared)).rejects.toMatchObject({
+            stage: "submit",
+            permanentCode: undefined,
         });
-        await expect(
-            submitter.submit(validateLockupSubmission(advance(), await signedEnvelope(), config())),
-        ).rejects.toMatchObject({ stage: "finalize", arkTxid: expect.any(String) });
-    });
-
-    it("does not invent an ark txid when submit times out before a response", async () => {
-        const external = provider();
-        external.submitTx.mockRejectedValueOnce(new Error("timeout"));
-        const submitter = createLockupSubmitter({
-            identity: operatorIdentity,
-            provider: external,
-            serverPubkey: serverKey,
-        });
-        await expect(
-            submitter.submit(validateLockupSubmission(advance(), await signedEnvelope(), config())),
-        ).rejects.toMatchObject({ stage: "submit", arkTxid: undefined });
-        expect(external.finalizeTx).not.toHaveBeenCalled();
     });
 });
 
@@ -983,7 +572,12 @@ describe("durable submission resumption", () => {
         advances.insert(claimed);
         const resumer = createSubmissionResumer({
             advances,
-            submitter: productionLockupSubmitter(config(), operatorIdentity, external),
+            submitter: productionLockupSubmitter(
+                config(),
+                operatorIdentity,
+                external,
+                ledger().indexer,
+            ),
             workerId: "sanitizer-worker",
             now: () => NOW + 1,
             leaseSeconds: 30,
@@ -1027,7 +621,12 @@ describe("durable submission resumption", () => {
             advances.insert(claimed);
             const resumer = createSubmissionResumer({
                 advances,
-                submitter: productionLockupSubmitter(config(), identity, external),
+                submitter: productionLockupSubmitter(
+                    config(),
+                    identity,
+                    external,
+                    ledger().indexer,
+                ),
                 workerId: `byte-source-${source}`,
                 now: () => NOW + 1,
                 leaseSeconds: 30,
@@ -1037,7 +636,6 @@ describe("durable submission resumption", () => {
             expect(await resumer.resume(claimed.id)).toBe(true);
             expect(advances.get(claimed.id)?.submissionPhase).toBe("finalized");
             expect(external.submitTx).toHaveBeenCalledTimes(1);
-            expect(external.finalizeTx).toHaveBeenCalledTimes(1);
             db.close();
         },
     );
@@ -1170,7 +768,12 @@ describe("durable submission resumption", () => {
                 const make = (now: number) =>
                     createSubmissionResumer({
                         advances,
-                        submitter: productionLockupSubmitter(config(), identity, external),
+                        submitter: productionLockupSubmitter(
+                            config(),
+                            identity,
+                            external,
+                            ledger().indexer,
+                        ),
                         workerId: `failed-signer-${failure}`,
                         now: () => now,
                         leaseSeconds: 30,
@@ -1189,7 +792,6 @@ describe("durable submission resumption", () => {
                 if (failure === "accessor byte view" || failure === "proxied byte view")
                     expect(byteViewReads).toBe(0);
                 expect(external.submitTx).not.toHaveBeenCalled();
-                expect(external.finalizeTx).not.toHaveBeenCalled();
                 expect(advances.get(persisted.id)).toMatchObject({
                     submissionPhase: "failed",
                     failureCode: "lockup_submission_invalid_prepared_artifact",
@@ -1241,7 +843,12 @@ describe("durable submission resumption", () => {
             const advances = new AdvanceRepository(db);
             const resumer = createSubmissionResumer({
                 advances,
-                submitter: productionLockupSubmitter(config(), operatorIdentity, external),
+                submitter: productionLockupSubmitter(
+                    config(),
+                    operatorIdentity,
+                    external,
+                    ledger().indexer,
+                ),
                 workerId: "canonical-worker",
                 now: () => NOW + 1,
                 leaseSeconds: 30,
@@ -1280,7 +887,12 @@ describe("durable submission resumption", () => {
             dbB = openDatabase(path);
             const advancesA = new AdvanceRepository(dbA);
             advancesA.insert(await claimedAdvance());
-            const submitter = productionLockupSubmitter(config(), operatorIdentity, external);
+            const submitter = productionLockupSubmitter(
+                config(),
+                operatorIdentity,
+                external,
+                ledger().indexer,
+            );
             const make = (advances: AdvanceRepository, workerId: string) =>
                 createSubmissionResumer({
                     advances,
@@ -1341,7 +953,12 @@ describe("durable submission resumption", () => {
             dbB = openDatabase(path);
             const advancesA = new AdvanceRepository(dbA);
             advancesA.insert(await claimedAdvance());
-            const submitter = productionLockupSubmitter(config(), identity, provider());
+            const submitter = productionLockupSubmitter(
+                config(),
+                identity,
+                provider(),
+                ledger().indexer,
+            );
             const make = (advances: AdvanceRepository, workerId: string) =>
                 createSubmissionResumer({
                     advances,
@@ -1374,63 +991,6 @@ describe("durable submission resumption", () => {
         }
     });
 
-    it("heartbeats slow finalize so another connection cannot finalize", async () => {
-        const directory = mkdtempSync(join(tmpdir(), "taxi-finalize-heartbeat-"));
-        const path = join(directory, "state.sqlite");
-        const external = provider();
-        let release!: () => void;
-        const blocked = new Promise<void>((resolve) => {
-            release = resolve;
-        });
-        let started!: () => void;
-        const finalizing = new Promise<void>((resolve) => {
-            started = resolve;
-        });
-        external.finalizeTx.mockImplementation(async () => {
-            started();
-            await blocked;
-        });
-        let dbA: ReturnType<typeof openDatabase> | undefined;
-        let dbB: ReturnType<typeof openDatabase> | undefined;
-        try {
-            dbA = openDatabase(path);
-            dbB = openDatabase(path);
-            const advancesA = new AdvanceRepository(dbA);
-            advancesA.insert(await claimedAdvance());
-            const submitter = productionLockupSubmitter(config(), operatorIdentity, external);
-            const make = (advances: AdvanceRepository, workerId: string) =>
-                createSubmissionResumer({
-                    advances,
-                    submitter,
-                    workerId,
-                    now: () => Date.now() / 1000,
-                    leaseSeconds: 1,
-                    backoffSeconds: 1,
-                });
-            const first = make(advancesA, "slow-finalize").resume(buildRequest().advanceId);
-            await finalizing;
-            await new Promise((resolve) => setTimeout(resolve, 1_200));
-            const second = make(new AdvanceRepository(dbB), "finalize-takeover").resume(
-                buildRequest().advanceId,
-            );
-            await new Promise((resolve) => setTimeout(resolve, 100));
-            const callsBeforeRelease = external.finalizeTx.mock.calls.length;
-            release();
-            expect(await Promise.all([first, second])).toEqual([true, false]);
-            expect(callsBeforeRelease).toBe(1);
-            expect(external.submitTx).toHaveBeenCalledTimes(1);
-            dbA.close();
-            dbB.close();
-            dbA = undefined;
-            dbB = undefined;
-        } finally {
-            release();
-            dbA?.close();
-            dbB?.close();
-            rmSync(directory, { recursive: true, force: true });
-        }
-    });
-
     it("resumes a claimed envelope after a real SQLite restart", async () => {
         const directory = mkdtempSync(join(tmpdir(), "taxi-submit-"));
         const path = join(directory, "state.sqlite");
@@ -1441,7 +1001,12 @@ describe("durable submission resumption", () => {
             db.close();
             db = openDatabase(path);
             const advances = new AdvanceRepository(db);
-            const submitter = productionLockupSubmitter(config(), operatorIdentity, external);
+            const submitter = productionLockupSubmitter(
+                config(),
+                operatorIdentity,
+                external,
+                ledger().indexer,
+            );
             const resumer = createSubmissionResumer({
                 advances,
                 submitter,
@@ -1456,12 +1021,10 @@ describe("durable submission resumption", () => {
                 submissionPhase: "finalized",
                 preparedArkTx: expect.any(String),
                 preparedCheckpoints: expect.any(Array),
-                serverFinalArkTx: expect.any(String),
-                serverCheckpoints: expect.any(Array),
+                arkTxid: expect.any(String),
                 finalizedAt: NOW + 1,
             });
             expect(external.submitTx).toHaveBeenCalledTimes(1);
-            expect(external.finalizeTx).toHaveBeenCalledTimes(1);
             db.close();
         } finally {
             rmSync(directory, { recursive: true, force: true });
@@ -1480,7 +1043,12 @@ describe("durable submission resumption", () => {
         const db = openDatabase(":memory:");
         const advances = new AdvanceRepository(db);
         advances.insert(await claimedAdvance());
-        const submitter = productionLockupSubmitter(config(), operatorIdentity, external);
+        const submitter = productionLockupSubmitter(
+            config(),
+            operatorIdentity,
+            external,
+            ledger().indexer,
+        );
         let now = NOW + 1;
         const resumer = createSubmissionResumer({
             advances,
@@ -1512,41 +1080,120 @@ describe("durable submission resumption", () => {
         db.close();
     });
 
-    it("stops retrying a malicious provider response and pauses admission", async () => {
+    const observed = async (
+        workerId: string,
+        facts: (validated: ValidatedLockupSubmission) => Partial<VirtualCoin>,
+        reply?: Awaited<ReturnType<ArkProvider["submitTx"]>>,
+        only?: number[],
+    ) => {
         const external = provider();
-        external.submitTx.mockResolvedValue({
+        if (reply) external.submitTx.mockResolvedValue(reply);
+        else external.submitTx.mockRejectedValue(new Error("timeout"));
+        const db = openDatabase(":memory:");
+        const advances = new AdvanceRepository(db);
+        const policy = new PolicyRepository(db);
+        const claimed = await claimedAdvance();
+        advances.insert(claimed);
+        // A fresh policy starts paused, so an unpause makes the assertion discriminating.
+        policy.update({ paused: false }, "test");
+        const led = ledger();
+        const submitter = productionLockupSubmitter(
+            config(),
+            operatorIdentity,
+            external,
+            led.indexer,
+        );
+        const validated = submitter.validate(claimed, claimed.signedLockupEnvelope!);
+        const inputs = graphInputs(validated);
+        for (const [index, input] of inputs.entries())
+            led.put(input, only === undefined || only.includes(index) ? facts(validated) : {});
+        const resumer = createSubmissionResumer({
+            advances,
+            submitter,
+            workerId,
+            now: () => NOW + 1,
+            leaseSeconds: 30,
+            backoffSeconds: 1,
+        });
+        expect(await resumer.resume(claimed.id)).toBe(false);
+        return { advances, policy, db, id: claimed.id, external, validated };
+    };
+
+    it("retries a reply naming another txid without pausing admission", async () => {
+        const x = await observed("wrong-txid-worker", () => ({}), {
             arkTxid: "ff".repeat(32),
             finalArkTx: "invalid",
             signedCheckpointTxs: [],
         });
-        const db = openDatabase(":memory:");
-        const advances = new AdvanceRepository(db);
-        const policy = new PolicyRepository(db);
-        advances.insert(await claimedAdvance());
-        let now = NOW + 1;
-        const resumer = createSubmissionResumer({
-            advances,
-            submitter: productionLockupSubmitter(config(), operatorIdentity, external),
-            workerId: "validation-worker",
-            now: () => now,
-            leaseSeconds: 30,
-            backoffSeconds: 1,
+        expect(x.advances.get(x.id)).toMatchObject({
+            submissionPhase: "prepared",
+            failureCode: "lockup_submission_prepared_ambiguous",
         });
-
-        expect(await resumer.resume(buildRequest().advanceId)).toBe(false);
-        expect(advances.get(buildRequest().advanceId)).toMatchObject({
-            submissionPhase: "failed",
-            failureCode: "lockup_submission_invalid_provider_response",
-            failureDetail: expect.stringMatching(/txid/i),
-        });
-        expect(policy.get().paused).toBe(true);
-        now += 1_000;
-        expect(await resumer.resume(buildRequest().advanceId)).toBe(false);
-        expect(external.submitTx).toHaveBeenCalledTimes(1);
-        expect(external.finalizeTx).not.toHaveBeenCalled();
-        db.close();
+        expect(x.policy.get().paused).toBe(false);
+        x.db.close();
     });
 
+    it("names a pending residual with its own failure code and keeps admission open", async () => {
+        const x = await observed("pending-worker", (validated) => ({
+            isSpent: true,
+            arkTxId: validated.outpoint.txid,
+        }));
+        expect(x.advances.get(x.id)).toMatchObject({
+            submissionPhase: "prepared",
+            failureCode: "lockup_submission_pending_unfinalized",
+        });
+        expect(x.policy.get().paused).toBe(false);
+        x.db.close();
+    });
+
+    it("names an input conflict with its own failure code", async () => {
+        const x = await observed("conflict-worker", () => ({
+            isSpent: true,
+            arkTxId: "ff".repeat(32),
+        }));
+        expect(x.advances.get(x.id)).toMatchObject({
+            failureCode: "lockup_submission_input_conflict",
+        });
+        x.db.close();
+    });
+
+    it("ends only this advance when a sender input was spent elsewhere", async () => {
+        const x = await observed(
+            "sender-conflict-worker",
+            () => ({ isSpent: true, arkTxId: "ff".repeat(32) }),
+            undefined,
+            [0],
+        );
+        expect(x.validated.senderInputIndexes).toContain(0);
+        expect(x.advances.get(x.id)).toMatchObject({
+            state: "expired",
+            failureCode: "lockup_sender_input_spent",
+        });
+        expect(x.policy.get().paused).toBe(false);
+        x.db.close();
+    });
+
+    it("keeps retrying when only an operator input was spent elsewhere", async () => {
+        const claimed = await claimedAdvance();
+        const operator = productionLockupSubmitter(
+            config(),
+            operatorIdentity,
+            provider(),
+            ledger().indexer,
+        ).validate(claimed, claimed.signedLockupEnvelope!).operatorInputIndexes;
+        const x = await observed(
+            "operator-conflict-worker",
+            () => ({ isSpent: true, arkTxId: "ff".repeat(32) }),
+            undefined,
+            operator,
+        );
+        expect(x.advances.get(x.id)).toMatchObject({
+            state: "locking",
+            failureCode: "lockup_submission_input_conflict",
+        });
+        expect(x.policy.get().paused).toBe(false);
+        x.db.close();
+    });
     it("does not persist a provider result after heartbeat renewal loses its token", async () => {
         const external = provider();
         const implementation = external.submitTx.getMockImplementation()!;
@@ -1576,15 +1223,20 @@ describe("durable submission resumption", () => {
                 return advances.renewSubmissionLease(...args);
             },
             recordPreparedSubmission: advances.recordPreparedSubmission.bind(advances),
-            recordSubmissionResponse: advances.recordSubmissionResponse.bind(advances),
             recordSubmissionFinalized: advances.recordSubmissionFinalized.bind(advances),
             recordSubmissionAttemptFailure: advances.recordSubmissionAttemptFailure.bind(advances),
             recordPermanentSubmissionFailure:
                 advances.recordPermanentSubmissionFailure.bind(advances),
+            cancelSubmission: advances.cancelSubmission.bind(advances),
         };
         const resumer = createSubmissionResumer({
             advances: store,
-            submitter: productionLockupSubmitter(config(), operatorIdentity, external),
+            submitter: productionLockupSubmitter(
+                config(),
+                operatorIdentity,
+                external,
+                ledger().indexer,
+            ),
             workerId: "lost-renewal-worker",
             now: () => NOW + 1,
             leaseSeconds: 0.15,
@@ -1595,9 +1247,8 @@ describe("durable submission resumption", () => {
         expect(advances.get(buildRequest().advanceId)).toMatchObject({
             submissionPhase: "prepared",
         });
-        expect(advances.get(buildRequest().advanceId)?.serverFinalArkTx).toBeUndefined();
+        expect(advances.get(buildRequest().advanceId)?.arkTxid).toBeUndefined();
         expect(external.submitTx).toHaveBeenCalledTimes(1);
-        expect(external.finalizeTx).not.toHaveBeenCalled();
         db.close();
     });
 
@@ -1613,15 +1264,20 @@ describe("durable submission resumption", () => {
                 throw new Error("sqlite unavailable");
             },
             recordPreparedSubmission: advances.recordPreparedSubmission.bind(advances),
-            recordSubmissionResponse: advances.recordSubmissionResponse.bind(advances),
             recordSubmissionFinalized: advances.recordSubmissionFinalized.bind(advances),
             recordSubmissionAttemptFailure: advances.recordSubmissionAttemptFailure.bind(advances),
             recordPermanentSubmissionFailure:
                 advances.recordPermanentSubmissionFailure.bind(advances),
+            cancelSubmission: advances.cancelSubmission.bind(advances),
         };
         const resumer = createSubmissionResumer({
             advances: store,
-            submitter: productionLockupSubmitter(config(), operatorIdentity, external),
+            submitter: productionLockupSubmitter(
+                config(),
+                operatorIdentity,
+                external,
+                ledger().indexer,
+            ),
             workerId: "renewal-error-worker",
             now: () => NOW + 1,
             leaseSeconds: 30,
@@ -1636,47 +1292,13 @@ describe("durable submission resumption", () => {
         db.close();
     });
 
-    it("quarantines corrupted persisted response before a second finalize attempt", async () => {
-        const external = provider();
-        external.finalizeTx.mockRejectedValueOnce(new Error("finalize timeout"));
-        const db = openDatabase(":memory:");
-        const advances = new AdvanceRepository(db);
-        const policy = new PolicyRepository(db);
-        advances.insert(await claimedAdvance());
-        let now = NOW + 1;
-        const resumer = createSubmissionResumer({
-            advances,
-            submitter: productionLockupSubmitter(config(), operatorIdentity, external),
-            workerId: "persisted-validation-worker",
-            now: () => now,
-            leaseSeconds: 30,
-            backoffSeconds: 1,
-        });
-        expect(await resumer.resume(buildRequest().advanceId)).toBe(false);
-        expect(advances.get(buildRequest().advanceId)?.submissionPhase).toBe("responded");
-        db.prepare("UPDATE advances SET server_final_ark_tx = 'invalid' WHERE id = ?").run(
-            buildRequest().advanceId,
-        );
-        now++;
-
-        expect(await resumer.resume(buildRequest().advanceId)).toBe(false);
-        expect(advances.get(buildRequest().advanceId)).toMatchObject({
-            submissionPhase: "failed",
-            failureCode: "lockup_submission_invalid_persisted_artifact",
-        });
-        expect(policy.get().paused).toBe(true);
-        expect(external.submitTx).toHaveBeenCalledTimes(1);
-        expect(external.finalizeTx).toHaveBeenCalledTimes(1);
-        db.close();
-    });
-
     it("does not re-sign a prepared payload after a real SQLite restart", async () => {
         const directory = mkdtempSync(join(tmpdir(), "taxi-prepared-"));
         const path = join(directory, "state.sqlite");
         const external = provider();
         const sign = vi.fn(operatorIdentity.sign.bind(operatorIdentity));
         const identity = Object.assign(Object.create(operatorIdentity), { sign }) as Identity;
-        const submitter = productionLockupSubmitter(config(), identity, external);
+        const submitter = productionLockupSubmitter(config(), identity, external, ledger().indexer);
         try {
             let db = openDatabase(path);
             let advances = new AdvanceRepository(db);
@@ -1726,73 +1348,69 @@ describe("durable submission resumption", () => {
         }
     });
 
-    it("resumes persisted response at finalize and leases concurrent workers", async () => {
+    it("resumes a prepared row after a crash when arkd refuses the duplicate", async () => {
         const external = provider();
-        external.finalizeTx.mockRejectedValueOnce(new Error("finalize timeout"));
-        const directory = mkdtempSync(join(tmpdir(), "taxi-finalize-"));
-        const path = join(directory, "state.sqlite");
-        try {
-            const db = openDatabase(path);
-            const first = new AdvanceRepository(db);
-            first.insert(await claimedAdvance());
-            const submitter = productionLockupSubmitter(config(), operatorIdentity, external);
-            let now = NOW + 1;
-            const initial = createSubmissionResumer({
-                advances: first,
-                submitter,
-                workerId: "initial-worker",
-                now: () => now,
-                leaseSeconds: 30,
-                backoffSeconds: 1,
-            });
-            expect(await initial.resume(buildRequest().advanceId)).toBe(false);
-            expect(first.get(buildRequest().advanceId)?.submissionPhase).toBe("responded");
-            expect(external.submitTx).toHaveBeenCalledTimes(1);
-            db.close();
+        const led = ledger();
+        external.submitTx.mockRejectedValue(new Error("duplicated offchain tx"));
+        const db = openDatabase(":memory:");
+        const advances = new AdvanceRepository(db);
+        const claimed = await claimedAdvance();
+        advances.insert(claimed);
+        const submitter = productionLockupSubmitter(
+            config(),
+            operatorIdentity,
+            external,
+            led.indexer,
+        );
+        let now = NOW + 1;
+        const resumer = createSubmissionResumer({
+            advances,
+            submitter,
+            workerId: "crash-worker",
+            now: () => now,
+            leaseSeconds: 30,
+            backoffSeconds: 1,
+        });
 
-            now++;
-            const dbA = openDatabase(path);
-            const dbB = openDatabase(path);
-            const make = (advances: AdvanceRepository, workerId: string) =>
-                createSubmissionResumer({
-                    advances,
-                    submitter,
-                    workerId,
-                    now: () => now,
-                    leaseSeconds: 30,
-                    backoffSeconds: 1,
-                });
-            const results = await Promise.all([
-                make(new AdvanceRepository(dbA), "worker-a").resume(buildRequest().advanceId),
-                make(new AdvanceRepository(dbB), "worker-b").resume(buildRequest().advanceId),
-            ]);
-            expect(results.filter(Boolean)).toHaveLength(1);
-            expect(external.submitTx).toHaveBeenCalledTimes(1);
-            expect(external.finalizeTx).toHaveBeenCalledTimes(2);
-            expect(new AdvanceRepository(dbA).get(buildRequest().advanceId)?.submissionPhase).toBe(
-                "finalized",
-            );
-            dbA.close();
-            dbB.close();
-        } finally {
-            rmSync(directory, { recursive: true, force: true });
-        }
+        expect(await resumer.resume(claimed.id)).toBe(false);
+        expect(advances.get(claimed.id)?.submissionPhase).toBe("prepared");
+
+        const validated = submitter.validate(claimed, claimed.signedLockupEnvelope!);
+        led.put(validated.outpoint);
+        now = NOW + 10;
+
+        expect(await resumer.resume(claimed.id)).toBe(true);
+        expect(advances.get(claimed.id)).toMatchObject({
+            submissionPhase: "finalized",
+            arkTxid: validated.outpoint.txid,
+        });
+        expect(external.submitTx).toHaveBeenCalledTimes(2);
+        db.close();
     });
 
-    it("does not write a late finalize response after shutdown starts", async () => {
+    it("does not write a late submit outcome after shutdown starts", async () => {
         const external = provider();
         let release!: () => void;
         const gate = new Promise<void>((resolve) => {
             release = resolve;
         });
-        external.finalizeTx.mockImplementation(() => gate);
+        const implementation = external.submitTx.getMockImplementation()!;
+        external.submitTx.mockImplementation(async (...args) => {
+            await gate;
+            return implementation(...args);
+        });
         const db = openDatabase(":memory:");
         const advances = new AdvanceRepository(db);
         const claimed = await claimedAdvance();
         advances.insert(claimed);
         const resumer = createSubmissionResumer({
             advances,
-            submitter: productionLockupSubmitter(config(), operatorIdentity, external),
+            submitter: productionLockupSubmitter(
+                config(),
+                operatorIdentity,
+                external,
+                ledger().indexer,
+            ),
             workerId: "shutdown-worker",
             now: () => NOW + 1,
             leaseSeconds: 30,
@@ -1800,14 +1418,14 @@ describe("durable submission resumption", () => {
         });
 
         const pending = resumer.resume(claimed.id);
-        await vi.waitFor(() => expect(external.finalizeTx).toHaveBeenCalledOnce());
+        await vi.waitFor(() => expect(external.submitTx).toHaveBeenCalledOnce());
         resumer.stop();
         const draining = resumer.drain();
         release();
 
         await expect(pending).resolves.toBe(false);
         await expect(draining).resolves.toBeUndefined();
-        expect(advances.get(claimed.id)?.submissionPhase).toBe("responded");
+        expect(advances.get(claimed.id)?.submissionPhase).toBe("prepared");
         db.close();
     });
 });
@@ -1827,12 +1445,7 @@ describe("prompt submission work", () => {
         const submitter = {
             validate: vi.fn(() => validated),
             prepare: vi.fn(async () => ({ arkTx: "prepared", ownerCheckpoints: [] })),
-            submitPrepared: vi.fn(async () => ({
-                arkTxid: validated.outpoint.txid,
-                finalArkTx: "final",
-                signedCheckpointTxs: [],
-            })),
-            finalizePrepared: vi.fn(async () => {}),
+            submitPrepared: vi.fn(async (): Promise<SubmissionOutcome> => "finalized"),
             submit: vi.fn(),
         };
         let now = NOW + 1;
@@ -1863,13 +1476,13 @@ describe("prompt submission work", () => {
     it("starts promptly, coalesces duplicates with a periodic resume, and drains observation", async () => {
         const x = await setup();
         let release!: () => void;
-        const gate = new Promise<void>((resolve) => {
-            release = resolve;
+        const gate = new Promise<SubmissionOutcome>((resolve) => {
+            release = () => resolve("finalized");
         });
-        x.submitter.finalizePrepared.mockImplementation(() => gate);
+        x.submitter.submitPrepared.mockImplementation(() => gate);
         x.resumer.prompt(x.ids[0]!);
         x.resumer.prompt(x.ids[0]!);
-        await vi.waitFor(() => expect(x.submitter.finalizePrepared).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect(x.submitter.submitPrepared).toHaveBeenCalledTimes(1));
         const periodic = x.resumer.resume(x.ids[0]!);
         let drained = false;
         const drain = x.resumer.drain().then(() => {
@@ -1888,10 +1501,10 @@ describe("prompt submission work", () => {
     it("bounds prompt concurrency and serves every distinct durable claim in FIFO order", async () => {
         const x = await setup(9);
         const releases: Array<() => void> = [];
-        x.submitter.finalizePrepared.mockImplementation(
+        x.submitter.submitPrepared.mockImplementation(
             () =>
-                new Promise<void>((resolve) => {
-                    releases.push(resolve);
+                new Promise<SubmissionOutcome>((resolve) => {
+                    releases.push(() => resolve("finalized"));
                 }),
         );
         for (const id of x.ids) {
@@ -1900,7 +1513,7 @@ describe("prompt submission work", () => {
         }
         await vi.waitFor(() => expect(releases).toHaveLength(4));
         for (let index = 0; index < x.ids.length; index++) {
-            expect(x.advances.get(x.ids[index]!)?.submissionPhase).toBe("responded");
+            expect(x.advances.get(x.ids[index]!)?.submissionPhase).toBe("prepared");
             releases[index]!();
             await vi.waitFor(() =>
                 expect(releases).toHaveLength(Math.min(x.ids.length, 5 + index)),
@@ -1971,21 +1584,21 @@ describe("prompt submission work", () => {
     it("stops queued claims and drains in-flight work before database disposal", async () => {
         const x = await setup(6);
         let release!: () => void;
-        const gate = new Promise<void>((resolve) => {
-            release = resolve;
+        const gate = new Promise<SubmissionOutcome>((resolve) => {
+            release = () => resolve("finalized");
         });
-        x.submitter.finalizePrepared.mockImplementation(() => gate);
+        x.submitter.submitPrepared.mockImplementation(() => gate);
         for (const id of x.ids) x.resumer.prompt(id);
-        await vi.waitFor(() => expect(x.submitter.finalizePrepared).toHaveBeenCalledTimes(4));
+        await vi.waitFor(() => expect(x.submitter.submitPrepared).toHaveBeenCalledTimes(4));
         x.resumer.stop();
         x.resumer.prompt("late");
         const drain = x.resumer.drain();
         release();
         await drain;
         expect(x.onPromptComplete).not.toHaveBeenCalled();
-        expect(x.submitter.finalizePrepared).toHaveBeenCalledTimes(4);
+        expect(x.submitter.submitPrepared).toHaveBeenCalledTimes(4);
         expect(x.advances.get(x.ids[4]!)?.submissionPhase).toBe("claimed");
-        expect(x.advances.get(x.ids[0]!)?.submissionPhase).toBe("responded");
+        expect(x.advances.get(x.ids[0]!)?.submissionPhase).toBe("prepared");
         x.db.close();
     });
 });

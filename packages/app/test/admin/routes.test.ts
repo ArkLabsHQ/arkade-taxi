@@ -702,16 +702,16 @@ describe("GET /admin/api/advances", () => {
             advance({
                 id: "failed",
                 state: "locking",
-                failureCode: "lockup_submission_invalid_provider_response",
-                failureDetail: "server checkpoint 0 changed unsigned fields or metadata",
+                failureCode: "lockup_submission_invalid_prepared_artifact",
+                failureDetail: "prepared checkpoint 0 changed unsigned fields or metadata",
             }),
         );
 
         const { body } = await h.json("/admin/api/advances");
 
         expect(body.advances[0]).toMatchObject({
-            failureCode: "lockup_submission_invalid_provider_response",
-            failureDetail: "server checkpoint 0 changed unsigned fields or metadata",
+            failureCode: "lockup_submission_invalid_prepared_artifact",
+            failureDetail: "prepared checkpoint 0 changed unsigned fields or metadata",
         });
     });
 

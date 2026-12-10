@@ -109,7 +109,6 @@ it.each([false, true])(
                 ).toPSBT(),
             );
         };
-        let finalized = false;
         const submitter = productionLockupSubmitter(
             config(),
             SingleKey.fromPrivateKey(new Uint8Array(32).fill(3)),
@@ -119,10 +118,8 @@ it.each([false, true])(
                     finalArkTx: await signServer(arkTx),
                     signedCheckpointTxs: await Promise.all(checkpoints.map(signServer)),
                 }),
-                finalizeTx: async () => {
-                    finalized = true;
-                },
             },
+            { getVtxos: async () => ({ vtxos: [] }) },
         );
         const validated = submitter.validate(row, signed);
         const directory = mkdtempSync(join(tmpdir(), "taxi-omitted-asset-"));
@@ -153,7 +150,7 @@ it.each([false, true])(
             () => NOW + 1,
         );
         const submitted = await submitter.submit(validated);
-        expect(finalized).toBe(true);
+        expect(submitted.arkTxid).toBe(validated.outpoint.txid);
         store.advances.recordLockupObserved(row.id, submitted.outpoint, NOW + 2);
         store.close();
         const reopened = openStore(path);

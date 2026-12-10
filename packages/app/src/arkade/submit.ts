@@ -9,19 +9,18 @@ import {
 import { fundingInputFromWire, fundingInputToWire } from "@arkade-taxi/protocol";
 import {
     Transaction,
-    Intent,
     ArkAddress,
     CSVMultisigTapscript,
     VtxoScript,
     assertAllowedSighashTypes,
-    assertSubmittedArkTxid,
-    combineTapscriptSigs,
-    matchServerCheckpoints,
     verifyTapscriptSignatures,
     type ArkProvider,
     type Identity,
     type ExtendedVirtualCoin,
+    type IndexerProvider,
+    type Outpoint as ArkOutpoint,
 } from "@arkade-os/sdk";
+import { observeSubmission, type SubmissionOutcome } from "@arkade-taxi/client";
 import { base64, hex } from "@scure/base";
 import type { RuntimeConfig } from "../config";
 import { sanitizeOperationalError } from "../errors";
@@ -62,12 +61,7 @@ export interface LockupSubmitter {
     submitPrepared(
         validated: ValidatedLockupSubmission,
         prepared: PreparedLockupSubmission,
-    ): Promise<ValidatedSubmissionResponse>;
-    finalizePrepared(
-        validated: ValidatedLockupSubmission,
-        prepared: PreparedLockupSubmission,
-        response: ValidatedSubmissionResponse,
-    ): Promise<void>;
+    ): Promise<SubmissionOutcome>;
     submit(validated: ValidatedLockupSubmission): Promise<{ arkTxid: string; outpoint: Outpoint }>;
 }
 
@@ -76,15 +70,9 @@ export interface PreparedLockupSubmission {
     ownerCheckpoints: string[];
 }
 
-export interface ValidatedSubmissionResponse {
-    arkTxid: string;
-    finalArkTx: string;
-    signedCheckpointTxs: string[];
-}
-
 export class SubmissionAttemptError extends Error {
     constructor(
-        readonly stage: "prepare" | "submit" | "finalize",
+        readonly stage: "prepare" | "submit",
         readonly arkTxid: string | undefined,
         cause: unknown,
         readonly permanentCode?: string,
@@ -98,6 +86,32 @@ export class SubmissionAttemptError extends Error {
         this.name = "SubmissionAttemptError";
     }
 }
+
+/**
+ * An observed outcome that is not `finalized`; each retries without pausing admission. A
+ * `conflict` here touches an operator input, which the reconciler reads for its pause.
+ */
+export class SubmissionOutcomeError extends SubmissionAttemptError {
+    constructor(readonly outcome: Exclude<SubmissionOutcome, "finalized">) {
+        super("submit", undefined, new Error(`lockup submission observed as ${outcome}`));
+        this.name = "SubmissionOutcomeError";
+    }
+}
+
+/** The sender moved a coin it signed over, so only this advance ends; pausing would hand
+ * every quote-taker a kill switch. */
+export class SenderInputSpentError extends SubmissionAttemptError {
+    constructor() {
+        super("submit", undefined, new Error("a sender input was spent by another transaction"));
+        this.name = "SenderInputSpentError";
+    }
+}
+
+const OUTCOME_CODES: Record<Exclude<SubmissionOutcome, "finalized">, string | undefined> = {
+    absent: undefined,
+    pending: "lockup_submission_pending_unfinalized",
+    conflict: "lockup_submission_input_conflict",
+};
 
 class PermanentPreparationError extends SubmissionAttemptError {
     constructor(cause: unknown) {
@@ -211,24 +225,6 @@ const exactSignature = (
     const actual = signaturesFor(after, index, key);
     if (!isDeepStrictEqual(actual, expected))
         throw new LockupShapeError(`${label} signature was not preserved byte for byte`);
-};
-
-const verifyExactParties = (
-    tx: Transaction,
-    index: number,
-    first: Uint8Array,
-    second: Uint8Array,
-    label: string,
-): void => {
-    const signatures = tx.getInput(index).tapScriptSig;
-    if (
-        !signatures ||
-        signatures.length !== 2 ||
-        signaturesFor(tx, index, first).length !== 1 ||
-        signaturesFor(tx, index, second).length !== 1
-    )
-        throw new LockupShapeError(`${label} signatures have unexpected owners`);
-    verifySignatures(tx, index, [first, second], label);
 };
 
 function assertPersistedFacts(advance: Advance, envelope: LockupEnvelope): void {
@@ -473,13 +469,21 @@ function assertSponsoredPaymentOutput(
         throw new LockupShapeError("persisted payment output mismatch");
 }
 
-type SubmissionProvider = Pick<ArkProvider, "submitTx" | "finalizeTx"> &
-    Partial<Pick<ArkProvider, "getPendingTxs">>;
+type SubmissionProvider = Pick<ArkProvider, "submitTx">;
+
+/** The coins the graph spends: Ark input i spends checkpoint i, which spends the coin. */
+const graphInputs = (validated: ValidatedLockupSubmission): ArkOutpoint[] =>
+    validated.unsignedCheckpoints.map((checkpoint, index) => {
+        const input = checkpoint.getInput(0);
+        if (!input?.txid || input.index === undefined)
+            throw new LockupShapeError(`checkpoint ${index} does not spend exactly one outpoint`);
+        return { txid: hex.encode(input.txid), vout: input.index };
+    });
 
 export function createLockupSubmitter(deps: {
     identity: Identity;
     provider: SubmissionProvider;
-    serverPubkey: Uint8Array;
+    indexer: Pick<IndexerProvider, "getVtxos">;
 }): Omit<LockupSubmitter, "validate"> {
     const readPrepared = (
         validated: ValidatedLockupSubmission,
@@ -513,103 +517,6 @@ export function createLockupSubmitter(deps: {
             throw new LockupShapeError("prepared checkpoint count mismatch");
         verifyOwnerCheckpoints(validated, ownerCheckpoints);
         return { ownerArk, ownerCheckpoints };
-    };
-
-    const validateResponse = (
-        validated: ValidatedLockupSubmission,
-        prepared: PreparedLockupSubmission,
-        response: ValidatedSubmissionResponse,
-    ): string[] => {
-        const { ownerArk, ownerCheckpoints } = readPrepared(validated, prepared);
-        if (
-            !response ||
-            typeof response.arkTxid !== "string" ||
-            typeof response.finalArkTx !== "string" ||
-            !Array.isArray(response.signedCheckpointTxs) ||
-            response.signedCheckpointTxs.some((checkpoint) => typeof checkpoint !== "string")
-        )
-            throw new LockupShapeError("submitTx returned a malformed response");
-        assertSubmittedArkTxid(response, ownerArk, "submitTx");
-        const finalArk = Transaction.fromPSBT(decodeBase64(response.finalArkTx));
-        assertCanonical(finalArk, "server Arkade transaction");
-        if (!sameBytes(unsignedCopy(finalArk).toPSBT(), unsignedCopy(ownerArk).toPSBT()))
-            throw new LockupShapeError("server changed the Arkade transaction");
-        for (const index of validated.senderInputIndexes) {
-            exactSignature(ownerArk, finalArk, index, validated.senderKey, `sender input ${index}`);
-            verifyExactParties(
-                finalArk,
-                index,
-                validated.senderKey,
-                deps.serverPubkey,
-                `Arkade input ${index}`,
-            );
-        }
-        for (const index of validated.operatorInputIndexes) {
-            exactSignature(
-                ownerArk,
-                finalArk,
-                index,
-                validated.operatorSignerKey,
-                `operator input ${index}`,
-            );
-            verifyExactParties(
-                finalArk,
-                index,
-                validated.operatorSignerKey,
-                deps.serverPubkey,
-                `Arkade input ${index}`,
-            );
-        }
-        const matched = new Map(
-            matchServerCheckpoints(
-                response.signedCheckpointTxs,
-                validated.unsignedCheckpoints,
-                "submitTx",
-            ).map(({ server, local }) => [local.id, server]),
-        );
-        return validated.unsignedCheckpoints.map((local, index) => {
-            const server = matched.get(local.id);
-            if (!server) throw new LockupShapeError(`missing server checkpoint ${local.id}`);
-            if (
-                !sameBytes(
-                    canonicalCheckpointPsbt(unsignedCopy(server)),
-                    canonicalCheckpointPsbt(local),
-                )
-            )
-                throw new LockupShapeError(
-                    `server checkpoint ${index} changed unsigned fields or metadata`,
-                );
-            assertCanonical(server, `server checkpoint ${index}`);
-            verifyOnlyOwner(server, 0, deps.serverPubkey, `server checkpoint ${index}`);
-            const owner = ownerCheckpoints[index];
-            if (!owner) throw new LockupShapeError(`missing owner checkpoint ${local.id}`);
-            const ownerKey = validated.senderInputIndexes.includes(index)
-                ? validated.senderKey
-                : validated.operatorSignerKey;
-            const serverSignatures = structuredClone(server.getInput(0).tapScriptSig);
-            combineTapscriptSigs(owner, server);
-            if (
-                !isDeepStrictEqual(
-                    server.getInput(0).tapScriptSig?.slice(0, serverSignatures?.length),
-                    serverSignatures,
-                )
-            )
-                throw new LockupShapeError(
-                    `server checkpoint ${index} signature was not preserved`,
-                );
-            if (
-                !sameBytes(
-                    canonicalCheckpointPsbt(unsignedCopy(server)),
-                    canonicalCheckpointPsbt(local),
-                )
-            )
-                throw new LockupShapeError(
-                    `final checkpoint ${index} changed unsigned fields or metadata`,
-                );
-            assertCanonical(server, `final checkpoint ${index}`);
-            verifyExactParties(server, 0, deps.serverPubkey, ownerKey, `final checkpoint ${index}`);
-            return base64.encode(server.toPSBT());
-        });
     };
 
     const adapter: Omit<LockupSubmitter, "validate"> = {
@@ -676,10 +583,8 @@ export function createLockupSubmitter(deps: {
         },
 
         async submitPrepared(validated, prepared) {
-            let response: Awaited<ReturnType<ArkProvider["submitTx"]>>;
-            let ownerArk: Transaction;
             try {
-                ownerArk = readPrepared(validated, prepared).ownerArk;
+                readPrepared(validated, prepared);
             } catch (cause) {
                 throw new SubmissionAttemptError(
                     "submit",
@@ -688,128 +593,45 @@ export function createLockupSubmitter(deps: {
                     "lockup_submission_invalid_prepared_artifact",
                 );
             }
+            const expected = validated.outpoint.txid.toLowerCase();
             try {
-                response = await deps.provider.submitTx(
+                const reply = await deps.provider.submitTx(
                     prepared.arkTx,
-                    validated.unsignedCheckpoints.map((checkpoint) =>
-                        base64.encode(checkpoint.toPSBT()),
-                    ),
+                    prepared.ownerCheckpoints,
                 );
-            } catch (cause) {
-                if (!deps.provider.getPendingTxs)
-                    throw new SubmissionAttemptError("submit", undefined, cause);
-                const message = { type: "get-pending-tx", expire_at: 0 } as const;
-                let signedProof: Transaction;
-                try {
-                    const proof = Intent.create(
-                        message,
-                        validated.operatorInputIndexes.map((index) =>
-                            validated.unsignedCheckpoints[index]!.getInput(0),
-                        ),
-                        [],
-                    );
-                    const indexes = Array.from({ length: proof.inputsLength }, (_, index) => index);
-                    signedProof = signedTransaction(
-                        await deps.identity.sign(Transaction.fromPSBT(proof.toPSBT()), indexes),
-                        "pending lookup proof",
-                    );
-                    assertAllowedSighashTypes(signedProof, [INTENT_SIGHASH_ALL]);
-                    if (!sameBytes(unsignedCopy(signedProof).toPSBT(), proof.toPSBT()))
-                        throw new LockupShapeError("pending lookup signer changed the proof");
-                    for (const index of indexes) {
-                        const signatures = signedProof.getInput(index).tapScriptSig;
-                        if (
-                            signatures?.length !== 1 ||
-                            signaturesFor(signedProof, index, validated.operatorSignerKey)
-                                .length !== 1 ||
-                            signatures[0]![1].length !== 65 ||
-                            signatures[0]![1][64] !== INTENT_SIGHASH_ALL
-                        )
-                            throw new LockupShapeError(
-                                "pending lookup proof has unexpected signatures",
-                            );
-                        verifyTapscriptSignatures(
-                            signedProof,
-                            index,
-                            [hex.encode(validated.operatorSignerKey)],
-                            [],
-                            [INTENT_SIGHASH_ALL],
-                        );
-                    }
-                } catch (proofError) {
-                    throw new SubmissionAttemptError(
-                        "submit",
-                        undefined,
-                        proofError,
-                        "lockup_submission_invalid_pending_proof",
-                    );
-                }
-                try {
-                    const pending = await deps.provider.getPendingTxs({
-                        message,
-                        proof: base64.encode(signedProof.toPSBT()),
-                    });
-                    const matches = pending.filter((item) => item?.arkTxid === ownerArk.id);
-                    if (matches.length !== 1)
-                        throw new Error(
-                            "pending lookup did not identify one exact prepared transaction",
-                        );
-                    response = matches[0]!;
-                } catch (lookupError) {
-                    throw new SubmissionAttemptError(
-                        "submit",
-                        undefined,
-                        new AggregateError(
-                            [cause, lookupError],
-                            "pending submission lookup failed",
-                        ),
-                    );
-                }
+                if (reply?.arkTxid?.toLowerCase() === expected) return "finalized";
+            } catch {
+                // No error decides anything; the ledger does.
             }
+            const observe = (inputs: ArkOutpoint[]) =>
+                observeSubmission(deps.indexer, {
+                    txid: expected,
+                    vout: validated.outpoint.vout,
+                    inputs,
+                });
+            let outcome: SubmissionOutcome;
+            let senderSpent = false;
             try {
-                assertSubmittedArkTxid(response, ownerArk, "submitTx");
-                const persisted = {
-                    arkTxid: response.arkTxid,
-                    finalArkTx: response.finalArkTx,
-                    signedCheckpointTxs: [...response.signedCheckpointTxs],
-                };
-                validateResponse(validated, prepared, persisted);
-                return persisted;
+                const inputs = graphInputs(validated);
+                outcome = await observe(inputs);
+                // Operator inputs intact means the conflicting input is the sender's.
+                senderSpent =
+                    outcome === "conflict" &&
+                    (await observe(
+                        validated.operatorInputIndexes.map((index) => inputs[index]!),
+                    )) === "absent";
             } catch (cause) {
-                if (cause instanceof SubmissionAttemptError) throw cause;
-                throw new SubmissionAttemptError(
-                    "submit",
-                    undefined,
-                    cause,
-                    "lockup_submission_invalid_provider_response",
-                );
+                throw new SubmissionAttemptError("submit", undefined, cause);
             }
-        },
-
-        async finalizePrepared(validated, prepared, response) {
-            let finalCheckpoints: string[];
-            try {
-                finalCheckpoints = validateResponse(validated, prepared, response);
-            } catch (cause) {
-                throw new SubmissionAttemptError(
-                    "finalize",
-                    response.arkTxid,
-                    cause,
-                    "lockup_submission_invalid_persisted_artifact",
-                );
-            }
-            try {
-                await deps.provider.finalizeTx(response.arkTxid, finalCheckpoints);
-            } catch (cause) {
-                throw new SubmissionAttemptError("finalize", response.arkTxid, cause);
-            }
+            if (senderSpent) throw new SenderInputSpentError();
+            return outcome;
         },
 
         async submit(validated) {
             const prepared = await adapter.prepare(validated);
-            const response = await adapter.submitPrepared(validated, prepared);
-            await adapter.finalizePrepared(validated, prepared, response);
-            return { arkTxid: response.arkTxid, outpoint: validated.outpoint };
+            const outcome = await adapter.submitPrepared(validated, prepared);
+            if (outcome !== "finalized") throw new SubmissionOutcomeError(outcome);
+            return { arkTxid: validated.outpoint.txid, outpoint: validated.outpoint };
         },
     };
     return adapter;
@@ -828,10 +650,10 @@ type SubmissionStore = Pick<
     | "claimSubmissionLease"
     | "renewSubmissionLease"
     | "recordPreparedSubmission"
-    | "recordSubmissionResponse"
     | "recordSubmissionFinalized"
     | "recordSubmissionAttemptFailure"
     | "recordPermanentSubmissionFailure"
+    | "cancelSubmission"
 >;
 
 class SubmissionLeaseLostError extends Error {}
@@ -875,7 +697,7 @@ export function createSubmissionResumer(deps: {
         if (!advance) return false;
         try {
             const runLeased = async <T>(
-                phase: "claimed" | "prepared" | "responded",
+                phase: "claimed" | "prepared",
                 work: () => Promise<T>,
             ): Promise<T> => {
                 let lost = false;
@@ -953,48 +775,15 @@ export function createSubmissionResumer(deps: {
                     arkTx: advance.preparedArkTx,
                     ownerCheckpoints: advance.preparedCheckpoints,
                 };
-                const response = await runLeased("prepared", () =>
+                const outcome = await runLeased("prepared", () =>
                     deps.submitter.submitPrepared(validated, prepared),
                 );
-                if (
-                    !deps.advances.recordSubmissionResponse(
-                        id,
-                        deps.workerId,
-                        leaseToken,
-                        response.arkTxid,
-                        response.finalArkTx,
-                        response.signedCheckpointTxs,
-                        deps.now(),
-                    )
-                )
-                    return false;
-                advance = deps.advances.get(id)!;
-            }
-            if (advance.submissionPhase === "responded") {
-                if (
-                    !advance.preparedArkTx ||
-                    !advance.preparedCheckpoints ||
-                    !advance.arkTxid ||
-                    !advance.serverFinalArkTx ||
-                    !advance.serverCheckpoints
-                )
-                    throw new LockupShapeError("responded submission artifacts are missing");
-                const prepared = {
-                    arkTx: advance.preparedArkTx,
-                    ownerCheckpoints: advance.preparedCheckpoints,
-                };
-                const response = {
-                    arkTxid: advance.arkTxid,
-                    finalArkTx: advance.serverFinalArkTx,
-                    signedCheckpointTxs: advance.serverCheckpoints,
-                };
-                await runLeased("responded", () =>
-                    deps.submitter.finalizePrepared(validated, prepared, response),
-                );
+                if (outcome !== "finalized") throw new SubmissionOutcomeError(outcome);
                 return deps.advances.recordSubmissionFinalized(
                     id,
                     deps.workerId,
                     leaseToken,
+                    validated.outpoint.txid,
                     deps.now(),
                 );
             }
@@ -1002,6 +791,17 @@ export function createSubmissionResumer(deps: {
         } catch (cause) {
             if (stopped || cause instanceof SubmissionLeaseLostError) return false;
             const at = deps.now();
+            if (cause instanceof SenderInputSpentError) {
+                deps.advances.cancelSubmission(
+                    id,
+                    deps.workerId,
+                    leaseToken,
+                    "lockup_sender_input_spent",
+                    sanitizeOperationalError(cause, "sender input spent"),
+                    at,
+                );
+                return false;
+            }
             const phase = advance.submissionPhase ?? "claimed";
             const permanentCode =
                 cause instanceof SubmissionAttemptError
@@ -1029,7 +829,11 @@ export function createSubmissionResumer(deps: {
                 id,
                 deps.workerId,
                 leaseToken,
-                `lockup_submission_${phase}_ambiguous`,
+                // An observed outcome names itself, so a residual only arkd can cause is
+                // distinguishable from an ordinary ambiguous attempt.
+                (cause instanceof SubmissionOutcomeError
+                    ? OUTCOME_CODES[cause.outcome]
+                    : undefined) ?? `lockup_submission_${phase}_ambiguous`,
                 sanitizeOperationalError(cause, "submission attempt failed"),
                 at,
                 at + delay,
@@ -1093,9 +897,10 @@ export function productionLockupSubmitter(
     config: RuntimeConfig,
     identity: Identity,
     provider: SubmissionProvider,
+    indexer: Pick<IndexerProvider, "getVtxos">,
 ): LockupSubmitter {
     return {
         validate: (advance, encoded) => validateLockupSubmission(advance, encoded, config),
-        ...createLockupSubmitter({ identity, provider, serverPubkey: config.serverPubkey }),
+        ...createLockupSubmitter({ identity, provider, indexer }),
     };
 }

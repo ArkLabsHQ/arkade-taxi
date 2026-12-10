@@ -102,6 +102,7 @@ async function runServe(): Promise<void> {
         config,
         SingleKey.fromPrivateKey(config.operatorPrivkey),
         runtime.providers.arkProvider,
+        runtime.providers.indexerProvider,
     );
     const submission = createSubmissionResumer({
         advances,

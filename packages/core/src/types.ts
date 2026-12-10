@@ -41,12 +41,10 @@ export interface FundingSnapshot {
 export interface SubmissionState {
     submissionKey?: string;
     signedEnvelopeDigest?: string;
-    submissionPhase?: "claimed" | "prepared" | "responded" | "finalized" | "failed";
+    submissionPhase?: "claimed" | "prepared" | "finalized" | "failed";
     signedLockupEnvelope?: string;
     preparedArkTx?: string;
     preparedCheckpoints?: string[];
-    serverFinalArkTx?: string;
-    serverCheckpoints?: string[];
     submissionLeaseOwner?: string;
     submissionLeaseToken?: string;
     submissionLeaseUntil?: number;

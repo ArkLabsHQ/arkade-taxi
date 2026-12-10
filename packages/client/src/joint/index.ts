@@ -34,7 +34,9 @@ export {
 } from "./fillSigning";
 export {
     createOperatorSubmitter,
+    observeSubmission,
     submitToOperator,
     type GraphSubmitter,
+    type SubmissionOutcome,
     type SubmittedGraph,
 } from "./operatorSubmit";

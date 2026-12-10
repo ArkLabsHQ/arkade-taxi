@@ -68,25 +68,36 @@ terminal state.
 
 `locking` is durable submission intent. It never returns to `quoted`: a crash or
 provider timeout can hide a transaction that already exists. Its internal
-submission phase advances from `claimed` to `prepared`, `responded`, then
-`finalized`. Each phase stores the exact signed envelope or provider payload
-before the next network effect. A leased background worker resumes only that
-persisted graph; an ambiguous submit or finalize retries the identical payload
-after bounded exponential backoff. A token-bound heartbeat renews ownership
-during slow signing, submission and finalization; losing the token prevents the
-worker from starting another effect or persisting its stale result.
+submission phase advances from `claimed` to `prepared`, then `finalized`. Each
+phase stores the exact signed envelope before the single network effect: the
+lockup sends its owner-signed checkpoints, so arkd finalizes inside `submitTx`
+or persists nothing at all.
+
+A leased background worker resumes only that persisted graph. It never inspects
+an error to decide what happened. When a reply does not name the expected txid,
+the worker reads the ledger instead: the expected output means final, unspent
+inputs mean arkd holds nothing and the identical payload is safe to resend, and
+an input spent by another transaction is a conflict that can never confirm.
+Inputs spent by our own txid with no output yet are projection lag, which clears
+on the next attempt. A conflict whose operator inputs are all unspent was caused
+by the sender moving its own coin, so that one advance expires and releases its
+reservations without pausing admission. Every other outcome but `finalized`
+retries the identical payload after bounded exponential backoff under its own
+failure code. A token-bound heartbeat renews ownership during slow signing
+and submission; losing the token prevents the worker from starting another
+effect or persisting its stale result.
 
 The signed envelope is decoded strictly, rejects duplicate JSON keys, and is
 re-encoded with recursively sorted keys. Its digest covers exactly those
 canonical persisted bytes, so transport whitespace or valid outer-base64
-padding differences cannot strand a claim. A deterministic graph/signature or
-provider-response validation failure changes the internal phase to `failed`,
-pauses admission, and requires operator action instead of retrying. All local
-prepare failures, including a signer rejection or a malformed, mutating,
-non-DEFAULT, or invalid signer result, are permanent because the SDK identity
-contract exposes no distinct transient signer-infrastructure error. After a
-thrown submit, authenticated pending-transaction readback can recover the exact
-signed graph when the upstream effect succeeded but its response was lost.
+padding differences cannot strand a claim. A deterministic graph/signature
+validation failure changes the internal phase to `failed` and pauses admission
+instead of retrying. All local prepare failures,
+including a signer rejection or a malformed, mutating, non-DEFAULT, or invalid
+signer result, are permanent because the SDK identity contract exposes no
+distinct transient signer-infrastructure error. A lost reply needs no readback:
+the output at the expected outpoint is the only proof of finality, and arkd
+writes it only once the transaction is final.
 Readback is restricted to proved operator input ownership and passes the same
 strict graph validation. Exact retries and finalization remain a live
 deployment E2E requirement.

@@ -6,6 +6,8 @@ import {
     decodeTapscript,
     matchServerCheckpoints,
     type ArkProvider,
+    type IndexerProvider,
+    type VirtualCoin,
 } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import {
@@ -125,6 +127,44 @@ export async function submitToOperator(
             base64.encode(checkpoints.get(cp.id)!.toPSBT()),
         ),
     };
+}
+
+/** What the ledger says about a submitted graph. Only `finalized` and `conflict` are terminal. */
+export type SubmissionOutcome = "finalized" | "absent" | "pending" | "conflict";
+
+const point = (o: { txid: string; vout: number }) => `${o.txid.toLowerCase()}:${o.vout}`;
+
+/**
+ * Decides a submission's outcome from the ledger alone, never from an error.
+ *
+ * `pending` is projection lag or a two-step submission of our exact graph; both clear by
+ * observing again, so a caller backs off rather than branching.
+ */
+export async function observeSubmission(
+    indexer: Pick<IndexerProvider, "getVtxos">,
+    graph: { txid: string; vout: number; inputs: readonly { txid: string; vout: number }[] },
+): Promise<SubmissionOutcome> {
+    const expected = point(graph);
+    const made = await indexer.getVtxos({
+        outpoints: [{ txid: graph.txid, vout: graph.vout }],
+    });
+    if (made.vtxos.some((coin) => point(coin) === expected)) return "finalized";
+    const { vtxos } = await indexer.getVtxos({
+        outpoints: graph.inputs.map(({ txid, vout }) => ({ txid, vout })),
+    });
+    const byPoint = new Map(vtxos.map((coin) => [point(coin), coin]));
+    const coins = graph.inputs.map((input) => {
+        const coin = byPoint.get(point(input));
+        if (!coin) throw new Error(`submission input ${point(input)} is not indexed`);
+        return coin;
+    });
+    const gone = coins.filter(
+        (coin) => coin.isSpent || coin.isUnrolled || coin.isSwept || coin.settledBy,
+    );
+    if (gone.length === 0) return "absent";
+    const txid = graph.txid.toLowerCase();
+    const ours = (coin: VirtualCoin) => coin.arkTxId?.toLowerCase() === txid;
+    return gone.every(ours) ? "pending" : "conflict";
 }
 
 /** arkd's `submitTx` then `finalizeTx`, refusing a response it cannot verify before finalizing. */

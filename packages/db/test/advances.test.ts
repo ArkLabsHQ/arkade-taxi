@@ -245,38 +245,27 @@ describe("round-trip fidelity", () => {
         });
     });
 
-    it("re-arms a failed submission that reached arkd to its last durable phase", () => {
+    it("re-arms a failed submission that reached arkd as prepared", () => {
         const failed = {
             state: "locking" as const,
             submissionPhase: "failed" as const,
             preparedArkTx: "operator-signed-ark",
             preparedCheckpoints: ["checkpoint"],
-            failureCode: "lockup_submission_invalid_provider_response",
-            failureDetail: "server checkpoint 0 changed unsigned fields or metadata",
+            failureCode: "lockup_submission_pending_unfinalized",
+            failureDetail: "lockup submission observed as pending",
         };
         repo.insert(advance({ ...failed, id: "sent" }));
-        repo.insert(
-            advance({
-                ...failed,
-                id: "answered",
-                serverFinalArkTx: "server-ark",
-                serverCheckpoints: ["server-checkpoint"],
-                arkTxid: "aa".repeat(32),
-            }),
-        );
+        repo.insert(advance({ ...failed, id: "answered", arkTxid: "aa".repeat(32) }));
 
         expect(repo.expediteSubmission("sent", 100)).toBe("expedited");
         expect(repo.expediteSubmission("answered", 100)).toBe("expedited");
-        expect(repo.get("sent")).toMatchObject({
-            submissionPhase: "prepared",
-            preparedArkTx: "operator-signed-ark",
-            preparedCheckpoints: ["checkpoint"],
-            submissionNextAttemptAt: 100,
-        });
-        expect(repo.get("answered")).toMatchObject({
-            submissionPhase: "responded",
-            serverFinalArkTx: "server-ark",
-        });
+        for (const id of ["sent", "answered"])
+            expect(repo.get(id)).toMatchObject({
+                submissionPhase: "prepared",
+                preparedArkTx: "operator-signed-ark",
+                preparedCheckpoints: ["checkpoint"],
+                submissionNextAttemptAt: 100,
+            });
     });
 
     it("refuses submission retry for live leases, quarantine, terminal, and unknown rows", () => {
@@ -394,24 +383,13 @@ describe("round-trip fidelity", () => {
             ),
         ).toBe(true);
         expect(
-            other.recordSubmissionResponse(
-                "adv-1",
-                "worker-b",
-                "token-b",
-                "aa".repeat(32),
-                "server-final-ark",
-                ["server-checkpoint-1", "server-checkpoint-2"],
-                113,
-            ),
+            other.recordSubmissionFinalized("adv-1", "worker-b", "token-b", "aa".repeat(32), 124),
         ).toBe(true);
-        expect(other.recordSubmissionFinalized("adv-1", "worker-b", "token-b", 124)).toBe(true);
         expect(repo.get("adv-1")).toMatchObject({
             submissionPhase: "finalized",
             preparedArkTx: "operator-signed-ark",
             preparedCheckpoints: ["owner-checkpoint-1", "owner-checkpoint-2"],
             arkTxid: "aa".repeat(32),
-            serverFinalArkTx: "server-final-ark",
-            serverCheckpoints: ["server-checkpoint-1", "server-checkpoint-2"],
             finalizedAt: 124,
         });
         expect(repo.get("adv-1")?.submissionLeaseOwner).toBeUndefined();
@@ -447,6 +425,48 @@ describe("round-trip fidelity", () => {
         });
         expect(repo.claimSubmissionLease("adv-1", "worker-b", "token-b", 129, 139)).toBeUndefined();
         expect(repo.claimSubmissionLease("adv-1", "worker-b", "token-b", 130, 140)).toBeDefined();
+    });
+
+    it("cancels a leased submission and releases its reservations without pausing", () => {
+        repo.insert(
+            advance({
+                state: "locking",
+                submissionPhase: "prepared",
+                preparedArkTx: "operator-signed-ark",
+                preparedCheckpoints: ["checkpoint"],
+            }),
+        );
+        db.prepare(
+            "INSERT INTO operator_input_reservations (outpoint_txid, outpoint_vout, advance_id, created_at) VALUES (?, 0, 'adv-1', 1)",
+        ).run("aa".repeat(32));
+        const policy = new PolicyRepository(db);
+        policy.update({ paused: false }, "test");
+        const reserved = () =>
+            db.prepare("SELECT count(*) AS n FROM operator_input_reservations").pluck().get();
+        expect(repo.claimSubmissionLease("adv-1", "worker-a", "token-a", 100, 110)).toBeDefined();
+
+        expect(repo.cancelSubmission("adv-1", "worker-b", "token-b", "code", "detail", 101)).toBe(
+            false,
+        );
+        expect(reserved()).toBe(1);
+        expect(
+            repo.cancelSubmission(
+                "adv-1",
+                "worker-a",
+                "token-a",
+                "lockup_sender_input_spent",
+                "d",
+                101,
+            ),
+        ).toBe(true);
+        expect(repo.get("adv-1")).toMatchObject({
+            state: "expired",
+            submissionPhase: "failed",
+            failureCode: "lockup_sender_input_spent",
+        });
+        expect(repo.get("adv-1")?.submissionLeaseOwner).toBeUndefined();
+        expect(reserved()).toBe(0);
+        expect(policy.get().paused).toBe(false);
     });
 
     it("persists all submission and recovery fields across repository recreation", () => {

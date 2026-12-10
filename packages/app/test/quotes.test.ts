@@ -1426,14 +1426,14 @@ describe("getTransfer", () => {
             ...advances.get(id)!,
             state: "locking",
             submissionPhase: "failed",
-            failureCode: "lockup_submission_invalid_provider_response",
-            failureDetail: "server changed checkpoint metadata",
+            failureCode: "lockup_submission_invalid_prepared_artifact",
+            failureDetail: "prepared artifact changed checkpoint metadata",
         });
 
         expect(getTransfer(deps(), id)).toMatchObject({
             submissionPhase: "failed",
-            failureCode: "lockup_submission_invalid_provider_response",
-            failureDetail: "server changed checkpoint metadata",
+            failureCode: "lockup_submission_invalid_prepared_artifact",
+            failureDetail: "prepared artifact changed checkpoint metadata",
         });
     });
 

@@ -10,7 +10,8 @@ import {
     type ArkProvider,
 } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
-import { createOperatorSubmitter } from "../../src/joint/operatorSubmit";
+import type { GetVtxosOptions, VirtualCoin } from "@arkade-os/sdk";
+import { createOperatorSubmitter, observeSubmission } from "../../src/joint/operatorSubmit";
 
 const seeds = [1, 2, 3].map((n) => new Uint8Array(32).fill(n));
 const identities = seeds.map((seed) => SingleKey.fromPrivateKey(seed));
@@ -288,5 +289,69 @@ describe("direct Ark fill submission", () => {
         await expect(csv.outcome).rejects.toThrow(/no canonical multisig spend leaf/);
         expect(csv.submitTx).not.toHaveBeenCalled();
         expect(csv.finalizeTx).not.toHaveBeenCalled();
+    });
+});
+
+describe("submission observation", () => {
+    const graph = {
+        txid: "ab".repeat(32),
+        vout: 1,
+        inputs: [
+            { txid: "0a".repeat(32), vout: 0 },
+            { txid: "0b".repeat(32), vout: 2 },
+        ],
+    };
+    const at = (o: { txid: string; vout: number }, facts: Partial<VirtualCoin> = {}): VirtualCoin =>
+        ({ txid: o.txid, vout: o.vout, isUnrolled: false, ...facts }) as VirtualCoin;
+
+    const indexerOf = (coins: VirtualCoin[]) => {
+        const byPoint = new Map(coins.map((coin) => [`${coin.txid}:${coin.vout}`, coin]));
+        const getVtxos = vi.fn(async (opts?: GetVtxosOptions) => ({
+            vtxos: (opts?.outpoints ?? [])
+                .map((o) => byPoint.get(`${o.txid}:${o.vout}`))
+                .filter((coin): coin is VirtualCoin => coin !== undefined),
+        }));
+        return { indexer: { getVtxos }, getVtxos };
+    };
+
+    it("reads an indexed output as finalized without looking at the inputs", async () => {
+        const { indexer, getVtxos } = indexerOf([at(graph)]);
+        await expect(observeSubmission(indexer, graph)).resolves.toBe("finalized");
+        expect(getVtxos).toHaveBeenCalledOnce();
+    });
+
+    it("reads unspent inputs and no output as absent", async () => {
+        const { indexer } = indexerOf(graph.inputs.map((input) => at(input)));
+        await expect(observeSubmission(indexer, graph)).resolves.toBe("absent");
+    });
+
+    it("reads inputs spent by the expected txid as pending", async () => {
+        const { indexer } = indexerOf(
+            graph.inputs.map((input) =>
+                at(input, { isSpent: true, arkTxId: graph.txid.toUpperCase() }),
+            ),
+        );
+        await expect(observeSubmission(indexer, graph)).resolves.toBe("pending");
+    });
+
+    it("reads an input spent by another txid as a conflict", async () => {
+        const { indexer } = indexerOf([
+            at(graph.inputs[0]!, { isSpent: true, arkTxId: graph.txid }),
+            at(graph.inputs[1]!, { isSpent: true, arkTxId: "cd".repeat(32) }),
+        ]);
+        await expect(observeSubmission(indexer, graph)).resolves.toBe("conflict");
+    });
+
+    it("reads an input settled by a commitment with no arkTxId as a conflict", async () => {
+        const { indexer } = indexerOf([
+            at(graph.inputs[0]!, { isSpent: true, arkTxId: graph.txid }),
+            at(graph.inputs[1]!, { settledBy: "ef".repeat(32) }),
+        ]);
+        await expect(observeSubmission(indexer, graph)).resolves.toBe("conflict");
+    });
+
+    it("throws when an input is not indexed", async () => {
+        const { indexer } = indexerOf([at(graph.inputs[0]!)]);
+        await expect(observeSubmission(indexer, graph)).rejects.toThrow(/is not indexed/);
     });
 });
