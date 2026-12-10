@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
-import { AdvanceRepository, CustodyRepository, openDatabase } from "../src/index";
+import { AdvanceRepository, CustodyRepository } from "../src/index";
+import { openDatabase } from "../src/store";
 
 const DEADLINE = 1_757_000_000n + 8_640_000n;
 

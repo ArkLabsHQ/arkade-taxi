@@ -4,7 +4,9 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { MIGRATIONS, migrate, openDatabase, PolicyRepository } from "../src/index";
+import { MIGRATIONS, PolicyRepository } from "../src/index";
+import { migrate } from "../src/migrate";
+import { openDatabase } from "../src/store";
 import { PRE_RUNNER_SCHEMA } from "./preRunnerSchema";
 
 const dir = mkdtempSync(join(tmpdir(), "taxi-database-durability-"));
@@ -118,14 +120,14 @@ describe("openDatabase durability", () => {
 
     it("recovers committed rows after immediate child exit and discards rolled-back and unfinished writes", () => {
         const path = join(dir, "abrupt.sqlite");
-        const moduleUrl = new URL("../dist/index.js", import.meta.url).href;
+        const moduleUrl = new URL("../dist/testing.js", import.meta.url).href;
         const child = spawnSync(
             process.execPath,
             [
                 "--input-type=module",
                 "--eval",
-                `import { openDatabase } from ${JSON.stringify(moduleUrl)};
-const db = openDatabase(process.argv[1]);
+                `import { openTestStore } from ${JSON.stringify(moduleUrl)};
+const { db } = openTestStore(process.argv[1]);
 if (db.pragma("journal_mode", { simple: true }) !== "wal") process.exit(11);
 if (Number(db.pragma("synchronous", { simple: true })) !== 2) process.exit(12);
 db.exec("CREATE TABLE durable_rows (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL)");

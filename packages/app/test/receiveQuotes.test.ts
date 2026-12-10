@@ -1,12 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ArkAddress } from "@arkade-os/sdk";
 import {
-    AdvanceRepository,
-    openDatabase,
-    PolicyRepository,
-    ReceiveQuoteRepository,
-    ReservationRepository,
-    type Database,
+    openStore,
+    type PolicyRepository,
+    type ReceiveQuoteRepository,
+    type Store,
 } from "@arkade-taxi/db";
 import { DustCovenantScript, payoutPkScript } from "@arkade-taxi/covenant";
 import { assetIdToWire, bytesToHex, fundingInputToWire } from "@arkade-taxi/protocol";
@@ -43,7 +41,7 @@ const body = (over: Record<string, unknown> = {}) => ({
     ...over,
 });
 
-let db: Database;
+let store: Store;
 let policy: PolicyRepository;
 let quotes: ReceiveQuoteRepository;
 let advances: MemoryAdvances;
@@ -82,7 +80,7 @@ const deps = (over: Partial<ReceiveQuoteDeps> = {}): ReceiveQuoteDeps => ({
     },
     policy,
     advances,
-    reservations: new ReservationRepository(db),
+    reservations: store.reservations,
     receiveQuotes: quotes,
     inventory: {
         getSpendableVtxos: async () => [
@@ -99,15 +97,15 @@ const deps = (over: Partial<ReceiveQuoteDeps> = {}): ReceiveQuoteDeps => ({
 });
 
 beforeEach(() => {
-    db = openDatabase(":memory:");
-    policy = new PolicyRepository(db);
+    store = openStore(":memory:");
+    policy = store.policy;
     configure();
-    quotes = new ReceiveQuoteRepository(db);
+    quotes = store.receiveQuotes;
     advances = new MemoryAdvances();
     clock = NOW;
     ids = 0;
 });
-afterEach(() => db.close());
+afterEach(() => store.close());
 
 const sameAssetDeps = (pricing: FarePricing = { kind: "flat", units: 9n }) => {
     configure({
@@ -575,7 +573,7 @@ describe("createReceiveQuote: payer receiver", () => {
         const covenantAddress = new DustCovenantScript({ ...scriptOpts, params: built })
             .address(cfg.addressHrp, cfg.serverPubkey)
             .encode();
-        const repo = new AdvanceRepository(db);
+        const repo = store.advances;
         repo.insert({ ...built, covenantAddress });
         const stored = repo.get(built.id)!;
         const rederived = new DustCovenantScript({ ...scriptOpts, params: stored })

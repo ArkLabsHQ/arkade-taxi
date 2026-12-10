@@ -4,9 +4,9 @@ import {
     ADVANCE_STATES,
     AdvanceRepository,
     ReceiveQuoteRepository,
-    openDatabase,
     totalExposure,
 } from "../src/index";
+import { openDatabase } from "../src/store";
 
 const DEADLINE = 1_757_000_000n + 8_640_000n;
 

@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { Advance } from "@arkade-taxi/core";
-import { AdvanceRepository, PolicyRepository, openDatabase, type Database } from "@arkade-taxi/db";
+import { openStore, type AdvanceRepository, type PolicyRepository } from "@arkade-taxi/db";
 import { createAdminRouter, type SweeperStatus } from "../../src/admin/index";
 import type { AdminDeps } from "../../src/admin/routes";
 import type { OperationalSnapshot } from "../../src/routes";
@@ -57,7 +57,6 @@ export const healthySweeper = (now = Date.now()): SweeperStatus => ({
 });
 
 export interface Harness {
-    db: Database;
     advances: AdvanceRepository;
     policy: PolicyRepository;
     app: Hono;
@@ -82,9 +81,7 @@ export function harness(
         adminOperator?: string;
     } = {},
 ): Harness {
-    const db = openDatabase(":memory:");
-    const advances = new AdvanceRepository(db);
-    const policy = new PolicyRepository(db);
+    const { advances, policy } = openStore(":memory:");
     let sweeper = healthySweeper();
 
     const router = createAdminRouter({
@@ -131,7 +128,6 @@ export function harness(
     };
 
     return {
-        db,
         advances,
         policy,
         app,

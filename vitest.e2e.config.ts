@@ -62,6 +62,9 @@ export default defineConfig({
             "@arkade-taxi/covenant": src("covenant"),
             "@arkade-taxi/core": src("core"),
             "@arkade-taxi/protocol": src("protocol"),
+            "@arkade-taxi/db/testing": fileURLToPath(
+                new URL("./packages/db/src/testing.ts", import.meta.url),
+            ),
             "@arkade-taxi/db": src("db"),
             "@arkade-taxi/client": clientEntry,
             "@arkade-os/swap/protocol": swapProtocolEntry,

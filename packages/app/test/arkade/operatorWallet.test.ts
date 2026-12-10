@@ -1,11 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-    AdvanceRepository,
-    openDatabase,
-    PolicyRepository,
-    ProceedsRepository,
-    type Database,
-} from "@arkade-taxi/db";
+import { AdvanceRepository, PolicyRepository, ProceedsRepository } from "@arkade-taxi/db";
+import { openTestStore, type Database } from "@arkade-taxi/db/testing";
 import { createHash } from "node:crypto";
 import {
     Wallet,
@@ -86,7 +81,7 @@ function setup({
     phaseLogger?: OperatorRuntimeOptions["phaseLogger"];
     heldReader?: OperatorRuntimeOptions["heldOutpoints"];
 } = {}) {
-    const db = openDatabase(":memory:");
+    const { db, sdkExecutor } = openTestStore(":memory:");
     databases.push(db);
     let now = 1000;
     let info = arkInfo();
@@ -203,7 +198,7 @@ function setup({
         ...(reconcileIntervalMs && { reconcileIntervalMs }),
         ...(vtxoReadMaxAgeMs !== undefined && { vtxoReadMaxAgeMs }),
     });
-    const runtime = createOperatorRuntime(cfg, db, {
+    const runtime = createOperatorRuntime(cfg, sdkExecutor, {
         phaseLogger,
         now: () => now,
         providers: {
@@ -858,7 +853,7 @@ describe("persistent operator runtime safety", () => {
     });
 
     it("keeps admission blocked when the real Wallet rejects an intent read failure", async () => {
-        const db = openDatabase(":memory:");
+        const { db, sdkExecutor } = openTestStore(":memory:");
         databases.push(db);
         const info = arkInfo({
             forfeitAddress: new VtxoScript([
@@ -917,7 +912,7 @@ describe("persistent operator runtime safety", () => {
             } as unknown as ContractManager);
             return wallet;
         });
-        const runtime = createOperatorRuntime(resolved, db, {
+        const runtime = createOperatorRuntime(resolved, sdkExecutor, {
             providers,
             heldOutpoints: () => [],
             onchainProvider: {

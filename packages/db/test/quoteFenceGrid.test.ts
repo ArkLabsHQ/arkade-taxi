@@ -3,9 +3,9 @@ import {
     AdvanceRepository,
     PolicyRepository,
     ReservationRepository,
-    openDatabase,
     type ReserveQuoteRequest,
 } from "../src/index";
+import { openDatabase } from "../src/store";
 import { advance, outcome, render, runGrid, setUp, type Cell } from "./quoteFenceGrid";
 
 // Letters are LETTER in quoteFenceGrid.ts. Each rule block (absent | disabled | enabled) holds

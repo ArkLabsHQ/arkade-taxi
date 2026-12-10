@@ -38,13 +38,14 @@ import { ProductionLockupBuilder } from "../src/arkade/lockupBuilder";
 import { decodeLockupEnvelope, encodeLockupEnvelope } from "../src/arkade/psbt";
 import { validatePersistedLockupGraph } from "../src/arkade/submit";
 import {
-    openDatabase,
     AdvanceRepository,
     PolicyRepository,
     ReservationRepository,
     ReservationConflictError,
 } from "@arkade-taxi/db";
+import { openTestStore } from "@arkade-taxi/db/testing";
 
+const openDatabase = (path: string) => openTestStore(path).db;
 const MARGIN = 144;
 const LOCKTIME = BigInt(NOW) + config().covenantDeadlineSeconds;
 const ASSET = { txid: new Uint8Array(32).fill(0xde), groupIndex: 2 };

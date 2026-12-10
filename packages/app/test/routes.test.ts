@@ -5,7 +5,6 @@ import { SSEStreamingApi } from "hono/streaming";
 import { serve } from "@hono/node-server";
 import {
     AdvanceRepository,
-    openDatabase,
     PolicyRepository,
     ReceiveQuoteRepository,
     ReservationRepository,
@@ -13,6 +12,7 @@ import {
     type InsertReceiveQuoteRequest,
     type ReceiveQuote,
 } from "@arkade-taxi/db";
+import { openTestStore } from "@arkade-taxi/db/testing";
 import { assetIdToWire, bytesToHex, PROTOCOL_VERSION } from "@arkade-taxi/protocol";
 import type {
     ErrorResponse,
@@ -67,6 +67,7 @@ import {
 } from "./fixtures";
 import type { Policy } from "@arkade-taxi/core";
 
+const openDatabase = (path: string) => openTestStore(path).db;
 const ASSET = { txid: new Uint8Array(32).fill(0xbe), groupIndex: 1 };
 const STALE_AFTER = 120;
 

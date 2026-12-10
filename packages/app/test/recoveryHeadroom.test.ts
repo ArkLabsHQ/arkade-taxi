@@ -12,7 +12,6 @@ import {
 } from "@arkade-os/sdk";
 import { DustCovenantScript } from "@arkade-taxi/covenant";
 import type { Advance } from "@arkade-taxi/core";
-import type { Database } from "@arkade-taxi/db";
 // Loading these modules eagerly is what lets the mocks below apply; do not make them type-only.
 // eslint-disable-next-line @typescript-eslint/consistent-type-imports
 import { createOperatorRuntime } from "../src/arkade/operatorWallet";
@@ -39,12 +38,12 @@ vi.mock("../src/arkade/operatorWallet", async (original) => {
         ...actual,
         createOperatorRuntime: (
             cfg: Parameters<typeof createOperatorRuntime>[0],
-            db: Database,
+            executor: Parameters<typeof createOperatorRuntime>[1],
             options: Parameters<typeof createOperatorRuntime>[2],
         ) => {
             const h = current.value!;
-            h.db = db;
-            const runtime = actual.createOperatorRuntime(cfg, db, {
+            h.executor = executor;
+            const runtime = actual.createOperatorRuntime(cfg, executor, {
                 ...options,
                 now: () => h.now,
                 providers: h.providers,
@@ -160,7 +159,7 @@ interface Harness {
     }>;
     submissions: number;
     started(): void;
-    db?: Database;
+    executor?: Parameters<typeof createOperatorRuntime>[1];
     runtime?: ReturnType<typeof createOperatorRuntime>;
     deps?: ServerDeps;
     lifecycle?: ReturnType<typeof createServiceLifecycle>;

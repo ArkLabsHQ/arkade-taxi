@@ -11,14 +11,13 @@ import type { Advance, FareSpec } from "@arkade-taxi/core";
 import { DustCovenantScript, type ReceiverFare } from "@arkade-taxi/covenant";
 import {
     AdvanceRepository,
-    openDatabase,
     PolicyRepository,
     ReceiveQuoteRepository,
     ReservationRepository,
     FillRepository,
-    type Database,
     type Fill,
 } from "@arkade-taxi/db";
+import { openTestStore, type Database } from "@arkade-taxi/db/testing";
 import type { RuntimeConfig } from "../src/config";
 import { operatorFundingInput } from "../src/arkade/lockupBuilder";
 import { encodeFillSource, type FillFundingSource } from "../src/arkade/fundingSource";
@@ -89,7 +88,7 @@ export function insertReceiveQuote(opts: {
     operatorCoin?: ExtendedVirtualCoin;
     db?: Database;
 }): InsertedReceiveQuote {
-    const db = opts.db ?? openDatabase(":memory:");
+    const db = opts.db ?? openTestStore(":memory:").db;
     const cfg = config({ vtxoMinAmount: 330n });
     const policies = new PolicyRepository(db);
     const base = basePolicy();

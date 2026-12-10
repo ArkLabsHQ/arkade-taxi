@@ -10,9 +10,8 @@ import {
     CustodyRepository,
     PolicyRepository,
     ReservationRepository,
-    openDatabase,
-    type Database,
 } from "@arkade-taxi/db";
+import { openTestStore, type Database } from "@arkade-taxi/db/testing";
 import type { Advance } from "@arkade-taxi/core";
 import { buildLockupEnvelope } from "../src/arkade/lockupBuilder";
 import { buildSponsoredEnvelope, type SponsoredBuildRequest } from "../src/arkade/sponsoredBuilder";
@@ -22,6 +21,8 @@ import { custodySolvencyView } from "../src/custody";
 import { swapAssetId } from "../src/proceeds";
 import { config, fundingCoin, NOW, policy as basePolicy, receiverKey, senderKey } from "./fixtures";
 import { buildRequest, senderTree, unroll } from "./arkade/lockupFixtures";
+
+const openDatabase = (path: string) => openTestStore(path).db;
 
 const directories: string[] = [];
 afterEach(() => {

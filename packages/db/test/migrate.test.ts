@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import DatabaseCtor, { type Database } from "better-sqlite3";
-import { MIGRATIONS, SchemaDriftError, migrate, type Migration } from "../src/index";
+import { MIGRATIONS, SchemaDriftError, type Migration } from "../src/index";
+import { migrate } from "../src/migrate";
 import { PRE_RUNNER_SCHEMA } from "./preRunnerSchema";
 
 const BASELINE_CHECKSUM = "14d86c525134901b31905511fc68bbeca80345fea0d719a7d1330f86bc4c35f0";

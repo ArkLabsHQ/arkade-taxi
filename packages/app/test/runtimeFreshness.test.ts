@@ -2,12 +2,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ArkAddress, type ArkadeInfo, type Wallet } from "@arkade-os/sdk";
 import {
     AdvanceRepository,
-    openDatabase,
     FillRepository,
     PolicyRepository,
     ReceiveQuoteRepository,
     ReservationRepository,
 } from "@arkade-taxi/db";
+import { openTestStore } from "@arkade-taxi/db/testing";
 import { bytesToHex } from "@arkade-taxi/protocol";
 import { createOperatorRuntime } from "../src/arkade/operatorWallet";
 import { validateLockupSubmission } from "../src/arkade/submit";
@@ -44,7 +44,7 @@ function gate() {
 }
 
 function setup() {
-    const db = openDatabase(":memory:");
+    const { db, sdkExecutor } = openTestStore(":memory:");
     const advances = new AdvanceRepository(db);
     const reservations = new ReservationRepository(db);
     const receiveQuotes = new ReceiveQuoteRepository(db);
@@ -82,7 +82,7 @@ function setup() {
         },
         dispose: async () => {},
     } as unknown as Wallet;
-    const runtime = createOperatorRuntime(cfg, db, {
+    const runtime = createOperatorRuntime(cfg, sdkExecutor, {
         now: () => now,
         providers: {
             arkProvider: {

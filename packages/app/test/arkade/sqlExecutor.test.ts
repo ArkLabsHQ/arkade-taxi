@@ -1,11 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
-import {
-    openDatabase,
-    PolicyRepository,
-    AdvanceRepository,
-    ReservationRepository,
-    type Database,
-} from "@arkade-taxi/db";
+import { PolicyRepository, AdvanceRepository, ReservationRepository } from "@arkade-taxi/db";
+import { openTestStore, type Database } from "@arkade-taxi/db/testing";
 import { SQLiteIntentRepository } from "@arkade-os/sdk/repositories/sqlite";
 import {
     collectContracts,
@@ -17,13 +12,13 @@ import {
 } from "@arkade-os/sdk";
 import { bytesToHex } from "@arkade-taxi/protocol";
 import { serverKey, advance } from "../fixtures";
-import { createSqlExecutor, createOperatorStorage } from "../../src/arkade/sqlExecutor";
+import { createOperatorStorage } from "../../src/arkade/sqlExecutor";
 
 const databases: Database[] = [];
 const open = () => {
-    const db = openDatabase(":memory:");
-    databases.push(db);
-    return db;
+    const store = openTestStore();
+    databases.push(store.db);
+    return store;
 };
 afterEach(() => databases.forEach((db) => db.close()));
 
@@ -31,13 +26,12 @@ describe("SQLite SDK boundary", () => {
     it.each(["rollback", "commit"])(
         "blocks every native entry while a real SDK %s is pending",
         async (outcome) => {
-            const db = open();
+            const { db, sdkExecutor: sql } = open();
             const policy = new PolicyRepository(db);
             const advances = new AdvanceRepository(db);
             const reservations = new ReservationRepository(db);
             const a = advance();
             advances.insert(a);
-            const sql = createSqlExecutor(db);
             let entered!: () => void;
             const entry = new Promise<void>((resolve) => {
                 entered = resolve;
@@ -117,7 +111,7 @@ describe("SQLite SDK boundary", () => {
         },
     );
     it("retains canonical height expiry and unspent flags across repository reopen", async () => {
-        const db = open();
+        const { sdkExecutor } = open();
         const leaf = CSVMultisigTapscript.encode({
             pubkeys: [serverKey],
             timelock: { type: "blocks", value: 5n },
@@ -141,9 +135,11 @@ describe("SQLite SDK boundary", () => {
             proofTapLeafScript: tree.findLeaf(bytesToHex(leaf.script)),
             intentTapLeafScript: tree.findLeaf(bytesToHex(leaf.script)),
         };
-        await createOperatorStorage(db).walletRepository.saveVtxos(address.encode(), [coin]);
+        await createOperatorStorage(sdkExecutor).walletRepository.saveVtxos(address.encode(), [
+            coin,
+        ]);
         const saved = await collectVtxos(
-            createOperatorStorage(db).walletRepository,
+            createOperatorStorage(sdkExecutor).walletRepository,
             address.encode(),
         );
         expect(saved[0]).toMatchObject({
@@ -155,33 +151,10 @@ describe("SQLite SDK boundary", () => {
         });
         expect(saved[0].expiresAt).toBeUndefined();
     });
-    it("returns void, preserves large bigint values, and rejects constraints asynchronously", async () => {
-        const sql = createSqlExecutor(open());
-        await sql.run("CREATE TABLE sample (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL)");
-        await expect(
-            sql.run("INSERT INTO sample VALUES (?, ?)", [1, 9007199254740993n]),
-        ).resolves.toBeUndefined();
-        expect(await sql.get("SELECT * FROM sample")).toEqual({ id: 1, amount: 9007199254740993n });
-        expect(await sql.all("SELECT amount FROM sample")).toEqual([{ amount: 9007199254740993n }]);
-        expect(await sql.get("SELECT * FROM sample WHERE id = 2")).toBeUndefined();
-        await expect(sql.run("INSERT INTO sample VALUES (1, 2)")).rejects.toThrow(/UNIQUE/);
-    });
-
-    it("keeps Taxi bigint mode while returning SDK numeric flags and sharing transactions", async () => {
-        const db = open();
-        const sql = createSqlExecutor(db);
-        expect(createSqlExecutor(db)).toBe(sql);
-        await sql.run("CREATE TABLE sample (value INTEGER NOT NULL)");
-        expect((await sql.all<{ notnull: number }>("PRAGMA table_info(sample)"))[0].notnull).toBe(
-            1,
-        );
-        expect(db.prepare("SELECT 1 AS n").get()).toEqual({ n: 1n });
-    });
-
     it("opens all four prefixed repositories repeatedly without owning the connection", async () => {
-        const db = open();
+        const { db, sdkExecutor } = open();
         for (let i = 0; i < 2; i++) {
-            const storage = createOperatorStorage(db);
+            const storage = createOperatorStorage(sdkExecutor);
             await storage.walletRepository.getWalletState();
             await collectContracts(storage.contractRepository);
             await collectIntents(storage.intentRepository);
@@ -195,6 +168,6 @@ describe("SQLite SDK boundary", () => {
         expect(tables.map((t) => t.name)).toEqual(
             expect.arrayContaining(["taxi_sdk_vtxos", "taxi_sdk_contracts", "advances"]),
         );
-        expect(() => createOperatorStorage(db, "1_bad;")).toThrow();
+        expect(() => createOperatorStorage(sdkExecutor, "1_bad;")).toThrow();
     });
 });

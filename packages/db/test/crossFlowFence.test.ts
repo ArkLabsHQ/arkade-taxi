@@ -2,12 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Database } from "better-sqlite3";
 import type { Advance } from "@arkade-taxi/core";
 import { totalExposure } from "../src/reservations";
+import { openDatabase } from "../src/store";
 import {
     AdvanceRepository,
     CustodyRepository,
-    openDatabase,
     PolicyRepository,
     ProceedsRepository,
     ReceiveQuoteRepository,
@@ -15,7 +16,6 @@ import {
     ReservationRepository,
     FillRepository,
     FillReservationConflictError,
-    type Database,
     type Fill,
     type ReceiveQuote,
 } from "../src/index";

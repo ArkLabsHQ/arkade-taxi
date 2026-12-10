@@ -3,16 +3,7 @@ import { serve } from "@hono/node-server";
 import { randomUUID } from "node:crypto";
 import { writeSync } from "node:fs";
 import { pino } from "pino";
-import {
-    AdvanceRepository,
-    CustodyRepository,
-    openDatabase,
-    PolicyRepository,
-    ReservationRepository,
-    ProceedsRepository,
-    ReceiveQuoteRepository,
-    FillRepository,
-} from "@arkade-taxi/db";
+import { openStore } from "@arkade-taxi/db";
 import { loadConfig, resolveRuntimeConfig } from "./config";
 import { sanitizeOperationalError, ServiceError } from "./errors";
 import { ProductionLockupBuilder } from "./arkade/lockupBuilder";
@@ -65,15 +56,10 @@ async function runServe(): Promise<void> {
         }
     };
 
-    const db = openDatabase(config.dbPath);
-    const advances = new AdvanceRepository(db, {
+    const store = openStore(config.dbPath, {
         custodyWindowSeconds: Number(config.custodyWindowSeconds),
     });
-    const policy = new PolicyRepository(db);
-    const reservations = new ReservationRepository(db);
-    const fills = new FillRepository(db);
-    const receiveQuotes = new ReceiveQuoteRepository(db);
-    const custody = new CustodyRepository(db);
+    const { advances, policy, reservations, fills, receiveQuotes, custody } = store;
     advances.assertExitParamsPresent();
     receiveQuotes.assertExitParamsPresent();
     assertRecoveryStartupInvariants(
@@ -82,14 +68,14 @@ async function runServe(): Promise<void> {
             .filter((advance) => advanceKind(advance) === "covenant"),
         config,
     );
-    const jobs = new ProceedsRepository(db);
+    const jobs = store.proceeds;
     // The reconciler's own last pass, verbatim: one solvency view per tick, so
     // quoting and the operator surface never disagree about what is owed.
     const lendingGate = () => {
         const solvency = reconciler?.status().custody;
         return solvency ? { solvency } : undefined;
     };
-    const runtime = createOperatorRuntime(config, db, {
+    const runtime = createOperatorRuntime(config, store.sdkExecutor, {
         phaseLogger: log.isLevelEnabled("debug") ? log : undefined,
         reservedOutpoints: () => unionReservedOutpoints(reservations, receiveQuotes),
         // A `held` custody row binds no coin: the reclaimed coin is inventory,
@@ -473,7 +459,7 @@ async function runServe(): Promise<void> {
             await Promise.all([watcherStop, submission.drain(), proceeds.drain()]);
         },
         disposeProviders: () => timed("lifecycle.dispose", () => runtime.dispose()),
-        closeDatabase: () => db.close(),
+        closeDatabase: () => store.close(),
         shutdownTimeoutMs: Math.max(5_000, intervalSeconds * 2_000),
         forceTerminate: (code, reason) => {
             writeSync(process.stderr.fd, `${shutdownFatalDiagnostic(reason)}\n`);

@@ -15,7 +15,7 @@ export {
     type RuntimeConfig,
     type TaxiConfig,
 } from "./config";
-export { createSqlExecutor, createOperatorStorage } from "./arkade/sqlExecutor";
+export { createOperatorStorage } from "./arkade/sqlExecutor";
 export {
     createProviders,
     verifyProviders,

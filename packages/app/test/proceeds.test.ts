@@ -15,13 +15,12 @@ import {
 import { base64 } from "@scure/base";
 import type { Outpoint } from "@arkade-taxi/core";
 import {
-    openDatabase,
     AdvanceRepository,
     ProceedsRepository,
     ReservationRepository,
     PolicyRepository,
-    type Database,
 } from "@arkade-taxi/db";
+import { openTestStore, type Database } from "@arkade-taxi/db/testing";
 import {
     config,
     advance,
@@ -50,6 +49,7 @@ import { bytesToHex } from "@arkade-taxi/protocol";
 import { buildSponsoredEnvelope } from "../src/arkade/sponsoredBuilder";
 import { decodeLockupEnvelope } from "../src/arkade/psbt";
 
+const openDatabase = (path: string) => openTestStore(path).db;
 const cfg = config({
     operatorKey: operatorTree.tweakedPublicKey,
     operatorMinReserveSats: 1000n,

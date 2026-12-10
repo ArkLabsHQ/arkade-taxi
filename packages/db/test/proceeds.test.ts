@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { openDatabase, ProceedsRepository, ReservationRepository } from "../src/index";
+import { ProceedsRepository, ReservationRepository } from "../src/index";
+import { openDatabase } from "../src/store";
 
 const db = openDatabase(":memory:");
 afterEach(() =>

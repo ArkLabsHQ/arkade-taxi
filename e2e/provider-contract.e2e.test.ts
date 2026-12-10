@@ -12,11 +12,11 @@ import {
 } from "@arkade-os/sdk";
 import {
     AdvanceRepository,
-    openDatabase,
     ProceedsRepository,
     ReceiveQuoteRepository,
     ReservationRepository,
 } from "@arkade-taxi/db";
+import { openTestStore } from "@arkade-taxi/db/testing";
 import { loadConfig, resolveRuntimeConfig } from "../packages/app/src/config";
 import { createOperatorRuntime } from "../packages/app/src/arkade/operatorWallet";
 import { selectOperatorFunding } from "../packages/app/src/arkade/inventory";
@@ -53,7 +53,7 @@ liveScenario("provider-contract", async () => {
         );
     const root = mkdtempSync(join(tmpdir(), "taxi-provider-contract-"));
     const path = join(root, "taxi.sqlite");
-    let db = openDatabase(path);
+    let { db, sdkExecutor } = openTestStore(path);
     const repositories = () => ({
         advances: new AdvanceRepository(db),
         reservations: new ReservationRepository(db),
@@ -63,7 +63,7 @@ liveScenario("provider-contract", async () => {
     let ledger = repositories();
     const reserved = () => unionReservedOutpoints(ledger.reservations, ledger.receiveQuotes);
     const makeRuntime = () =>
-        createOperatorRuntime(config, db, {
+        createOperatorRuntime(config, sdkExecutor, {
             onchainProvider: new EsploraProvider(esplora),
             reservedOutpoints: reserved,
             heldOutpoints: () => [...reserved(), ...(ledger.jobs.active()?.plan.inputs ?? [])],
@@ -245,7 +245,7 @@ liveScenario("provider-contract", async () => {
         assertVtxoSnapshotContains(durableBeforeClose, observedBefore);
         assertVtxoSnapshotContains(durableBeforeClose, spendableBefore);
         db.close();
-        db = openDatabase(path);
+        ({ db, sdkExecutor } = openTestStore(path));
         ledger = repositories();
         expect(ledger.jobs.get(job.id)).toEqual(job);
         runtime = makeRuntime();

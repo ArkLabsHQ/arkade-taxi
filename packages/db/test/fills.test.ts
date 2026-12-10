@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import DatabaseCtor from "better-sqlite3";
 import type { Advance } from "@arkade-taxi/core";
-import { AdvanceRepository, migrate, FillRepository, type Fill } from "../src/index";
+import { AdvanceRepository, FillRepository, type Fill } from "../src/index";
+import { migrate } from "../src/migrate";
 
 const NOW = 100;
 const INPUT = { txid: "aa".repeat(32), vout: 1 };

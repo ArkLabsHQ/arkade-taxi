@@ -22,7 +22,7 @@ import {
     type VirtualCoin,
 } from "@arkade-os/sdk";
 import { DustCovenantScript } from "@arkade-taxi/covenant";
-import { openDatabase, ReceiveQuoteRepository, type ReceiveQuote } from "@arkade-taxi/db";
+import { openStore, type ReceiveQuote } from "@arkade-taxi/db";
 import { assertFillGraph, type FillGraphArgs } from "../src/fills";
 import { assertForeignInput } from "../src/arkade/fillForeignInputs";
 import type { ServiceError } from "../src/errors";
@@ -583,9 +583,9 @@ describe("assertFillGraph against the graph today's builder emits", () => {
         expect(refused({ quote }).code).toBe("fill_fare_unsupported");
         // And the store will not hold one, so the refusal is unreachable in
         // production rather than merely unexercised.
-        const db = openDatabase(":memory:");
+        const store = openStore(":memory:");
         try {
-            const quotes = new ReceiveQuoteRepository(db);
+            const quotes = store.receiveQuotes;
             expect(() =>
                 quotes.insert({
                     quote,
@@ -594,7 +594,7 @@ describe("assertFillGraph against the graph today's builder emits", () => {
                 }),
             ).toThrow(/invalid fare/);
         } finally {
-            db.close();
+            store.close();
         }
     });
 
