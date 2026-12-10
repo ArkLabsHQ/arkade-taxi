@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
-import { DefaultVtxo, DelegateVtxo, SingleKey, Wallet, type WalletConfig } from "@arkade-os/sdk";
+import {
+    DefaultVtxo,
+    DelegateVtxo,
+    SingleKey,
+    Wallet,
+    type OnchainProvider,
+    type WalletConfig,
+} from "@arkade-os/sdk";
 import { hex } from "@scure/base";
 import {
     assertArtifactSafe,
@@ -284,7 +291,7 @@ describe("Taxi readiness response", () => {
         expect(isTaxiReadyResponse(healthy)).toBe(true);
     });
 
-    it.each([
+    it.each<[unknown, string]>([
         [{ ...healthy, status: 503 }, "HTTP 503"],
         [{ ...healthy, body: { ...healthy.body, status: "degraded" } }, "degraded"],
         [{ ...healthy, body: { ...healthy.body, blockers: ["operator_reserve_low"] } }, "blocked"],
@@ -546,7 +553,7 @@ describe("package manager process boundary", () => {
                 platform: "win32",
                 execPath: node,
                 npmExecPath: npmEntry,
-                exists: (candidate: string) => candidate === npmEntry || candidate === entry,
+                exists: (candidate) => candidate === npmEntry || candidate === entry,
             }),
         ).toEqual({ command: node, args: [entry, "exec", "vitest", "run", testArg] });
     });
@@ -622,7 +629,7 @@ describe("package manager process boundary", () => {
         const manifest = buildConsumerManifest(packs, consumer);
         for (const name of ["@arkade-os/sdk", "@arkade-os/swap"]) {
             const source = pkg.devDependencies[name];
-            const spec = manifest.dependencies[name];
+            const spec = (manifest.dependencies as Record<string, string>)[name];
             if (source.startsWith("file:")) {
                 expect(resolve(consumer, spec.slice(5))).toBe(resolve(project, source.slice(5)));
                 expect(manifest.pnpm.overrides[name]).toBe(spec);
@@ -671,7 +678,7 @@ describe("package manager process boundary", () => {
                     filename,
                 }),
                 { name: "@arkade-taxi/client", packDir },
-                (candidate: string) => candidate === filename,
+                (candidate) => candidate === filename,
             ),
         ).toBe(filename);
         expect(() =>
@@ -703,9 +710,9 @@ describe("package manager process boundary", () => {
             "dist",
             "index.js",
         );
-        expect(
-            resolveInstalledClientEntry(consumer, (candidate: string) => candidate === expected),
-        ).toBe(expected);
+        expect(resolveInstalledClientEntry(consumer, (candidate) => candidate === expected)).toBe(
+            expected,
+        );
         expect(() => resolveInstalledClientEntry(consumer, () => false)).toThrow(
             "packed client entry is missing",
         );
@@ -775,7 +782,7 @@ describe("isolated regtest sources", () => {
             Name: "/taxi12-a1b2c3d4-arkd-1",
             State: { Running: true },
             Config: {
-                Env: [],
+                Env: [] as string[],
                 Labels: {
                     "com.docker.compose.project": "taxi12-a1b2c3d4",
                     "com.docker.compose.service": "arkd",
@@ -1352,7 +1359,9 @@ describe("wallet bootstrap", () => {
             await expect(
                 config!.indexerProvider!.getVtxos({ scripts: ["5120" + "11".repeat(32)] }),
             ).rejects.toThrow();
-            await expect(config!.onchainProvider!.getChainTip()).rejects.toThrow();
+            await expect(
+                (config!.onchainProvider as OnchainProvider).getChainTip(),
+            ).rejects.toThrow();
             expect(urls.length).toBeGreaterThanOrEqual(3);
             expect(urls.some((url) => url.startsWith("http://127.0.0.1:17707/"))).toBe(true);
             expect(urls.some((url) => url.startsWith("http://127.0.0.1:17300/api/"))).toBe(true);

@@ -63,7 +63,7 @@ describe("pinned arkadec download", () => {
     });
 
     it("refuses a host the release has no binary for", () => {
-        expect(() => assetFor("sunos", "sparc")).toThrow(/sunos-sparc/);
+        expect(() => assetFor("sunos", "sparc" as NodeJS.Architecture)).toThrow(/sunos-sparc/);
         expect(assetFor("linux", "x64")).toBe(ASSETS["linux-x64"]);
     });
 
