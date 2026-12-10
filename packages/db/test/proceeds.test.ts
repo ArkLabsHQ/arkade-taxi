@@ -29,10 +29,27 @@ describe("proceeds reservations", () => {
         repo.enterSubmission("a", "two", 21, digest);
         repo.update("a", "quarantined", "proceeds_collection_failed", null);
         expect(new ProceedsRepository(db).submissionEvidence("a").state).toBe("entered");
-        expect(() => repo.enterSubmission("a", "two", 22, digest)).toThrow(/submission_ambiguous/);
-        expect(() => repo.rememberLocalIntent("a", "two", 22, "ee".repeat(32))).toThrow(
-            /submission_ambiguous/,
+        expect(new ReservationRepository(db).listReservedOutpoints()).toEqual([input]);
+    });
+    it("admits a retry of the same plan after an entered submission", () => {
+        const repo = new ProceedsRepository(db);
+        const digest = "dd".repeat(32);
+        const retried = "ee".repeat(32);
+        repo.create("a", plan, 10);
+        repo.claim("a", "one", 10, 20);
+        repo.rememberLocalIntent("a", "one", 11, digest);
+        repo.enterSubmission("a", "one", 11, digest);
+        repo.rememberLocalIntent("a", "one", 12, retried);
+        expect(repo.submissionEvidence("a")).toEqual({
+            state: "entered",
+            localIntents: [digest, retried],
+        });
+        expect(() => repo.enterSubmission("a", "one", 12, "ff".repeat(32))).toThrow(
+            /intent_unbound/,
         );
+        repo.enterSubmission("a", "one", 12, retried);
+        expect(repo.submissionEvidence("a").state).toBe("entered");
+        expect(repo.cancel("a")).toBe(false);
         expect(new ReservationRepository(db).listReservedOutpoints()).toEqual([input]);
     });
     it("cannot enter without a durably bound intent or after a marker write failure", () => {

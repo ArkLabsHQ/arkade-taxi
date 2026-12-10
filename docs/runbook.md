@@ -40,8 +40,8 @@ and the same settlement fee cap, and uses the collector's durable input fences
 and submission evidence. Pending outputs are never quote inventory: a job's
 inputs stay reserved until it completes, so quotes skip them and use the normal
 reserve rule.
-Reserved, asset-bearing, renewing and short-lived coins are not split. An
-ambiguous submission retains its job and input reservations across restart.
+Reserved, asset-bearing, renewing and short-lived coins are not split. A
+failed submission retains its job and input reservations across restart.
 
 Inspect `proceeds` in `/health`, or `readiness.proceeds` in the admin port's `/admin/api/status`:
 it reports the active job,
@@ -51,19 +51,42 @@ reports that blocker, such as
 `proceeds_output_pending`. Existing covenant recovery continues independently.
 The fee cap defaults to zero; `proceeds_fee_cap_exceeded` requires deliberately configuring
 `TAXI_PROCEEDS_MAX_FEE_SATS` for the deployment's settlement fees. Existing
-jobs retain their original authorization. An ambiguous settlement keeps its
-inputs reserved across restart until every input and its spendable output
-prove completion. Taxi durably marks network entry independently of SDK intent
-storage. `proceeds_submission_ambiguous` never automatically resubmits, even
-when SDK records are empty, cancelled or expired. A known local guard refusal
-can resume when its blocker clears only if Taxi's exact intent digest and
-unsubmitted marker prove registration never began. Unknown cancelled intents
-remain quarantined; cancellation alone is not proof of non-submission.
-SDK 0.4.72 intents have no default expiry and SDK persistence can fail without
-stopping registration. Do not delete reservations or reset submission markers.
-Reconcile Taxi's evidence, SDK records and authoritative inputs with the Arkade
-operator before any manual repair. Back up both `proceeds_*`
-and `taxi_sdk_*` with the advance ledger, and drain collection before key rotation.
+jobs retain their original authorization. A failed settlement keeps its inputs
+reserved until every input and its spendable output prove completion.
+
+A job's plan is immutable: the same inputs, outputs and fee. So a settlement that
+fails after Taxi entered the network is retried automatically, including a
+`BatchFailed` another participant caused, once the inputs are observed unspent and
+unsettled, no local SDK record of the job is unresolved, and the job has no recorded
+commitment. arkd refuses an intent that duplicates a live intent's input and refuses
+spent inputs, so a retry cannot double-register, and whichever intent lands produces
+the planned outputs that `confirmOutput` verifies. SDK intents carry no expiry
+(`expire_at: 0`) and arkd never expires a queued one, so expiry is never waited on.
+A job that already recorded a commitment only ever verifies: it reports
+`proceeds_output_pending` and never re-registers. Taxi still marks network entry
+durably and independently of SDK intent storage, which is what stops a job that
+reached the network from being cancelled and its inputs released. Every failure is
+logged through the
+production logger as a sanitized message and code. A failure past network entry waits
+one ban window — the greater of `TAXI_RECONCILE_INTERVAL_MS` and eleven advertised
+session durations — then doubles, because a settlement that dies mid-batch can convict
+the operator script and enough live convictions ban it for every flow. That wait is
+in memory only, so a restart retries at once.
+
+Quarantine is reserved for a plan that no longer matches its coins
+(`proceeds_plan_invalid`, `proceeds_input_facts_changed`,
+`proceeds_input_unavailable`, `proceeds_intent_inputs_changed`,
+`proceeds_input_conflict`); the collector still re-reads authoritative input state
+each tick and resumes on its own if the evidence changes. Two cases genuinely need
+an operator: a job whose inputs aged past their reserve headroom _after_ it entered
+the network cannot be cancelled, because releasing the inputs could strand an
+earlier intent's outputs, and the job holds the coins so the SDK cannot renew them;
+and `proceeds_fee_authorization_changed` or `proceeds_output_limit_exceeded` hold
+until the operator's advertised fees or limits move back inside the job's
+authorization. Do not delete reservations or reset submission markers. Reconcile
+Taxi's evidence, SDK records and authoritative inputs with the Arkade operator
+before any manual repair. Back up both `proceeds_*` and `taxi_sdk_*` with the
+advance ledger, and drain collection before key rotation.
 
 Receiver feed sampling and projection failures log a stage and safe error code
 through the production logger. The stream still returns only a generic error;

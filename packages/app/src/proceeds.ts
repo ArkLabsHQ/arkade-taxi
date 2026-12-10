@@ -26,6 +26,7 @@ import type {
     ReservationRepository,
 } from "@arkade-taxi/db";
 import type { RuntimeConfig } from "./config";
+import { sanitizeOperationalError } from "./errors";
 import {
     proofInputs,
     type createOperatorRuntime,
@@ -451,13 +452,17 @@ export function planProceeds(
     };
 }
 
+/** Intent states that prove no intent of the job can still consume its inputs.
+ * `batch_succeeded` is absent on purpose: its inputs went into a batch, so the job
+ * must verify that batch's outputs rather than offer the plan again. */
+const resolvedIntents: ReadonlySet<string> = new Set<ArkIntent["state"]>([
+    "batch_failed",
+    "cancelled",
+]);
+
 export function reconcileProceeds(
     coins: VirtualCoin[],
-    intents: Partial<
-        Pick<ArkIntent, "validUntil" | "state" | "registerProof" | "registerProofMessage">
-    >[],
-    now: number,
-    evidence: ReturnType<ProceedsRepository["submissionEvidence"]>,
+    intents: Partial<Pick<ArkIntent, "state">>[],
 ):
     | { kind: "retry" | "pending" }
     | { kind: "quarantined"; blocker: string }
@@ -471,29 +476,11 @@ export function reconcileProceeds(
         return { kind: "verify", commitmentTxid: settled };
     if (!coins.length || coins.some((c) => c.isSpent || c.isUnrolled || c.spentBy || c.settledBy))
         return { kind: "quarantined", blocker: "proceeds_input_conflict" };
-    if (evidence.state !== "unsubmitted")
-        return { kind: "quarantined", blocker: "proceeds_submission_ambiguous" };
-    const unresolved = intents.filter(
-        (intent) =>
-            !(
-                intent.state === "cancelled" &&
-                typeof intent.registerProof === "string" &&
-                typeof intent.registerProofMessage === "string" &&
-                evidence.localIntents.includes(
-                    intentDigest(intent.registerProof, intent.registerProofMessage),
-                )
-            ),
-    );
-    if (
-        unresolved.some(
-            (i) =>
-                i.validUntil === undefined ||
-                !Number.isSafeInteger(i.validUntil) ||
-                i.validUntil <= 0,
-        )
-    )
-        return { kind: "quarantined", blocker: "proceeds_ambiguous_intent" };
-    return { kind: unresolved.every((i) => i.validUntil! < now) ? "retry" : "pending" };
+    // The plan is immutable and arkd refuses an intent duplicating a live one's input, so
+    // re-registering needs no proof that an earlier intent is dead. Only an unresolved
+    // local record must clear first: it hides the coins from the SDK's own settle.
+    const live = intents.filter((i) => !i.state || !resolvedIntents.has(i.state));
+    return { kind: live.length ? "pending" : "retry" };
 }
 
 export interface ProceedsStatus {
@@ -514,7 +501,17 @@ interface Deps {
     jobs: ProceedsRepository;
     now?: () => number;
     phaseLogger?: OperatorRuntimeOptions["phaseLogger"];
+    onFailure?: (failure: { code: string; error: string }) => void;
 }
+
+/** Causes that say the stored plan no longer matches its coins. Everything else is
+ * retried: the next tick re-reads authoritative state rather than the last error. */
+const quarantining = new Set([
+    "proceeds_plan_invalid",
+    "proceeds_input_facts_changed",
+    "proceeds_input_unavailable",
+    "proceeds_intent_inputs_changed",
+]);
 
 const phaseTimer =
     (logger: Deps["phaseLogger"]) =>
@@ -679,6 +676,19 @@ export function createProceedsCollector(deps: Deps) {
     let stopped = false;
     let pending: Promise<void> | undefined;
     let blocker: string | null = null;
+    // A settlement that dies after its batch started leaves arkd waiting for a nonce this
+    // signer never sends, which convicts the operator script; enough live convictions ban
+    // it for every flow. arkd's ban lasts ten session durations, so a retry waits out the
+    // window the last attempt's conviction lives in, then doubles.
+    let enteredFailures = 0;
+    let retryAfter = 0;
+    let banWindowMs = 0;
+    let networkEntered = false;
+    const report = (code: string, error: string) => {
+        try {
+            deps.onFailure?.({ code, error });
+        } catch {}
+    };
     const confirmOutput = async (id: string, plan: CollectionPlan, commitmentTxid: string) => {
         const observed = await runtime.providers.indexerProvider.getVtxos({
             outpoints: plan.inputs,
@@ -714,8 +724,11 @@ export function createProceedsCollector(deps: Deps) {
         }
         jobs.complete(id, commitmentTxid);
         blocker = null;
+        enteredFailures = 0;
+        retryAfter = 0;
     };
     const run = async () => {
+        networkEntered = false;
         await timed("proceeds.assertRecovery", () => runtime.assertRecovery());
         let job = jobs.active();
         if (!job) {
@@ -806,19 +819,28 @@ export function createProceedsCollector(deps: Deps) {
         const intents = await collectIntents(runtime.storage.intentRepository, {
             containingInputs: plan.inputs,
         });
-        const outcome = reconcileProceeds(inputs, intents, now(), jobs.submissionEvidence(job.id));
+        const outcome = reconcileProceeds(inputs, intents);
         if (outcome.kind === "verify") {
             await confirmOutput(job.id, plan, outcome.commitmentTxid);
             return;
         }
-        if (outcome.kind !== "retry") {
-            blocker = outcome.kind === "quarantined" ? outcome.blocker : "proceeds_intent_pending";
-            jobs.update(
-                job.id,
-                outcome.kind === "quarantined" ? "quarantined" : "settling",
-                blocker,
-                null,
-            );
+        if (outcome.kind === "quarantined") {
+            if (outcome.blocker !== blocker) report(outcome.blocker, outcome.blocker);
+            blocker = outcome.blocker;
+            jobs.update(job.id, "quarantined", blocker, null);
+            return;
+        }
+        // A recorded commitment means this plan already reached a batch: only
+        // verification can finish the job, and arkd holds its inputs claimed until the
+        // batch projects, so an indexer still reporting them unspent is not a retry.
+        if (job.commitmentTxid || outcome.kind === "pending") {
+            blocker = job.commitmentTxid ? "proceeds_output_pending" : "proceeds_intent_pending";
+            jobs.update(job.id, "settling", blocker, null);
+            return;
+        }
+        // The persisted blocker still names the cause being backed off from.
+        if (now() < retryAfter) {
+            blocker = null;
             return;
         }
         if (stopped) return;
@@ -854,6 +876,7 @@ export function createProceedsCollector(deps: Deps) {
                         const verified = await verifyProviders(config, runtime.providers);
                         if (verified.blockers.length || !verified.info)
                             fail("proceeds_provider_unsafe");
+                        banWindowMs = 11_000 * Number(verified.info!.sessionDuration ?? 0);
                         if (
                             collectionOutputAmounts(plan).some(
                                 (amount) =>
@@ -951,6 +974,7 @@ export function createProceedsCollector(deps: Deps) {
                     };
                     const selected = (prepared = await guard());
                     jobs.update(id, "settling", null, null);
+                    blocker = null;
                     const commitment = await wallet.settle({
                         inputs: selected,
                         outputs: collectionOutputAmounts(plan).map((amount) => ({
@@ -971,6 +995,7 @@ export function createProceedsCollector(deps: Deps) {
                         if (stopped) fail("proceeds_stopped");
                         assertSplitReservations();
                         jobs.enterSubmission(id, owner, now(), digest);
+                        networkEntered = true;
                     };
                 },
             );
@@ -987,17 +1012,38 @@ export function createProceedsCollector(deps: Deps) {
                         error instanceof Error && /^proceeds_[a-z_]+$/.test(error.message)
                             ? error.message
                             : "proceeds_collection_failed";
+                    report(code, sanitizeOperationalError(error, "proceeds collection failed"));
+                    if (networkEntered) {
+                        enteredFailures += 1;
+                        retryAfter =
+                            now() +
+                            Math.min(2 ** (enteredFailures - 1), 64) *
+                                Math.max(config.reconcileIntervalMs, banWindowMs);
+                    }
                     try {
                         const job = jobs.active();
                         // Inputs that merely aged past their reserve headroom are not
-                        // evidence of tampering, and a quarantine never clears.
+                        // evidence of tampering: dropping the job releases them to be
+                        // renewed and re-planned.
                         if (job && code === "proceeds_inputs_aged" && jobs.cancel(job.id)) {
                             blocker = null;
+                            enteredFailures = 0;
+                            retryAfter = 0;
                             return;
                         }
                         blocker = code;
-                        if (job) jobs.update(job.id, "quarantined", blocker, null);
-                    } catch {
+                        if (job)
+                            jobs.update(
+                                job.id,
+                                quarantining.has(code) ? "quarantined" : "settling",
+                                blocker,
+                                null,
+                            );
+                    } catch (cause) {
+                        report(
+                            "proceeds_storage_unavailable",
+                            sanitizeOperationalError(cause, "proceeds job store unavailable"),
+                        );
                         blocker = "proceeds_storage_unavailable";
                     }
                 })

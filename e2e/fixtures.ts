@@ -504,7 +504,8 @@ const collectorIdle = (proceeds: { state: string; jobId: unknown; blocker: unkno
     proceeds.state === "idle" && proceeds.jobId === null && proceeds.blocker === null;
 
 /** The Taxi's own SDK refuses a batch under its regtest floor, and a proceeds job that meets one
- * quarantines for good, so the short tree waits for a whole reconcile interval without a job. */
+ * retries on its own, so the short tree waits for a whole reconcile interval without a job
+ * rather than racing a retry it would keep refusing. */
 async function collectorSettled(evidence: Record<string, any>) {
     const { config } = await admin("config");
     const interval = Number(

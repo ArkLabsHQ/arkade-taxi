@@ -92,13 +92,13 @@ export class ProceedsRepository {
                 .map(({ digest }) => digest),
         };
     }
+    /** Re-entrant: a retry of the same plan, and the SDK's own delete-and-re-register
+     * on a duplicated input, both offer a fresh proof for an already entered job. */
     rememberLocalIntent(id: string, owner: string, now: number, digest: string): void {
         assertNativeAccess(this.db);
         this.db
             .transaction(() => {
                 this.assertLease(id, owner, now);
-                if (this.submissionEvidence(id).state !== "unsubmitted")
-                    throw new Error("proceeds_submission_ambiguous");
                 this.db
                     .prepare(
                         "INSERT OR IGNORE INTO proceeds_local_intents (job_id, digest) VALUES (?, ?)",
@@ -112,10 +112,7 @@ export class ProceedsRepository {
         this.db
             .transaction(() => {
                 this.assertLease(id, owner, now);
-                const evidence = this.submissionEvidence(id);
-                if (evidence.state !== "unsubmitted")
-                    throw new Error("proceeds_submission_ambiguous");
-                if (!evidence.localIntents.includes(digest))
+                if (!this.submissionEvidence(id).localIntents.includes(digest))
                     throw new Error("proceeds_intent_unbound");
                 this.db
                     .prepare("UPDATE proceeds_jobs SET submission_state = 'entered' WHERE id = ?")

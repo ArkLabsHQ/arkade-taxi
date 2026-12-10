@@ -479,7 +479,7 @@ describe.each([
         new TaxiError("not_ready", "runtime_checking "),
         new TaxiError("not_ready", "runtime_stale "),
         new TaxiError("not_ready", "proceeds_fee_cap_exceeded"),
-        new TaxiError("not_ready", "proceeds_ambiguous_intent"),
+        new TaxiError("not_ready", "proceeds_intent_pending"),
         new TaxiError("runtime_unsafe", "proceeds_collecting"),
         new TaxiError("runtime_unsafe", "proceeds_output_pending"),
         new TaxiError("runtime_unsafe", "wallet inventory changed or unavailable"),
