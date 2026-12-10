@@ -97,6 +97,7 @@ jobs:
                       e2e-artifacts/isolated/*/fill-undersigned-foreign-input.json
                       e2e-artifacts/isolated/*/fill-pending-accepted-quarantine.json
                       e2e-artifacts/isolated/*/keeper-renewal.json
+                      e2e-artifacts/isolated/*/executor-renewal.json
                       e2e-artifacts/isolated/*/proxy-events.json
                       e2e-artifacts/isolated/*/boundary-diagnostics.jsonl
                   if-no-files-found: warn
@@ -123,11 +124,16 @@ jobs:
             - run: pnpm -r build
             - run: docker build -t arkade-taxi:regtest .
             - run: pnpm regtest:up:client
+            - name: Assert no emulator runs
+              run: |
+                  if docker ps --format '{{.Names}} {{.Image}}' | grep -i emulator; then
+                    exit 1
+                  fi
             - run: pnpm regtest:test:client
             - name: Capture shared-regtest logs
               if: failure()
               run: |
-                  for service in arkd arkd-wallet emulator taxi; do
+                  for service in arkd arkd-wallet arkd-signer taxi; do
                     docker logs --tail 200 "$service" 2>&1 || true
                   done
             - name: Stop shared-regtest

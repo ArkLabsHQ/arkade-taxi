@@ -22,12 +22,17 @@ import {
     assertCleanupCandidates,
     assertLocalConsumerResolution,
     assertConfiguredArkDelays,
+    assertNativeArkdVersion,
+    assertNativeSigner,
     assertOwnedServiceEnvironment,
     assertProjectNetwork,
     assertPackResult,
     assertRenderedCompose,
     assertResolvedPorts,
     assertTarballIntegrity,
+    buildExecutorRunArgs,
+    EXECUTOR_IMAGES,
+    EXECUTOR_TEST,
     assertVolumeDeletionCandidates,
     buildConsumerManifest,
     buildTaxiRunArgs,
@@ -71,6 +76,15 @@ export const ARKD_DELAYS = {
     ARKD_BOARDING_EXIT_DELAY: "7776000",
     ARKD_CHECKPOINT_EXIT_DELAY: "86400",
 };
+// arkd's own signer runs Arkade Script from 0.9.27; regtest master still defaults older.
+export const ARKD_IMAGES = {
+    ARKD_IMAGE:
+        "ghcr.io/arkade-os/arkd:v0.9.27@sha256:34ffd4d7e12bb870b2f71cf79af9769b4999e8afe2197e9d00d251210aa93a13",
+    ARKD_SIGNER_IMAGE:
+        "ghcr.io/arkade-os/arkd-signer:v0.9.27@sha256:d6d1e008a0f51ed510b8924fb6175e93c83d1c0c96d9943f4656e7eb95aac185",
+    ARKD_WALLET_IMAGE:
+        "ghcr.io/arkade-os/arkd-wallet:v0.9.27@sha256:f1f674cce066bec11329c6784a55d373a05269d5e2a91a7080c8b35627575f51",
+};
 export const ARKD_FEES = {
     ARK_OFFCHAIN_INPUT_FEE: "0.0",
     ARK_ONCHAIN_INPUT_FEE: "0.0",
@@ -110,7 +124,6 @@ const SERVICES = [
     "arkd",
     "arkade-wallet",
     "arkade-explorer",
-    "emulator",
 ];
 const DIAGNOSTIC_SERVICES = [
     "bitcoin",
@@ -124,7 +137,6 @@ const DIAGNOSTIC_SERVICES = [
     "arkd-signer",
     "redis",
     "arkd",
-    "emulator",
 ];
 const PORT_NAMES = [
     "BITCOIN_RPC_PORT",
@@ -145,7 +157,6 @@ const PORT_NAMES = [
     "ARKD_ADMIN_PORT",
     "WALLET_PORT",
     "EXPLORER_PORT",
-    "EMULATOR_PORT",
 ];
 
 const redactText = (text, secrets) =>
@@ -517,8 +528,6 @@ const composeArgs = (state, tail = []) => [
     "base",
     "--profile",
     "ark",
-    "--profile",
-    "emulator",
     ...tail,
 ];
 
@@ -771,6 +780,7 @@ async function main(isolatedFile = undefined) {
     let actorSecrets = {};
     let state;
     let taxiContainer;
+    let executorContainers = [];
     let failureProxy;
     let controlServer;
     let taxiVolume;
@@ -822,10 +832,10 @@ async function main(isolatedFile = undefined) {
             .filter((text) => text !== undefined && text.includes("PROFILE_DEPS"));
         if (!profileSources.length)
             throw new Error(`arkade-regtest ${sha} CLI changed: PROFILE_DEPS was not discovered`);
-        const profiles = discoverProfileClosure(profileSources.join("\n"), "emulator", sha);
-        if (JSON.stringify(profiles) !== JSON.stringify(["base", "ark", "emulator"]))
+        const profiles = discoverProfileClosure(profileSources.join("\n"), "ark", sha);
+        if (JSON.stringify(profiles) !== JSON.stringify(["base", "ark"]))
             throw new Error(
-                `arkade-regtest ${sha} emulator profile closure changed: ${profiles.join(",")}`,
+                `arkade-regtest ${sha} ark profile closure changed: ${profiles.join(",")}`,
             );
         cpSync(source, runner, {
             recursive: true,
@@ -860,17 +870,15 @@ async function main(isolatedFile = undefined) {
         writeFileSync(join(runner, "regtest.mjs"), transformed.regtest);
         writeFileSync(join(runner, "lib", "setup", "arkd.mjs"), transformed.arkdSetup);
         const ports = Object.fromEntries(PORT_NAMES.map((name) => [name, 0]));
-        const emulatorEnvironment = { EMULATOR_LOG_LEVEL: "5" };
         const values = {
-            REGTEST_PROFILES: "emulator",
+            REGTEST_PROFILES: "ark",
             // Current regtest sets its own compose project from this; keep it
             // identical to the harness-injected `-p` so both agree.
             REGTEST_PROJECT: project,
             AUTOMINE_INTERVAL: "0",
             ...ARKD_DELAYS,
             ...ARKD_FEES,
-            ...emulatorEnvironment,
-            ...(options.emulatorImage ? { EMULATOR_IMAGE: options.emulatorImage } : {}),
+            ...ARKD_IMAGES,
             ARKD_PASSWORD: secrets[0],
             ARKD_WALLET_SIGNER_KEY: secrets[1],
             ...ports,
@@ -908,7 +916,7 @@ async function main(isolatedFile = undefined) {
         assertRenderedCompose(rendered, {
             project,
             services: SERVICES,
-            publishedPorts: 19,
+            publishedPorts: 18,
             network,
             daemonAssigned: true,
         });
@@ -937,15 +945,11 @@ async function main(isolatedFile = undefined) {
         const taxiImageDetails = (await jsonRun("docker", ["image", "inspect", taxiImage]))[0];
         if (taxiImageDetails?.Config?.Labels?.["dev.arkade-taxi.e2e-project"] !== project)
             throw new Error("Taxi image lacks the exact run ownership label");
-        await run(
-            process.execPath,
-            [state.runner, "start", "--env", envFile, "--profile", "emulator"],
-            {
-                env: childEnv,
-                timeoutMs: 900_000,
-                secrets,
-            },
-        );
+        await run(process.execPath, [state.runner, "start", "--env", envFile, "--profile", "ark"], {
+            env: childEnv,
+            timeoutMs: 900_000,
+            secrets,
+        });
         for (const [name, service, internal] of portBindings) {
             const published = await run(
                 "docker",
@@ -956,10 +960,12 @@ async function main(isolatedFile = undefined) {
         }
         assertResolvedPorts(ports, portBindings.length);
         const labels = await assertProjectLabels(project, SERVICES);
+        const native = assertNativeSigner(labels, ARKD_IMAGES);
+        // The CLTV evidence reads signer silence, which means nothing below debug.
         assertOwnedServiceEnvironment(labels, {
             project,
-            service: "emulator",
-            environment: emulatorEnvironment,
+            service: "arkd-signer",
+            environment: { ARKD_SIGNER_LOG_LEVEL: "5" },
         });
         const configuredArkDelays = assertConfiguredArkDelays(
             assertOwnedServiceEnvironment(labels, {
@@ -973,11 +979,8 @@ async function main(isolatedFile = undefined) {
         assertProjectNetwork(networkDetails[0], { project, network });
         const arkdUrl = `http://127.0.0.1:${ports.ARKD_PORT}`;
         const esploraUrl = `http://127.0.0.1:${ports.MEMPOOL_WEB_PORT}/api`;
-        const emulatorUrl = `http://127.0.0.1:${ports.EMULATOR_PORT}`;
-        const [arkInfo, emulatorInfo] = await Promise.all([
-            publicInfo(`${arkdUrl}/v1/info`, `arkade-regtest ${sha} arkd info`),
-            publicInfo(`${emulatorUrl}/v1/info`, `arkade-regtest ${sha} emulator info`),
-        ]);
+        const arkInfo = await publicInfo(`${arkdUrl}/v1/info`, `arkade-regtest ${sha} arkd info`);
+        native.arkdVersion = assertNativeArkdVersion(arkInfo.version);
         const intentFees = assertZeroIntentFees(arkInfo.fees);
         const bootstrapEnv = {
             ...childEnv,
@@ -1008,9 +1011,56 @@ async function main(isolatedFile = undefined) {
             { print: false },
         );
         const taxiEnv = join(secretDir, "taxi.env");
+        let delegatee;
+        if (isolatedFile === EXECUTOR_TEST) {
+            const executor = buildExecutorRunArgs({ project, network });
+            executorContainers = executor.containers;
+            await run("docker", executor.pg, { print: false });
+            await pollUntil({
+                label: "Executor database",
+                timeoutMs: 60_000,
+                intervalMs: 500,
+                signal: activeInterruption?.operationSignal(),
+                read: () =>
+                    run(
+                        "docker",
+                        ["exec", executor.containers[1], "pg_isready", "-U", "postgres"],
+                        {
+                            print: false,
+                            check: false,
+                        },
+                    ),
+                ready: (result) => result.code === 0,
+            });
+            await run("docker", executor.executor, { print: false });
+            const port = parsePublishedPort(
+                (
+                    await run("docker", ["port", executor.containers[0], "7080/tcp"], {
+                        print: false,
+                    })
+                ).stdout,
+            );
+            const hostUrl = `http://127.0.0.1:${port}`;
+            const info = await pollUntil({
+                label: "Executor /v1/info",
+                timeoutMs: 120_000,
+                intervalMs: 1_000,
+                signal: activeInterruption?.operationSignal(),
+                read: async () => {
+                    const response = await fetch(`${hostUrl}/v1/info`, {
+                        signal: operationFetchSignal(5_000),
+                    });
+                    return response.ok ? response.json() : undefined;
+                },
+                ready: (value) => value !== undefined,
+            });
+            const [details] = await jsonRun("docker", ["inspect", executor.containers[0]]);
+            if ((details.Config.Env ?? []).some((entry) => entry.startsWith("EXECUTOR_EMULATOR")))
+                throw new Error("the Executor runs with emulator configuration");
+            delegatee = { url: executor.url, hostUrl, image: EXECUTOR_IMAGES.executor, info };
+        }
         const proxyTargets = {
             arkd: arkdUrl,
-            emulator: emulatorUrl,
             esplora: new URL(esploraUrl).origin,
         };
         failureProxy = await createFailureProxy(proxyTargets);
@@ -1040,7 +1090,6 @@ await import("/app/dist/cli.js");
             TAXI_HTTP_PORT: "8080",
             TAXI_ADMIN_PORT: "8081",
             TAXI_ARKD_URL: `${proxyOrigin}/arkd`,
-            TAXI_EMULATOR_URL: `${proxyOrigin}/emulator`,
             TAXI_OPERATOR_PRIVKEY: actorSecrets.operator,
             TAXI_OPERATOR_MIN_RESERVE_SATS: "10000",
             TAXI_MIN_EXPIRY_HEADROOM_BLOCKS: MIN_EXPIRY_HEADROOM_BLOCKS,
@@ -1052,6 +1101,7 @@ await import("/app/dist/cli.js");
             TAXI_RECONCILE_INTERVAL_MS: "5000",
             TAXI_LOG_LEVEL: "debug",
             ...isolatedTaxiEnv,
+            ...(delegatee ? { TAXI_DELEGATEE_URL: delegatee.url } : {}),
         });
         await run(
             "docker",
@@ -1197,7 +1247,6 @@ await import("/app/dist/cli.js");
             id: taxiImageDetails.Id,
             digests: taxiImageDetails.RepoDigests ?? [],
         };
-        images.emulator.version = emulatorInfo.version;
         writeStackManifest(join(artifacts, "stack.json"), {
             startedAtUtc,
             regtest: { repository: REGTEST_REPOSITORY, branch: "master", sha },
@@ -1212,6 +1261,10 @@ await import("/app/dist/cli.js");
                 ports: redactSecrets(ports),
                 arkdDelays: configuredArkDelays,
                 intentFees,
+                native,
+                ...(delegatee
+                    ? { executor: { image: delegatee.image, version: delegatee.info?.version } }
+                    : {}),
             },
             images,
             fixtures,
@@ -1229,7 +1282,7 @@ await import("/app/dist/cli.js");
             TAXI_E2E_CONTROL_URL: `http://127.0.0.1:${controlServer.address().port}`,
             TAXI_E2E_ARKD_URL: arkdUrl,
             TAXI_E2E_ARKD_ADMIN_URL: `http://127.0.0.1:${ports.ARKD_ADMIN_PORT}`,
-            TAXI_E2E_EMULATOR_URL: emulatorUrl,
+            ...(delegatee ? { TAXI_E2E_EXECUTOR_URL: delegatee.hostUrl } : {}),
             TAXI_E2E_FIXTURE_FILE: fixtureFile,
             TAXI_E2E_SECRET_FILE: secretFile,
             TAXI_E2E_CLIENT_ENTRY: packs.entry,
@@ -1237,7 +1290,6 @@ await import("/app/dist/cli.js");
             TAXI_E2E_ARTIFACTS: artifacts,
             TAXI_DB_PATH: ":memory:",
             TAXI_ARKD_URL: arkdUrl,
-            TAXI_EMULATOR_URL: emulatorUrl,
             TAXI_OPERATOR_PRIVKEY: actorSecrets.operator,
             TAXI_OPERATOR_MIN_RESERVE_SATS: "10000",
             TAXI_MIN_EXPIRY_HEADROOM_BLOCKS: MIN_EXPIRY_HEADROOM_BLOCKS,
@@ -1420,6 +1472,20 @@ await import("/app/dist/cli.js");
             );
             if (inspected.stdout === project)
                 await run("docker", ["rm", "-f", taxiContainer], { print: false, check: false });
+        }
+        for (const container of executorContainers) {
+            const inspected = await run(
+                "docker",
+                [
+                    "inspect",
+                    container,
+                    "--format",
+                    '{{index .Config.Labels "dev.arkade-taxi.e2e-project"}}',
+                ],
+                { print: false, check: false },
+            );
+            if (inspected.stdout === project)
+                await run("docker", ["rm", "-f", container], { print: false, check: false });
         }
         if (taxiVolume) {
             const inspected = await run(

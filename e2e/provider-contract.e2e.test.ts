@@ -77,9 +77,9 @@ liveScenario("provider-contract", async () => {
         expect(verified.blockers).toEqual([]);
         const unroll: CSVMultisigTapscript.Type | undefined = verified.serverUnrollScript;
         expect(unroll?.script.length).toBeGreaterThan(0);
-        const emulator = await runtime.providers.emulatorProvider.getInfo();
-        expect(normalizeSigner(emulator.signerPubkey)).toBe(
-            Buffer.from(config.emulatorPubkey).toString("hex"),
+        expect(Object.keys(runtime.providers)).not.toContain("emulatorProvider");
+        expect(Buffer.from(config.serverPubkey).toString("hex")).toBe(
+            normalizeSigner(verified.info!.signerPubkey),
         );
         await runtime.refresh();
         const wallet = runtime.wallet;

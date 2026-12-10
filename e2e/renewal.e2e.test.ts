@@ -8,10 +8,10 @@ import {
     ArkAddress,
     EsploraProvider,
     RestArkProvider,
-    RestEmulatorProvider,
     RestIndexerProvider,
     SingleKey,
     Transaction,
+    arkade,
     isVtxoSpent,
     networks,
     type ExtendedVirtualCoin,
@@ -108,7 +108,6 @@ const spendableCoin = async (
 
 liveScenario("v2-covenant-batch-renewal", async () => {
     const arkdUrl = required("TAXI_E2E_ARKD_URL");
-    const emulatorUrl = required("TAXI_E2E_EMULATOR_URL");
     const esploraUrl = required("ARKADE_ESPLORA_URL");
     const cli = required("ARKADE_REGTEST_CLI");
     const config: RuntimeConfig = await resolveRuntimeConfig(
@@ -191,13 +190,12 @@ liveScenario("v2-covenant-batch-renewal", async () => {
         dust: config.dust,
         topup: config.dust,
         locktime: BigInt(now) + config.covenantDeadlineSeconds,
-        // What production resolves the seeded "either" rule to: a tree whose purchase
-        // leaf is disabled, which the artifact alone does not derive.
+        // What production resolves the seeded "either" rule to: a recycle-only covenant,
+        // whose mode is a literal the SDK's own derivation must reproduce to renew it.
         claimMode: "recycle",
     };
     const covenant = new DustCovenantScript({
         serverKey: config.serverPubkey,
-        emulatorKey: config.emulatorPubkey,
         params,
         vtxoMinAmount: config.vtxoMinAmount,
     });
@@ -299,7 +297,6 @@ liveScenario("v2-covenant-batch-renewal", async () => {
 
     const indexer = new RestIndexerProvider(arkdUrl);
     const arkProvider = new RestArkProvider(arkdUrl);
-    const emulator = new RestEmulatorProvider(emulatorUrl);
     const funded = await poll(
         "funded v2 covenant coin",
         async () => (await indexer.getVtxos({ outpoints: [submitted.outpoint] })).vtxos,
@@ -313,13 +310,12 @@ liveScenario("v2-covenant-batch-renewal", async () => {
     let renewed: Awaited<ReturnType<typeof renewCovenant>> | undefined;
     let renewalError: unknown;
     try {
-        renewed = await renewCovenant(
-            { arkProvider, emulator, indexer, network: networks[config.networkName] },
-            covenant,
-            funded,
-            covenantAddress,
-            { signal: abort.signal },
-        );
+        const client = await arkade.Arkade.connect({
+            arkade: arkProvider,
+            indexer,
+            network: networks[config.networkName],
+        });
+        renewed = await renewCovenant(client, covenant, funded, { signal: abort.signal });
     } catch (error) {
         renewalError = error;
     }

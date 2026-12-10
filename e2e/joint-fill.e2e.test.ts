@@ -4,7 +4,6 @@ import {
     ArkAddress,
     Extension,
     RestArkProvider,
-    RestEmulatorProvider,
     Transaction,
     asset,
     selectCoinsWithAsset,
@@ -12,8 +11,8 @@ import {
     type ExtendedVirtualCoin,
 } from "@arkade-os/sdk";
 import { buildOfferFillPlan } from "@arkade-os/swap";
-import { createOffer, decodeOffer, type FillFunding } from "@arkade-os/swap/protocol";
-import { tapScriptSigEntries } from "@arkade-taxi/client";
+import { createOffer, type FillFunding } from "@arkade-os/swap/protocol";
+import { createOperatorSubmitter, tapScriptSigEntries } from "@arkade-taxi/client";
 import {
     prepareJointSubmission,
     providerCosignerKey,
@@ -98,7 +97,7 @@ liveScenario("joint-fill-two-owner", async () => {
         const offer = await createOffer(maker.wallet, {
             wantAmount: WANT_UNITS,
             wantAsset,
-            emulatorPubkey: live.emulatorPin,
+            emulatorPubkey: live.operatorPin,
         });
         const fundingTxid = await maker.wallet.send({
             address: offer.address,
@@ -163,21 +162,18 @@ liveScenario("joint-fill-two-owner", async () => {
         };
         const prepared = prepareJointSubmission({ expected, partial: complete, ownerKeys });
         const arkInfo = await new RestArkProvider(arkdUrl).getInfo();
-        const pins = {
-            emulatorXOnly: hex.encode(decodeOffer(hex.decode(offer.offerHex)).emulatorPubkey),
-            serverXOnly: arkInfo.signerPubkey,
-        };
+        const pins = { serverXOnly: arkInfo.signerPubkey };
         const { txid, signedArkTx } = await submitJointFill({
             expected,
             prepared,
-            provider: new RestEmulatorProvider(required("TAXI_E2E_EMULATOR_URL")),
+            provider: createOperatorSubmitter(new RestArkProvider(arkdUrl)),
             pins,
             ownerKeys,
         });
         expect(txid).toBe(prepared.txid);
         const submitted = Transaction.fromPSBT(base64.decode(prepared.arkTx));
         expect(Extension.fromTx(submitted).getAssetPacket()).toBeDefined();
-        const tweaked = providerCosignerKey({ expected, emulatorXOnly: pins.emulatorXOnly });
+        const tweaked = providerCosignerKey({ expected, serverXOnly: pins.serverXOnly });
         const serverKey = hex.encode(toXOnly(hex.decode(pins.serverXOnly), "pin"));
         const covenantSigners = tapScriptSigEntries(
             Transaction.fromPSBT(base64.decode(signedArkTx)),

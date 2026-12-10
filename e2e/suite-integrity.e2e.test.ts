@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -43,8 +43,8 @@ for (const file of readdirSync(here).filter(
     visit(source);
 }
 
-it("registers all thirty live scenarios exactly once", () => {
-    expect(EXPECTED_TOTAL).toBe(30);
+it("registers all thirty-one live scenarios exactly once", () => {
+    expect(EXPECTED_TOTAL).toBe(31);
     expect(SCENARIOS).toHaveLength(EXPECTED_TOTAL);
     expect(new Set(SCENARIOS.map(({ id }) => id)).size).toBe(EXPECTED_TOTAL);
     expect(registrations.sort()).toEqual(SCENARIOS.map(({ id }) => id).sort());
@@ -52,4 +52,21 @@ it("registers all thirty live scenarios exactly once", () => {
 
 it("rejects unimplemented, skipped, todo, focused and unregistered tests", () => {
     expect(violations).toEqual([]);
+});
+
+it("ran with no emulator: the stack recorded none, and the Taxi advertises none", async () => {
+    const manifest = join(process.env.TAXI_E2E_ARTIFACTS ?? "", "stack.json");
+    expect(existsSync(manifest), "run through pnpm e2e:stack").toBe(true);
+    const { stack } = JSON.parse(readFileSync(manifest, "utf8"));
+    expect(stack.profiles).toEqual(["base", "ark"]);
+    expect(stack.native.emulatorAbsent).toBe(true);
+    expect(stack.native.services).not.toContain("emulator");
+    const [major, minor, patch] = /^v?(\d+)\.(\d+)\.(\d+)/
+        .exec(stack.native.arkdVersion)!
+        .slice(1)
+        .map(Number);
+    expect(major! * 1e6 + minor! * 1e3 + patch!).toBeGreaterThanOrEqual(9_027);
+    const info = await (await fetch(`${process.env.TAXI_E2E_BASE_URL}/v1/info`)).json();
+    expect(info).not.toHaveProperty("emulatorKey");
+    expect(info).not.toHaveProperty("emulatorUrl");
 });

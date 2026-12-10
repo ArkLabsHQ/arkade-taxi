@@ -16,6 +16,7 @@ const ISOLATED_SCENARIOS = [
     "fill-undersigned-foreign-input",
     "fill-pending-accepted-quarantine",
     "covenant-keeper-renewal-claim",
+    "covenant-executor-renewal-claim",
 ];
 
 export function readScenarioIds(mode = "full") {
@@ -106,7 +107,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         const ids = isolatedFile ? isolatedScenarioIds(isolatedFile) : readScenarioIds(mode);
         const results = JSON.parse(readFileSync(args[0] ?? "e2e-results.json", "utf8"));
         // The integrity file runs with the shared suite only.
-        const problems = validateResults(results, ids, mode === "isolated" ? 0 : 2);
+        const problems = validateResults(results, ids, mode === "isolated" ? 0 : 3);
         if (problems.length) throw new Error(problems.join("; "));
         console.log(
             `e2e (${mode}): ${ids.length} scenarios passed, 0 failed, 0 skipped; ${results.numPassedTests} total assertions`,

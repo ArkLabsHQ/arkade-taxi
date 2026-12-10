@@ -15,6 +15,8 @@ import {
     assertPackResult,
     assertPortBindingContract,
     assertConfiguredArkDelays,
+    assertNativeArkdVersion,
+    assertNativeSigner,
     assertOwnedServiceEnvironment,
     assertVolumeDeletionCandidates,
     assertRenderedCompose,
@@ -57,7 +59,7 @@ import {
     withoutMempoolMiningAnalytics,
 } from "../lib/harness.mjs";
 import { settleSelectedFunding } from "../e2e-settle.mjs";
-import { ARKD_DELAYS, ARKD_FEES, assertZeroIntentFees } from "../e2e-stack.mjs";
+import { ARKD_DELAYS, ARKD_FEES, ARKD_IMAGES, assertZeroIntentFees } from "../e2e-stack.mjs";
 import {
     assertDelegateLeaf,
     createActorWallets,
@@ -402,9 +404,46 @@ describe("SDK runtime", () => {
         );
     });
 
-    it("uses arkade-regtest's SDK-pinned emulator identity", () => {
+    it("starts no emulator and pins arkd 0.9.27 by digest", () => {
         const stack = readFileSync(new URL("../e2e-stack.mjs", import.meta.url), "utf8");
-        expect(stack).not.toContain("EMULATOR_SECRET_KEY");
+        expect(stack).not.toMatch(/["']emulator["']|EMULATOR_/);
+        for (const [name, image] of Object.entries(ARKD_IMAGES))
+            expect(image, name).toMatch(
+                /^ghcr\.io\/arkade-os\/arkd(-signer|-wallet)?:v0\.9\.27@sha256:[0-9a-f]{64}$/,
+            );
+    });
+
+    it("refuses a stack running an emulator or unpinned arkd images", () => {
+        const container = (service: string, image = `${service}:latest`) => ({
+            Config: { Image: image, Labels: { "com.docker.compose.service": service } },
+        });
+        const pinned = [
+            container("arkd", ARKD_IMAGES.ARKD_IMAGE),
+            container("arkd-signer", ARKD_IMAGES.ARKD_SIGNER_IMAGE),
+            container("arkd-wallet", ARKD_IMAGES.ARKD_WALLET_IMAGE),
+            container("bitcoin"),
+        ];
+        expect(assertNativeSigner(pinned, ARKD_IMAGES)).toMatchObject({
+            emulatorAbsent: true,
+            services: ["arkd", "arkd-signer", "arkd-wallet", "bitcoin"],
+        });
+        expect(() => assertNativeSigner([...pinned, container("emulator")], ARKD_IMAGES)).toThrow(
+            /emulator container/,
+        );
+        expect(() =>
+            assertNativeSigner([container("arkd"), ...pinned.slice(1)], ARKD_IMAGES),
+        ).toThrow(/arkd does not run the pinned image/);
+    });
+
+    it.each([
+        ["v0.9.27", true],
+        ["0.10.1", true],
+        ["v0.9.26", false],
+        ["", false],
+        ["dev", false],
+    ])("requires a stack arkd at 0.9.27 or later (%j)", (version, accepted) => {
+        if (accepted) expect(assertNativeArkdVersion(version)).toBe(version);
+        else expect(() => assertNativeArkdVersion(version)).toThrow(/below 0\.9\.27/);
     });
 
     it("enables EventSource for Vitest without discarding existing Node options", () => {
@@ -451,11 +490,8 @@ describe("package manager process boundary", () => {
 
     it("allows only the explicit local direct suite and preserves the complete CI gate", () => {
         expect(resolveE2eOptions([], { ci: "true" }).tests).toEqual(task12Tests);
-        const direct = resolveE2eOptions(["--direct", "--emulator-image", "emulator:local"], {
-            ci: "",
-        });
+        const direct = resolveE2eOptions(["--direct"], { ci: "" });
         expect(direct.mode).toBe("direct");
-        expect(direct.emulatorImage).toBe("emulator:local");
         expect(direct.tests).toEqual(
             task12Tests.filter(
                 (path) => !/\/(joint-fill|receiver-paid|receiver-paid-fill)\.e2e\./.test(path),
@@ -467,12 +503,13 @@ describe("package manager process boundary", () => {
                 "e2e/fill-undersigned.e2e.test.ts",
                 "e2e/fill-pending.e2e.test.ts",
                 "e2e/keeper-renewal.e2e.test.ts",
+                "e2e/executor-renewal.e2e.test.ts",
             ]);
         for (const args of [
             ["--direct", task12Tests[0]],
             ["--direct", "--direct"],
             ["--wallet", "/wallet"],
-            ["--emulator-image"],
+            ["--emulator-image", "emulator:local"],
             ["--unknown"],
         ])
             expect(() => resolveE2eOptions(args, { ci: "" })).toThrow();
@@ -820,7 +857,7 @@ describe("isolated regtest sources", () => {
         );
     });
 
-    it("discovers the emulator closure from the extracted profiles module", () => {
+    it("discovers the ark and emulator closures from the extracted profiles module", () => {
         const cli = `import { fail } from './log.mjs';
 
 export const PROFILE_DEPS = {
@@ -834,6 +871,7 @@ export const PROFILE_DEPS = {
             "ark",
             "emulator",
         ]);
+        expect(discoverProfileClosure(cli, "ark", "b3f83b2")).toEqual(["base", "ark"]);
     });
 
     it("discovers selected published-port bindings from the checked-out Compose files", () => {

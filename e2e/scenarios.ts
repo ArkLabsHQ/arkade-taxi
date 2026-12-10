@@ -98,7 +98,7 @@ export const SCENARIOS = [
     },
     {
         id: "receiver-paid-direct-fill-claim",
-        title: "ordinary native multisig inputs fill a receive quote without an emulator submission",
+        title: "ordinary native multisig inputs fill a receive quote through arkd alone",
     },
     {
         id: "fill-pending-accepted-quarantine",
@@ -115,7 +115,7 @@ export const SCENARIOS = [
     },
     {
         id: "covenant-unilateral-exit-with-arkd-down",
-        title: "sender and Taxi exit an unrolled covenant on-chain with arkd and the emulator down",
+        title: "sender and Taxi exit an unrolled covenant on-chain with arkd and its signer down",
         timeout: 600_000,
     },
     {
@@ -123,9 +123,14 @@ export const SCENARIOS = [
         title: "the Taxi's keeper renews a short-lived covenant once, and its receiver claims the renewed coin",
         timeout: 1_800_000,
     },
+    {
+        id: "covenant-executor-renewal-claim",
+        title: "a live Executor renews an asset covenant with no emulator, and its receiver claims the renewed coin",
+        timeout: 900_000,
+    },
 ] as const;
 
-export const EXPECTED_TOTAL = 30;
+export const EXPECTED_TOTAL = 31;
 
 export function liveScenario(id: string, fn: () => void | Promise<void>): void {
     const scenario = SCENARIOS.find((item) => item.id === id);

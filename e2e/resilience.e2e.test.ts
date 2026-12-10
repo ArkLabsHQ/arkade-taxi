@@ -42,8 +42,6 @@ const covenantExpiry = async (live: Live, locked: Locked) => {
     return Number(expiry.value);
 };
 
-const emulatorSubmits = async () => (await control("events")).submissionCounts.emulator;
-
 const arkdSubmits = async () => (await control("events")).submissionCounts.arkd;
 
 const resumeAfterFault = async () => {
@@ -364,7 +362,7 @@ liveScenario("restart-locked-recovery", async () => {
     await restart();
     await ready();
     expect((await rowFor(locked.quote.transferId)).outpoint).toEqual(before.outpoint);
-    const submits = await emulatorSubmits();
+    const submits = await arkdSubmits();
     await mineTo(live, Number(locked.quote.params.locktime) + 1);
     const recovered = await poll(
         "restart catch-up recovery",
@@ -378,7 +376,7 @@ liveScenario("restart-locked-recovery", async () => {
             .getAssetPacket()!
             .groups[0]!.outputs.map((output) => [output.vout, output.amount]),
     ).toEqual([[0, 100n]]);
-    expect(await emulatorSubmits()).toBe(submits + 1);
+    expect(await arkdSubmits()).toBe(submits + 1);
     const tip = await live.actors.sender.wallet.onchainProvider.getChainTip();
     expect(tip.time).toBeLessThan(expiry);
 });
@@ -394,8 +392,8 @@ liveScenario("near-expiry-auto-pause", async () => {
     expect(row.batchExpiry).toBeUndefined();
     const expiry = await covenantExpiry(live, locked);
     await control("configure", {
-        target: "emulator",
-        path: "/v1/tx",
+        target: "arkd",
+        path: "/v1/tx/submit",
         mode: "pause",
         phase: "request",
         method: "POST",

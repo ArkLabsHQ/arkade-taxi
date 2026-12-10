@@ -65,7 +65,6 @@ liveScenario("fill-pending-accepted-quarantine", async () => {
         const afterDrop = await directCounters();
         expect(afterDrop.submit - before.submit).toBe(1);
         expect(afterDrop.finalize - before.finalize).toBe(0);
-        expect(afterDrop.emulator - before.emulator).toBe(0);
         const bound = await live.client.getReceiveQuote(quote.quoteId);
         expect(bound.state).toBe("bound");
         expect(bound.boundFillId).toBeTruthy();
@@ -153,7 +152,6 @@ liveScenario("fill-pending-accepted-quarantine", async () => {
                     paymentSats: request.paymentSats,
                 },
                 trustedServerKey: hex.decode(live.info.serverKey),
-                trustedEmulatorKey: hex.decode(live.info.emulatorKey),
                 trustedServerUnrollScript: live.unroll.script,
                 vtxoMinAmount: BigInt(live.info.vtxoMinAmount),
                 hrp: "tark",
@@ -224,7 +222,6 @@ liveScenario("fill-pending-accepted-quarantine", async () => {
         const afterSettlement = await directCounters();
         expect(afterSettlement.submit).toBe(afterDrop.submit);
         expect(afterSettlement.finalize).toBe(afterDrop.finalize);
-        expect(afterSettlement.emulator).toBe(afterDrop.emulator);
         const money = await recycleDirectFill(prepared);
         Object.assign(observed, {
             quoteId: quote.quoteId,

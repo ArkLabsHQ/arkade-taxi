@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { expect } from "vitest";
-import { RestEmulatorProvider, Transaction } from "@arkade-os/sdk";
+import { RestArkProvider, Transaction } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import type { Advance } from "@arkade-taxi/core";
 import { loanSats, lockupSats } from "@arkade-taxi/covenant";
@@ -123,11 +123,12 @@ liveScenario("premature-recovery-rejected", async () => {
         expect(Transaction.fromPSBT(base64.decode(intent.arkTx)).id).toBe(intent.expectedTxid);
         const tip = await live.actors.sender.wallet.onchainProvider.getChainTip();
         expect(BigInt(tip.time)).toBeLessThan(BigInt(locked.quote.params.locktime));
-        const emulator = new RestEmulatorProvider(required("TAXI_E2E_EMULATOR_URL"));
+        const arkd = new RestArkProvider(required("TAXI_E2E_ARKD_URL"));
+        await arkd.getInfo();
         const startedAt = Date.now();
         let rejection: unknown;
         try {
-            await emulator.submitTx(intent.arkTx, intent.checkpoints);
+            await arkd.submitTx(intent.arkTx, intent.checkpoints);
         } catch (error) {
             rejection = error;
         }
@@ -141,8 +142,6 @@ liveScenario("premature-recovery-rejected", async () => {
             async () => {
                 const observation = {
                     ...window,
-                    emulatorSdkVersion: JSON.parse(readFileSync(artifactPath("stack.json"), "utf8"))
-                        .images.emulator.version,
                     txid: intent.expectedTxid,
                     locktime: locked.quote.params.locktime,
                     currentBlocktime: String(tip.time),
@@ -155,7 +154,7 @@ liveScenario("premature-recovery-rejected", async () => {
                         {
                             ...observation,
                             error:
-                                rejection instanceof Error ? rejection.message : String(rejection),
+                                rejection instanceof Error ? { ...rejection } : String(rejection),
                         },
                         null,
                         2,
@@ -219,7 +218,7 @@ liveScenario("sweeper-recovery-after-locktime", async () => {
         expect(row.recoveryPhase).toBe("submitted");
         const lockup = lockupSats(locked.verified.params);
         const owed = lockup - loanSats(locked.verified.params);
-        // Payout, emulator packet, anchor: the payer is repaid through custody.
+        // Payout, script packet, anchor: the payer is repaid through custody.
         expect(tx.outputsLength).toBe(3);
         expectReceipt(tx, 0, lockup, live.info.operatorKey);
         expect(row.batchExpiry).toBeUndefined();

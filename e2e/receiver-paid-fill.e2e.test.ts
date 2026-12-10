@@ -118,14 +118,13 @@ liveScenario("receiver-paid-fill-claim", async () => {
                   : "caller",
             keys: signers(settled, index),
         }));
-        // Every input is signed, and the gated deposit by its fulfill leaf's three keys:
-        // the emulator's tweaked one, never the raw one.
+        // Every input is signed, and the gated deposit by its fulfill leaf's keys: the
+        // taker, and arkd's key both plain and tweaked by the deposit's script.
         for (const input of signatures) expect(input.keys.length).toBeGreaterThan(0);
         const gated = signatures.filter((input) => input.owner === "gated");
         expect(gated.length).toBeGreaterThan(0);
         for (const input of gated) {
             expect([...input.keys].sort()).toEqual([takerKey, live.info.serverKey, gateKey].sort());
-            expect(input.keys).not.toContain(live.info.emulatorKey);
         }
 
         const { claim, transfer } = await claimFromFeed(
@@ -176,7 +175,6 @@ liveScenario("receiver-paid-fill-claim", async () => {
             operatorScript: quote.operatorScript,
             taxiInputIndexes,
             signatures,
-            emulatorKey: live.info.emulatorKey,
             serverKey: live.info.serverKey,
             takerKey,
             gateKey,

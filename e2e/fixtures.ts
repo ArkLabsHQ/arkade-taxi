@@ -1,6 +1,6 @@
 import type { CovenantSpendConfig, CovenantTransfer } from "@arkade-taxi/client";
 import { mineBlocks } from "../scripts/e2e-mine.mjs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "vitest";
@@ -8,13 +8,11 @@ import {
     ArkAddress,
     Extension,
     RestArkProvider,
-    RestEmulatorProvider,
     RestIndexerProvider,
     Transaction,
     VtxoScript,
     asset,
     assertValidServerUnrollScript,
-    defaultEmulatorPubkey,
     networks,
     scriptFromTapLeafScript,
     type ExtendedVirtualCoin,
@@ -26,7 +24,7 @@ import { TaxiClient, verifyQuote, type VerifyQuoteArgs } from "@arkade-taxi/clie
 import { hexToBytes, type FundingInputValue } from "@arkade-taxi/protocol";
 import { base64, hex } from "@scure/base";
 import { createActorWallets, disposeActorWallets, expiryOf } from "../scripts/e2e-wallets.mjs";
-import { routeProviderFetch } from "../scripts/lib/harness.mjs";
+import { captureOwnedTaxiLogs, routeProviderFetch, taxiLogArgs } from "../scripts/lib/harness.mjs";
 import { preEffectRequest, submitWithReadiness, type AdmissionWindow } from "./admission";
 import {
     assertScenarioBoundary,
@@ -220,21 +218,19 @@ export async function openLive() {
     const fixture = JSON.parse(readFileSync(required("TAXI_E2E_FIXTURE_FILE"), "utf8"));
     const secrets = JSON.parse(readFileSync(required("TAXI_E2E_SECRET_FILE"), "utf8"));
     const arkdUrl = required("TAXI_E2E_ARKD_URL");
-    const emulatorUrl = required("TAXI_E2E_EMULATOR_URL");
     const actors = (await createActorWallets(secrets, {
         arkdUrl,
         esploraUrl: required("ARKADE_ESPLORA_URL"),
     })) as Record<string, { identity: SingleKey; wallet: Wallet }>;
     const client = new TaxiClient({ baseUrl: required("TAXI_E2E_BASE_URL") });
-    const [info, arkInfo, emulatorInfo] = await Promise.all([
+    const [info, arkInfo] = await Promise.all([
         client.info(),
         new RestArkProvider(arkdUrl).getInfo(),
-        new RestEmulatorProvider(emulatorUrl).getInfo(),
     ]);
     const xOnly = (key: string) =>
         key.length === 66 ? key.slice(2).toLowerCase() : key.toLowerCase();
     expect(xOnly(arkInfo.signerPubkey)).toBe(info.serverKey);
-    expect(xOnly(emulatorInfo.signerPubkey)).toBe(info.emulatorKey);
+    expect(Object.keys(info).filter((key) => /emulator/i.test(key))).toEqual([]);
     const network = networks[arkInfo.network as keyof typeof networks];
     const unroll = assertValidServerUnrollScript(
         arkInfo.checkpointTapscript,
@@ -273,7 +269,6 @@ export async function openLive() {
             },
             {
                 serverKey: hex.decode(info.serverKey),
-                emulatorKey: hex.decode(info.emulatorKey),
                 operatorKey: hex.decode(info.operatorKey),
                 vtxoMinAmount: BigInt(info.vtxoMinAmount),
                 hrp: "tark",
@@ -289,12 +284,12 @@ export async function openLive() {
         arkInfo,
         assetId,
         unroll,
-        emulatorPin: defaultEmulatorPubkey(network),
+        // An offer's script cosigner: arkd's own key, as swap 0.1.23 defaults it.
+        operatorPin: arkInfo.signerPubkey,
         owned,
         indexer: new RestIndexerProvider(arkdUrl),
         config: {
             arkdUrl: info.arkdUrl,
-            emulatorUrl: info.emulatorUrl,
             network: arkInfo.network,
             serverUnrollScript: hex.encode(unroll.script),
         },
@@ -336,7 +331,6 @@ export async function openLive() {
                             }
                             const spendConfig = {
                                 arkdUrl: info.arkdUrl,
-                                emulatorUrl: info.emulatorUrl,
                                 network: arkInfo.network,
                                 serverUnrollScript: hex.encode(unroll.script),
                             };
@@ -443,10 +437,7 @@ export async function openLive() {
             }),
         ),
     });
-    globalThis.fetch = routeProviderFetch(originalFetch, [
-        [info.arkdUrl, arkdUrl],
-        [info.emulatorUrl, emulatorUrl],
-    ]);
+    globalThis.fetch = routeProviderFetch(originalFetch, [[info.arkdUrl, arkdUrl]]);
     await ready();
     return live;
 }
@@ -534,7 +525,6 @@ export async function quoteFor(
             ...(paymentSats !== undefined ? { paymentSats } : {}),
         },
         trustedServerKey: hexToBytes(live.info.serverKey, "serverKey"),
-        trustedEmulatorKey: hexToBytes(live.info.emulatorKey, "emulatorKey"),
         vtxoMinAmount: BigInt(live.info.vtxoMinAmount),
         hrp: "tark",
         senderInputs,
@@ -682,7 +672,6 @@ export async function claimFromFeed(
         },
         {
             serverKey: hex.decode(live.info.serverKey),
-            emulatorKey: hex.decode(live.info.emulatorKey),
             operatorKey: hex.decode(live.info.operatorKey),
             vtxoMinAmount: BigInt(live.info.vtxoMinAmount),
             hrp: "tark",
@@ -751,3 +740,35 @@ export async function releaseBound(live: Live, id: string, unlock: () => Promise
         120_000,
     );
 }
+
+const docker = (args: string[]) => {
+    const result = spawnSync("docker", args, { encoding: "utf8", maxBuffer: 64 << 20 });
+    if (result.status !== 0) throw new Error(`docker ${args[0]} failed: ${result.stderr}`);
+    return { stdout: result.stdout, stderr: result.stderr };
+};
+
+/** What the run's own Taxi container logged about one advance's renewals. */
+export const keeperLog = async (advanceId: string) => {
+    const project = required("TAXI_E2E_PROJECT");
+    const logs: string = await captureOwnedTaxiLogs({
+        container: `${project}-taxi`,
+        project,
+        inspect: async (name: string) =>
+            docker([
+                "inspect",
+                "--format",
+                '{{index .Config.Labels "dev.arkade-taxi.e2e-project"}}',
+                name,
+            ]).stdout,
+        readLogs: async (name: string) => docker(taxiLogArgs(name)),
+    });
+    const entries = logs.split("\n").flatMap((line) => {
+        try {
+            return [JSON.parse(line.slice(line.indexOf("{")))];
+        } catch {
+            return [];
+        }
+    });
+    const of = (msg: string) => entries.filter((e) => e.msg === msg && e.advanceId === advanceId);
+    return { renewed: of("covenant renewed"), failed: of("covenant renewal failed") };
+};

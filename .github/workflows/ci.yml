@@ -26,6 +26,12 @@ jobs:
             - run: pnpm lint
             - run: pnpm test
             - run: pnpm format:check
+            # arkd's own signer replaced the emulator; only the SDK's packet class keeps the name.
+            - name: No emulator in package sources
+              run: |
+                  if git grep -inE 'emulator' packages/*/src | grep -vE 'EmulatorPacket|getEmulatorPacket'; then
+                    exit 1
+                  fi
 
     vectors:
         runs-on: ubuntu-latest

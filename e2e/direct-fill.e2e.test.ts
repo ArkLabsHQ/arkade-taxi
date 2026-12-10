@@ -31,7 +31,6 @@ liveScenario("receiver-paid-direct-fill-claim", async () => {
         const after = await directCounters();
         expect(after.submit - before.submit).toBe(1);
         expect(after.finalize - before.finalize).toBe(1);
-        expect(after.emulator - before.emulator).toBe(0);
         const callerKey = hex.encode(await prepared.caller.identity.xOnlyPublicKey());
         const taxiKey = hex.encode(await live.actors.operator.identity.xOnlyPublicKey());
         for (const input of settled.signatures)

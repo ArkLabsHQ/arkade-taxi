@@ -288,7 +288,6 @@ async function receiverSseClaim(mode: "recycle" | "purchase") {
                     fareId: "receiver-usdt",
                     claimMode: mode,
                     trustedServerKey: hex.decode(live.info.serverKey),
-                    trustedEmulatorKey: hex.decode(live.info.emulatorKey),
                     trustedServerUnrollScript: live.unroll.script,
                     vtxoMinAmount: 1n,
                     hrp: "tark",
@@ -370,7 +369,6 @@ async function receiverSseClaim(mode: "recycle" | "purchase") {
             { receiverAddress, assetId, assetUnits: 200_000_000n, claimMode: mode },
             {
                 serverKey: hex.decode(live.info.serverKey),
-                emulatorKey: hex.decode(live.info.emulatorKey),
                 operatorKey: hex.decode(live.info.operatorKey),
                 vtxoMinAmount: 1n,
                 hrp: "tark",
@@ -530,7 +528,6 @@ async function receiverSseClaim(mode: "recycle" | "purchase") {
             { receiverAddress: receiverAddresses[1]!, claimMode: "purchase" },
             {
                 serverKey: hex.decode(live.info.serverKey),
-                emulatorKey: hex.decode(live.info.emulatorKey),
                 operatorKey: hex.decode(live.info.operatorKey),
                 vtxoMinAmount: 1n,
                 hrp: "tark",

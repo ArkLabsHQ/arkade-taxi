@@ -1,9 +1,9 @@
 /**
- * Derive a covenant against a LIVE arkd and emulator, and check the parameters
- * this deployment would actually be quoted under. Read-only: it opens no
- * wallet, signs nothing and submits nothing.
+ * Derive a covenant against a LIVE arkd, and check the parameters this
+ * deployment would actually be quoted under. Read-only: it opens no wallet,
+ * signs nothing and submits nothing.
  *
- *   node scripts/probe-live.mjs [arkdUrl] [emulatorUrl]
+ *   node scripts/probe-live.mjs [arkdUrl]
  */
 
 import {
@@ -16,7 +16,6 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { hex } from "@scure/base";
 
 const ARKD = process.argv[2] ?? "http://127.0.0.1:7070";
-const EMULATOR = process.argv[3] ?? "http://127.0.0.1:7073";
 
 const get = async (url) => {
     const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
@@ -24,27 +23,23 @@ const get = async (url) => {
     return res.json();
 };
 
-// arkd and the emulator publish COMPRESSED keys; every covenant leaf takes
+// arkd publishes a COMPRESSED key; every covenant leaf takes
 // x-only. Dropping the parity byte is the conversion, not a truncation.
 const xonly = (compressed) => hex.decode(compressed).slice(1);
 
 const key = (seed) => schnorr.getPublicKey(new Uint8Array(32).fill(seed));
 
 const info = await get(`${ARKD}/v1/info`);
-const emu = await get(`${EMULATOR}/v1/info`);
 
 const serverKey = xonly(info.signerPubkey);
-const emulatorKey = xonly(emu.signerPubkey);
 const dust = BigInt(info.dust);
 const vtxoMinAmount = BigInt(info.vtxoMinAmount);
 
 console.log(`arkd      ${info.version}  network=${info.network}`);
-console.log(`emulator  ${emu.version}`);
 console.log(
     `dust=${dust}  vtxoMinAmount=${vtxoMinAmount}  subDustWindowOpen=${vtxoMinAmount < dust}`,
 );
-console.log(`serverKey   ${hex.encode(serverKey)}`);
-console.log(`emulatorKey ${hex.encode(emulatorKey)}\n`);
+console.log(`serverKey   ${hex.encode(serverKey)}\n`);
 
 const params = {
     receiverKey: key(1),
@@ -62,7 +57,7 @@ for (const [label, p] of [
     ["bitcoin", params],
     ["asset", { ...params, assetId: { txid: new Uint8Array(32).fill(0x11), groupIndex: 0 } }],
 ]) {
-    const script = new DustCovenantScript({ serverKey, emulatorKey, params: p, vtxoMinAmount });
+    const script = new DustCovenantScript({ serverKey, params: p, vtxoMinAmount });
     const { covenant } = script;
 
     console.log(`--- ${label} variant ---`);
@@ -74,7 +69,7 @@ for (const [label, p] of [
     console.log(`  artifact fns ${DUST_COVENANT_ARTIFACT.functions.map((f) => f.name).join(", ")}`);
 
     // Decoding proves the bytes are a well-formed Arkade script under the same
-    // opcode table the emulator runs, not merely a buffer we produced.
+    // opcode table arkd's signer runs, not merely a buffer we produced.
     const decoded = arkade.ArkadeScript.decode(covenant.recycle);
     console.log(`  recycle asm  ${decoded.length} tokens, first=${decoded[0]}\n`);
 }

@@ -22,17 +22,15 @@ async function setup(serve?: (request: IncomingMessage, response: ServerResponse
     const address = upstream.address() as { port: number };
     const proxy = await createFailureProxy({
         arkd: `http://127.0.0.1:${address.port}`,
-        emulator: `http://127.0.0.1:${address.port}`,
+        esplora: `http://127.0.0.1:${address.port}`,
     });
     cleanup.push(proxy.close);
     return { proxy, effects: () => effects };
 }
 
-it.each([
-    ["arkd", "/v1/tx/submit", "emulator"],
-    ["emulator", "/v1/tx", "arkd"],
-])("retains %s submission counts after event eviction and reset", async (target, path, other) => {
+it("retains arkd submission counts after event eviction and reset", async () => {
     const { proxy } = await setup();
+    const path = "/v1/tx/submit";
     const request = async (service: string, endpoint: string, method: string) => {
         const response = await fetch(`${proxy.url}/${service}${endpoint}`, { method });
         expect(response.status).toBe(200);
@@ -41,30 +39,27 @@ it.each([
     const retainedSubmits = () =>
         proxy.events.filter(
             (event: any) =>
-                event.target === target &&
+                event.target === "arkd" &&
                 event.path === path &&
                 event.method === "POST" &&
                 event.action === "forwarded",
         );
-    await request(target, `${path}?probe=1`, "POST");
+    await request("arkd", `${path}?probe=1`, "POST");
     expect(retainedSubmits()).toHaveLength(1);
     const first = proxy.submissionCounts;
     for (let index = 1; index < 30000; index++)
         proxy.events.push({ target: "arkd", path: "/read", method: "GET", action: "forwarded" });
-    await request(target, path, "GET");
-    await request(other, path, "POST");
-    await request(target, `${path}/extra`, "POST");
+    await request("arkd", path, "GET");
+    await request("esplora", path, "POST");
+    await request("arkd", `${path}/extra`, "POST");
     expect(proxy.events).toHaveLength(30000);
     expect(retainedSubmits()).toHaveLength(0);
-    expect(proxy.submissionCounts).toEqual({
-        arkd: target === "arkd" ? 1 : 0,
-        emulator: target === "emulator" ? 1 : 0,
-    });
+    expect(proxy.submissionCounts).toEqual({ arkd: 1 });
     proxy.reset();
     expect(proxy.submissionCounts).toEqual(first);
-    await request(target, path, "POST");
-    expect(proxy.submissionCounts).toEqual({ ...first, [target]: 2 });
-    expect(first[target]).toBe(1);
+    await request("arkd", path, "POST");
+    expect(proxy.submissionCounts).toEqual({ arkd: 2 });
+    expect(first).toEqual({ arkd: 1 });
 });
 
 it("drops exactly one response after the upstream mutation completed", async () => {
@@ -252,7 +247,7 @@ it("delays only the selected output projection while preserving real upstream re
 it.each([
     { method: "POST" },
     { method: undefined },
-    { target: "emulator" },
+    { target: "esplora" },
     { path: "/v1/tx/submit" },
     { query: {} },
     { query: { outpoints: "invalid" } },

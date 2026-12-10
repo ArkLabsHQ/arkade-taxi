@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { expect } from "vitest";
@@ -11,7 +10,6 @@ import {
 import { lockupSats } from "@arkade-taxi/covenant";
 import { hex } from "@scure/base";
 import { renewedCovenantSource, txidOf } from "../packages/app/src/arkade/recovery";
-import { captureOwnedTaxiLogs, taxiLogArgs } from "../scripts/lib/harness.mjs";
 import { settleWithin } from "../scripts/e2e-settle.mjs";
 import { createActorWallets, disposeActorWallets } from "../scripts/e2e-wallets.mjs";
 import { liveScenario } from "./scenarios";
@@ -19,6 +17,7 @@ import {
     admin,
     artifactPath,
     expectReceipt,
+    keeperLog,
     lock,
     openLive,
     poll,
@@ -41,38 +40,6 @@ const SHORT_TREE = "1024";
 const SDK_REGTEST_FLOOR = 6000n;
 const FRESH_WAIT_MS = 90_000;
 const PAYMENT_SATS = 329n;
-
-const docker = (args: string[]) => {
-    const result = spawnSync("docker", args, { encoding: "utf8", maxBuffer: 64 << 20 });
-    if (result.status !== 0) throw new Error(`docker ${args[0]} failed: ${result.stderr}`);
-    return { stdout: result.stdout, stderr: result.stderr };
-};
-
-/** What the run's own Taxi container logged about one advance's renewals. */
-const keeperLog = async (advanceId: string) => {
-    const project = required("TAXI_E2E_PROJECT");
-    const logs: string = await captureOwnedTaxiLogs({
-        container: `${project}-taxi`,
-        project,
-        inspect: async (name: string) =>
-            docker([
-                "inspect",
-                "--format",
-                '{{index .Config.Labels "dev.arkade-taxi.e2e-project"}}',
-                name,
-            ]).stdout,
-        readLogs: async (name: string) => docker(taxiLogArgs(name)),
-    });
-    const entries = logs.split("\n").flatMap((line) => {
-        try {
-            return [JSON.parse(line.slice(line.indexOf("{")))];
-        } catch {
-            return [];
-        }
-    });
-    const of = (msg: string) => entries.filter((e) => e.msg === msg && e.advanceId === advanceId);
-    return { renewed: of("covenant renewed"), failed: of("covenant renewal failed") };
-};
 
 const treeExpiry = async (update?: string): Promise<string> => {
     const response = await fetch(
@@ -227,7 +194,6 @@ liveScenario("covenant-keeper-renewal-claim", async () => {
             { receiverAddress: bobAddress, claimMode: "recycle" },
             {
                 serverKey: hex.decode(live.info.serverKey),
-                emulatorKey: hex.decode(live.info.emulatorKey),
                 operatorKey: hex.decode(live.info.operatorKey),
                 vtxoMinAmount: BigInt(live.info.vtxoMinAmount),
                 hrp: "tark",
