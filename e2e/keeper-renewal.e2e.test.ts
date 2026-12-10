@@ -1,30 +1,18 @@
-import { writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { expect } from "vitest";
-import { isVtxoSpent, Transaction } from "@arkade-os/sdk";
+import { Transaction } from "@arkade-os/sdk";
 import { lockupSats } from "@arkade-taxi/covenant";
 import { hex } from "@scure/base";
 import { renewedCovenantSource, txidOf } from "../packages/app/src/arkade/recovery";
 import { liveScenario } from "./scenarios";
+import { admin, keeperLog, lifeOf, poll, SDK_REGTEST_FLOOR, walletBalance } from "./fixtures";
 import {
-    admin,
-    artifactPath,
-    expectReceipt,
-    keeperLog,
-    lifeOf,
-    lock,
-    openLive,
-    poll,
-    quoteFor,
-    recycleWith,
-    required,
-    SDK_REGTEST_FLOOR,
-    settleOnShortTree,
-    sizedSender,
-    transaction,
-    walletBalance,
-    type Live,
-} from "./fixtures";
+    coinAt,
+    expectSuccessor,
+    lockOnShortTree,
+    recycleSuccessor,
+    withRenewalEvidence,
+} from "./renewalSupport";
 
 /**
  * The keeper only renews into a batch the SDK accepts, at least 6000 s on regtest, and the
@@ -36,72 +24,19 @@ const SHORT_TREE = "1024";
 const FRESH_WAIT_MS = 90_000;
 const PAYMENT_SATS = 329n;
 
-const coinAt = async (live: Live, outpoint: { txid: string; vout: number }) =>
-    (await live.indexer.getVtxos({ outpoints: [outpoint] })).vtxos[0]!;
-
-liveScenario("covenant-keeper-renewal-claim", async () => {
-    const live = await openLive();
-    const evidence: Record<string, any> = { project: required("TAXI_E2E_PROJECT") };
-    try {
-        const alice = live.actors.sender;
-        const bob = live.actors.receiverSats;
-        const assetId = live.fixture.asset.assetId;
-        const bobAddress = await bob.wallet.getAddress();
-        const bobFunding = await alice.wallet.send({ address: bobAddress, amount: 1000 });
-        const bobCoin = await poll(
-            "Bob's spendable coin",
-            () => bob.wallet.getSpendableVtxos({ withRecoverable: false }),
-            (coins) => coins.some((c) => c.txid === bobFunding && c.value === 1000),
-        ).then((coins) => coins.find((c) => c.txid === bobFunding)!);
-        const sized = await sizedSender(live);
-        const [aliceBefore, bobBefore, taxiBefore] = await Promise.all([
-            walletBalance(alice, assetId),
-            walletBalance(bob, assetId),
-            walletBalance(live.actors.operator, assetId),
-        ]);
-        const aliceCoin = await settleOnShortTree(live, sized, evidence, SHORT_TREE);
-
-        const locked = await lock(
-            live,
-            await quoteFor(live, "receiverSats", aliceCoin, false, false, "recycle"),
-        );
-        const id = locked.quote.transferId;
-        const outpoint = locked.lockup.outpoint;
-        Object.assign(evidence, { transferId: id, lockup: outpoint, lockedAt: Date.now() });
+liveScenario("covenant-keeper-renewal-claim", () =>
+    withRenewalEvidence("keeper-renewal.json", async (live, evidence) => {
+        const lockup = await lockOnShortTree(live, evidence, SHORT_TREE, false);
+        const { assetId, covenant, covenantCoin, id, locked, outpoint } = lockup;
+        const { aliceBefore, bobBefore, taxiBefore } = lockup.balances;
         expect(
             await poll(
                 "Alice pays the 329 sats at lockup",
-                () => walletBalance(alice, assetId),
+                () => walletBalance(live.actors.sender, assetId),
                 (balance) => balance.sats === aliceBefore.sats - PAYMENT_SATS,
             ),
         ).toEqual({ sats: aliceBefore.sats - PAYMENT_SATS, units: aliceBefore.units });
 
-        // Bob verifies the claim now, so his claim later starts from the coin the renewal takes.
-        const claim = await poll(
-            "claim feed serves the locked covenant",
-            async () =>
-                (await live.client.listClaims({ receiverAddresses: [bobAddress] })).claims.find(
-                    (c) => c.transferId === id && c.state === "locked",
-                ),
-            (found) => found !== undefined,
-        );
-        const transfer = await live.client.verifyIncomingClaim(
-            claim!,
-            { receiverAddress: bobAddress, claimMode: "recycle" },
-            {
-                serverKey: hex.decode(live.info.serverKey),
-                operatorKey: hex.decode(live.info.operatorKey),
-                vtxoMinAmount: BigInt(live.info.vtxoMinAmount),
-                hrp: "tark",
-            },
-            live.config,
-        );
-        expect(transfer.outpoint).toEqual(outpoint);
-
-        const covenantCoin = await coinAt(live, outpoint);
-        const covenant = lifeOf(covenantCoin);
-        evidence.covenant = covenant;
-        expect(covenant.expiresAt).toBe(evidence.senderCoin.expiresAt);
         await sleep(Math.max(0, Number(covenant.dueAt * 1000n - 15_000n) - Date.now()));
         const moved = await poll(
             "the keeper renews the covenant and the watcher adopts its successor",
@@ -128,9 +63,7 @@ liveScenario("covenant-keeper-renewal-claim", async () => {
         const successorCoin = await coinAt(live, successorOutpoint);
         const successor = lifeOf(successorCoin);
         evidence.successorLife = successor;
-        expect(successorCoin.script).toBe(covenantCoin.script);
-        expect(BigInt(successorCoin.value)).toBe(lockupSats(locked.verified.params));
-        expect(isVtxoSpent(successorCoin)).toBe(false);
+        expectSuccessor(lockup, successorCoin);
         expect(successor.expiresAt - successor.createdAt).toBeGreaterThanOrEqual(SDK_REGTEST_FLOOR);
         expect(successor.dueAt * 1000n).toBeGreaterThan(BigInt(Date.now() + FRESH_WAIT_MS));
         // The default three-day window outlasts the restored tree: without the half-life cap the
@@ -148,7 +81,7 @@ liveScenario("covenant-keeper-renewal-claim", async () => {
         ).toBeUndefined();
         expect((await admin("status")).paused, "the watcher paused the Taxi").toBe(false);
         // Asserted after the claim, so a feed the renewal broke still leaves the claim evidence.
-        const feed = await live.client.listClaims({ receiverAddresses: [bobAddress] }).then(
+        const feed = await live.client.listClaims({ receiverAddresses: [lockup.bobAddress] }).then(
             ({ claims }) => claims.find((c) => c.transferId === id),
             (error: unknown) => ({ error: String(error) }),
         );
@@ -167,30 +100,11 @@ liveScenario("covenant-keeper-renewal-claim", async () => {
             .catch((error: unknown) => ({ error: String(error) }));
         evidence.successorSource = source;
 
-        const txid = await recycleWith(live, transfer, bobCoin, locked.destination).catch(
-            (error: Error) => {
-                evidence.claimError = { message: error.message, cause: String(error.cause) };
-                throw error;
-            },
-        );
-        evidence.recycleTxid = txid;
-        const done = await poll(
-            "Bob's recycle settles",
-            () => live.client.status(id),
-            (s) => s.state === "recycled",
-        );
-        expect(done.spentTxid).toBe(txid);
-        const tx = await transaction(live, txid);
-        const checkpoint = await transaction(live, hex.encode(tx.getInput(0).txid!));
-        const spent = checkpoint.getInput(0);
-        expect({ txid: hex.encode(spent.txid!), vout: spent.index }).toEqual(successorOutpoint);
-        expect(tx.inputsLength).toBe(2);
-        expectReceipt(tx, 0, 330n, live.info.operatorKey);
-
+        await recycleSuccessor(live, lockup, successorOutpoint, evidence);
         const [bobAfter, taxiAfter] = await Promise.all([
             poll(
                 "Bob receives the 329-sat payment",
-                () => walletBalance(bob, assetId),
+                () => walletBalance(live.actors.receiverSats, assetId),
                 (balance) => balance.sats === bobBefore.sats + PAYMENT_SATS,
             ),
             poll(
@@ -212,11 +126,5 @@ liveScenario("covenant-keeper-renewal-claim", async () => {
             script: covenantCoin.script,
             raw: expect.any(String),
         });
-    } finally {
-        writeFileSync(
-            artifactPath("keeper-renewal.json"),
-            `${JSON.stringify(evidence, (_, v) => (typeof v === "bigint" ? `${v}` : v), 2)}\n`,
-        );
-        await live.close();
-    }
-});
+    }),
+);
