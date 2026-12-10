@@ -2090,7 +2090,7 @@ const BLOCKER_GROUPS = [
         "proceeds_submission_not_authorized proceeds_wallet_unavailable proceeds_output_limit_invalid " +
             "proceeds_asset_invalid proceeds_plan_invalid proceeds_fee_invalid proceeds_ownership_invalid " +
             "proceeds_duplicate_inventory proceeds_input_reserved proceeds_output_limit_exceeded " +
-            "proceeds_fee_authorization_changed proceeds_input_conflict " +
+            "proceeds_fee_authorization_changed proceeds_input_conflict proceeds_partial_settlement " +
             "proceeds_receipt_missing proceeds_receipt_mismatch " +
             "proceeds_payout_key_changed proceeds_lockup_mismatch proceeds_covenant_missing " +
             "proceeds_spend_mismatch proceeds_inputs_missing proceeds_input_facts_changed " +

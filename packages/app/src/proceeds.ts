@@ -483,9 +483,9 @@ export function reconcileProceeds(
     if (live.length) return { kind: "pending" };
     const moved = coins.filter((c) => c.isSpent || c.isUnrolled || c.spentBy || c.settledBy);
     // An input settled without the others may be this plan's own batch still projecting,
-    // which only `confirmOutput` may judge, so that stays a conflict.
+    // which only `confirmOutput` may judge, so it waits out the grace instead.
     if (moved.some((c) => c.settledBy))
-        return { kind: "quarantined", blocker: "proceeds_input_conflict" };
+        return { kind: "quarantined", blocker: "proceeds_partial_settlement" };
     // No input reached a batch and one is gone, so no settlement of this plan can ever
     // complete: the job holds its inputs for nothing.
     return { kind: moved.length ? "dead" : "retry" };
@@ -700,6 +700,7 @@ export function createProceedsCollector(deps: Deps) {
     // window the last attempt's conviction lives in, then doubles.
     let enteredFailures = 0;
     let retryAfter = 0;
+    // Set by every guard, which precedes network entry, so no backoff reads it as 0.
     let banWindowMs = 0;
     let networkEntered = false;
     // A wait for state only the operator can produce is bounded: in memory, so a restart
@@ -715,9 +716,9 @@ export function createProceedsCollector(deps: Deps) {
         return now() - waiting.at >= Math.max(10 * config.reconcileIntervalMs, banWindowMs);
     };
     const drop = (id: string, cause: string) => {
-        report(cause, "proceeds job dropped, planning the collection again");
         const entered = jobs.submissionEvidence(id).state === "entered";
         if (!jobs.cancel(id, { owner, now: now() })) return false;
+        report(cause, "proceeds job dropped, planning the collection again");
         blocker = null;
         waiting = undefined;
         // The next plan's registration can still meet the conviction window.
@@ -911,7 +912,7 @@ export function createProceedsCollector(deps: Deps) {
         }
         // Dropping is safe on the same evidence as a retry: arkd refuses an intent
         // duplicating a live one's input and refuses a spent one, so no intent this job
-        // offered can outrace the next plan. Reported first: the drop is the alarm.
+        // offered can outrace the next plan. The drop's report is the alarm.
         const stuck = unusable.has(job.blocker ?? "") ? job.blocker! : undefined;
         const cause =
             outcome.kind === "dead"

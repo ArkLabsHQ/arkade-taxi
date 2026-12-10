@@ -57,10 +57,11 @@ collector drops the job as described below.
 
 A job's plan is immutable: the same inputs, outputs and fee. So a settlement that
 fails after Taxi entered the network is retried automatically, including a
-`BatchFailed` another participant caused, once the inputs are observed unspent and
-unsettled, no local SDK record of the job is unresolved, and the job has no recorded
-commitment. arkd refuses an intent that duplicates a live intent's input and refuses
-spent inputs, so a retry cannot double-register, and whichever intent lands produces
+`BatchFailed` another participant caused. The retry waits until the inputs are
+observed unspent and unsettled, no local SDK record of the job is unresolved, and the
+job has no recorded commitment. arkd refuses an intent that duplicates a live intent's
+input and refuses spent inputs (v0.9.27 `RegisterIntent`, through its intent store's
+`Push`), so a retry cannot double-register, and whichever intent lands produces
 the planned outputs that `confirmOutput` verifies. SDK intents carry no expiry
 (`expire_at: 0`) and arkd never expires a queued one, so expiry is never waited on.
 A job that already recorded a commitment only ever verifies: it reports
@@ -76,8 +77,9 @@ the grace below in any case, because that pass can also leave a record in a stat
 collector never reads as resolved.
 Taxi still marks network entry durably and independently of SDK intent storage, which
 is what keeps a job that reached the network out of the lease-free cancellation path.
-Every failure is logged through the production logger as a sanitized message and code. A failure past network entry waits
-one ban window — the greater of `TAXI_RECONCILE_INTERVAL_MS` and eleven advertised
+
+Every failure is logged through the production logger as a sanitized message and code.
+A failure past network entry waits one ban window — the greater of `TAXI_RECONCILE_INTERVAL_MS` and eleven advertised
 session durations — then doubles, because a settlement that dies mid-batch can convict
 the operator script and enough live convictions ban it for every flow. That wait is
 in memory only, so a restart retries at once.
@@ -93,14 +95,16 @@ batch, which can never complete. A drop happens on the same evidence as a retry,
 entered job too: no recorded commitment, no unresolved local SDK record, and the inputs
 either all unspent and unsettled or one spent with no commitment. Every drop is logged
 through the production logger as `proceeds collection failed` carrying the cause code,
-and that line is the alarm: a job that keeps being dropped and re-planned is reporting a
-cause that keeps recurring. A drop does not shorten the ban-window wait of a job that
+once the job is gone, and that line is the alarm: a job that keeps being dropped and
+re-planned is reporting a cause that keeps recurring. A cause first reported as a failed
+tick appears again when its drop lands, with the error `proceeds job dropped, planning
+the collection again`. A drop does not shorten the ban-window wait of a job that
 had entered the network, so the replacement plan still waits it out.
 
 Every wait on state the collector cannot produce is bounded by one grace period of the
 greater of ten reconcile intervals and one ban window, measured in memory from when the
 wait was first seen — a restart only delays the drop. That covers an input settled by a
-commitment while the plan's others are not (`proceeds_input_conflict`), a recorded
+commitment while the plan's others are not (`proceeds_partial_settlement`), a recorded
 commitment whose outputs never project (`proceeds_output_pending`), and an unresolved
 registration (`proceeds_intent_pending`). Outstaying the grace drops the job through the
 same path and alarm. A stored plan that no longer holds is dropped at once, because

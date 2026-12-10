@@ -655,7 +655,7 @@ describe("proceeds restart reconciliation", () => {
         });
         expect(
             reconcileProceeds([{ ...receipt, isSpent: true, settledBy: id }, spare], []),
-        ).toEqual({ kind: "quarantined", blocker: "proceeds_input_conflict" });
+        ).toEqual({ kind: "quarantined", blocker: "proceeds_partial_settlement" });
         for (const gone of [{ spentBy: id }, { settledBy: id }])
             expect(
                 reconcileProceeds([{ ...receipt, isSpent: true, ...gone }, spare], [{}]),
@@ -2202,6 +2202,21 @@ describe("a job no retry of its plan can finish", () => {
         expect(held(s)).toEqual([]);
     });
 
+    it("reports a drop only once the job is gone", async () => {
+        const s = splitSetup();
+        const failures: { code: string; error: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
+        s.mapInputs((c) => ({ ...c, isSpent: true, spentBy: "ab".repeat(32) }));
+        vi.spyOn(s.jobs, "cancel").mockImplementation(() => {
+            throw new Error("proceeds_lease_lost");
+        });
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(s.jobs.get("job")).toBeDefined();
+        expect(failures.map((f) => f.code)).toEqual(["proceeds_lease_lost"]);
+    });
+
     it("quarantines rather than drops one input settled without the others", async () => {
         const s = setup();
         stick(s, "proceeds_inputs_aged");
@@ -2214,7 +2229,7 @@ describe("a job no retry of its plan can finish", () => {
         expect(s.jobs.active()).toMatchObject({
             id: "job",
             state: "quarantined",
-            blocker: "proceeds_input_conflict",
+            blocker: "proceeds_partial_settlement",
         });
         expect(s.deps.reservations.listReservedOutpoints()).toHaveLength(2);
     });
@@ -2368,7 +2383,7 @@ describe("bounded waits on state only an operator can produce", () => {
         await collector.tick();
         expect(s.jobs.active()).toMatchObject({
             state: "quarantined",
-            blocker: "proceeds_input_conflict",
+            blocker: "proceeds_partial_settlement",
         });
 
         s.setNow(100 + grace - 1);
@@ -2379,8 +2394,8 @@ describe("bounded waits on state only an operator can produce", () => {
         await collector.tick();
         expect(s.jobs.get("job")).toBeUndefined();
         expect(failures.map((f) => f.code)).toEqual([
-            "proceeds_input_conflict",
-            "proceeds_input_conflict",
+            "proceeds_partial_settlement",
+            "proceeds_partial_settlement",
         ]);
         expect(s.settle).not.toHaveBeenCalled();
     });
