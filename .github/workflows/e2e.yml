@@ -112,7 +112,7 @@ jobs:
             - uses: actions/checkout@v5
               with:
                   repository: ArkLabsHQ/arkade-regtest
-                  ref: 185da8e2863fb461d12b898a0a692b0623476254
+                  ref: 206768d2ca85068d460f6ae8316c8d5d2cf9e8bf
                   path: arkade-regtest
                   persist-credentials: false
             - uses: pnpm/action-setup@v4
