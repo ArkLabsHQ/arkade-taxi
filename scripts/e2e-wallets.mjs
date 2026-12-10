@@ -62,7 +62,10 @@ export function assertDelegateLeaf(address, { pubKey, serverPubKey, csvTimelock 
         throw new Error(`${address} is not the 3-leaf delegate address`);
 }
 
-export async function createActorWallets(records, { arkdUrl, esploraUrl, minBatchExpirySeconds }) {
+export async function createActorWallets(
+    records,
+    { arkdUrl, esploraUrl, minBatchExpirySeconds = /** @type {bigint | undefined} */ (undefined) },
+) {
     const result = {};
     for (const [name, seed] of Object.entries(records)) {
         const identity = SingleKey.fromHex(seed);

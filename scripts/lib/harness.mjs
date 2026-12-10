@@ -55,7 +55,7 @@ export async function pollUntil({
     ready,
     now = Date.now,
     delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    signal,
+    signal = /** @type {AbortSignal | undefined} */ (undefined),
 }) {
     if (!label || !Number.isFinite(timeoutMs) || timeoutMs < 0)
         throw new Error("pollUntil requires a label and non-negative timeout");
@@ -1018,7 +1018,11 @@ export function removeStaleFailureDiagnostics(directory) {
     rmSync(join(directory, "failure.log"), { force: true });
 }
 
-export function prepareResultPublication({ source, destinations, knownSecrets = [] }) {
+export function prepareResultPublication({
+    source,
+    destinations,
+    knownSecrets = /** @type {string[]} */ ([]),
+}) {
     for (const path of [source, ...destinations]) rmSync(path, { force: true });
     return async (run) => {
         try {
@@ -1063,7 +1067,7 @@ export function assertCleanupCandidates(candidates, expected) {
 const validSeed = (value) => /^[0-9a-f]{64}$/.test(value) && !/^0{64}$/.test(value);
 
 export function ensureActorSecrets(existing = {}, generate) {
-    const result = {};
+    const result = /** @type {Record<string, string>} */ ({});
     for (const actor of ACTORS) {
         const seed = existing[actor] ?? generate(actor);
         if (!validSeed(seed)) throw new Error(`invalid 32-byte secret for ${actor}`);
@@ -1345,7 +1349,7 @@ export async function ensureFreshAssetFreeFunding({
 export async function captureOwnedTaxiLogs({
     container,
     project,
-    knownSecrets = [],
+    knownSecrets = /** @type {string[]} */ ([]),
     inspect,
     readLogs,
 }) {

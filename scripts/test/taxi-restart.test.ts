@@ -17,7 +17,7 @@ const fixture = () => ({
             },
         ],
         NetworkSettings: {
-            Networks: { [`${project}_default`]: {} },
+            Networks: { [`${project}_default`]: {} } as Record<string, object>,
             Ports: {
                 "8080/tcp": [{ HostIp: "127.0.0.1", HostPort: "49123" }],
                 "8081/tcp": [{ HostIp: "127.0.0.1", HostPort: "49124" }],

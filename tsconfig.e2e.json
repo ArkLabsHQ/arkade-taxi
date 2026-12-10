@@ -1,0 +1,15 @@
+{
+    "extends": "./tsconfig.base.json",
+    "compilerOptions": {
+        "noEmit": true,
+        "allowJs": true,
+        "paths": {
+            "@arkade-taxi/client": ["./packages/client/src/index.ts"],
+            "@arkade-taxi/core": ["./packages/core/src/index.ts"],
+            "@arkade-taxi/covenant": ["./packages/covenant/src/index.ts"],
+            "@arkade-taxi/db": ["./packages/db/src/index.ts"],
+            "@arkade-taxi/protocol": ["./packages/protocol/src/index.ts"]
+        }
+    },
+    "include": ["e2e/**/*.ts", "scripts/**/*.ts"]
+}
