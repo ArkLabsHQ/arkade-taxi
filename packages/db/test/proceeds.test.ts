@@ -89,6 +89,23 @@ describe("proceeds reservations", () => {
         expect(repo.cancel("b")).toBe(false);
         expect(new ReservationRepository(db).listReservedOutpoints()).toEqual([input]);
     });
+    it("drops an entered job only under a held lease", () => {
+        const repo = new ProceedsRepository(db);
+        const digest = "dd".repeat(32);
+        repo.create("a", plan, 10);
+        repo.claim("a", "one", 10, 20);
+        repo.rememberLocalIntent("a", "one", 11, digest);
+        repo.enterSubmission("a", "one", 11, digest);
+        expect(repo.cancel("a")).toBe(false);
+        expect(() => repo.cancel("a", { owner: "two", now: 12 })).toThrow(/lease_lost/);
+        expect(() => repo.cancel("a", { owner: "one", now: 21 })).toThrow(/lease_lost/);
+        expect(repo.cancel("a", { owner: "one", now: 12 })).toBe(true);
+        expect(repo.get("a")).toBeUndefined();
+        expect(new ReservationRepository(db).listReservedOutpoints()).toEqual([]);
+        expect(db.prepare("SELECT count(*) AS rows FROM proceeds_local_intents").get()).toEqual({
+            rows: 0n,
+        });
+    });
     it("rejects a changed reservation snapshot even when selected inputs do not overlap", () => {
         const repo = new ProceedsRepository(db);
         expect(() => repo.create("a", plan, 10, [{ txid: "bb".repeat(32), vout: 1 }])).toThrow(

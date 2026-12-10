@@ -464,7 +464,7 @@ export function reconcileProceeds(
     coins: VirtualCoin[],
     intents: Partial<Pick<ArkIntent, "state">>[],
 ):
-    | { kind: "retry" | "pending" }
+    | { kind: "retry" | "pending" | "dead" }
     | { kind: "quarantined"; blocker: string }
     | { kind: "verify"; commitmentTxid: string } {
     const settled = coins[0]?.settledBy;
@@ -474,13 +474,19 @@ export function reconcileProceeds(
         coins.every((c) => c.isSpent && c.settledBy === settled)
     )
         return { kind: "verify", commitmentTxid: settled };
-    if (!coins.length || coins.some((c) => c.isSpent || c.isUnrolled || c.spentBy || c.settledBy))
+    const moved = coins.filter((c) => c.isSpent || c.isUnrolled || c.spentBy || c.settledBy);
+    // An input settled without the others may be this plan's own batch still projecting,
+    // which only `confirmOutput` may judge, so that stays a conflict for the operator.
+    if (!coins.length || moved.some((c) => c.settledBy))
         return { kind: "quarantined", blocker: "proceeds_input_conflict" };
     // The plan is immutable and arkd refuses an intent duplicating a live one's input, so
     // re-registering needs no proof that an earlier intent is dead. Only an unresolved
     // local record must clear first: it hides the coins from the SDK's own settle.
     const live = intents.filter((i) => !i.state || !resolvedIntents.has(i.state));
-    return { kind: live.length ? "pending" : "retry" };
+    if (live.length) return { kind: "pending" };
+    // No input reached a batch and one is gone, so no settlement of this plan can ever
+    // complete: the job holds its inputs for nothing.
+    return { kind: moved.length ? "dead" : "retry" };
 }
 
 export interface ProceedsStatus {
@@ -511,6 +517,16 @@ const quarantining = new Set([
     "proceeds_input_facts_changed",
     "proceeds_input_unavailable",
     "proceeds_intent_inputs_changed",
+]);
+
+/** Causes no retry of the immutable plan can clear. Once authoritative state proves
+ * nothing of the plan can still land, the job is dropped so discovery plans again. */
+const unusable = new Set([
+    ...quarantining,
+    "proceeds_inputs_aged",
+    "proceeds_fee_authorization_changed",
+    "proceeds_output_limit_exceeded",
+    "proceeds_fee_cap_exceeded",
 ]);
 
 const phaseTimer =
@@ -814,15 +830,55 @@ export function createProceedsCollector(deps: Deps) {
         if (mapped.size !== plan.inputs.length || plan.inputs.some((p) => !mapped.has(key(p))))
             fail("proceeds_inputs_missing");
         const inputs = plan.inputs.map((p) => mapped.get(key(p))!);
-        assertProceedsPlan(plan, inputs, config);
-        if (!isDeepStrictEqual(inputs.map(facts), plan.coins)) fail("proceeds_input_facts_changed");
         const intents = await collectIntents(runtime.storage.intentRepository, {
             containingInputs: plan.inputs,
         });
         const outcome = reconcileProceeds(inputs, intents);
-        if (outcome.kind === "verify") {
+        // A stored plan that no longer holds may not be verified or settled against, so
+        // its failure waits for the drop decision below rather than pre-empting it.
+        let broken: Error | undefined;
+        try {
+            assertProceedsPlan(plan, inputs, config);
+            if (!isDeepStrictEqual(inputs.map(facts), plan.coins))
+                fail("proceeds_input_facts_changed");
+        } catch (error) {
+            broken = error instanceof Error ? error : new Error("proceeds_plan_invalid");
+        }
+        if (!broken && outcome.kind === "verify") {
             await confirmOutput(job.id, plan, outcome.commitmentTxid);
             return;
+        }
+        // A recorded commitment means this plan already reached a batch: only
+        // verification can finish the job, and arkd holds its inputs claimed until the
+        // batch projects, so an indexer still reporting them unspent is not a retry.
+        if (job.commitmentTxid || outcome.kind === "pending") {
+            if (broken) throw broken;
+            blocker = job.commitmentTxid ? "proceeds_output_pending" : "proceeds_intent_pending";
+            jobs.update(job.id, "settling", blocker, null);
+            return;
+        }
+        // Dropping is safe on the same evidence as a retry: arkd refuses an intent
+        // duplicating a live one's input and refuses a spent one, so no intent this job
+        // offered can outrace the next plan. Reported first: the drop is the alarm.
+        const stuck = unusable.has(job.blocker ?? "") ? job.blocker! : undefined;
+        const cause =
+            outcome.kind === "dead"
+                ? "proceeds_input_conflict"
+                : outcome.kind === "retry"
+                  ? (broken?.message ?? stuck)
+                  : undefined;
+        if (cause) {
+            report(cause, "proceeds job dropped, planning the collection again");
+            const entered = jobs.submissionEvidence(job.id).state === "entered";
+            if (jobs.cancel(job.id, { owner, now: now() })) {
+                blocker = null;
+                // The next plan's registration can still meet the conviction window.
+                if (!entered) {
+                    enteredFailures = 0;
+                    retryAfter = 0;
+                }
+                return;
+            }
         }
         if (outcome.kind === "quarantined") {
             if (outcome.blocker !== blocker) report(outcome.blocker, outcome.blocker);
@@ -830,14 +886,7 @@ export function createProceedsCollector(deps: Deps) {
             jobs.update(job.id, "quarantined", blocker, null);
             return;
         }
-        // A recorded commitment means this plan already reached a batch: only
-        // verification can finish the job, and arkd holds its inputs claimed until the
-        // batch projects, so an indexer still reporting them unspent is not a retry.
-        if (job.commitmentTxid || outcome.kind === "pending") {
-            blocker = job.commitmentTxid ? "proceeds_output_pending" : "proceeds_intent_pending";
-            jobs.update(job.id, "settling", blocker, null);
-            return;
-        }
+        if (broken) throw broken;
         // The persisted blocker still names the cause being backed off from.
         if (now() < retryAfter) {
             blocker = null;

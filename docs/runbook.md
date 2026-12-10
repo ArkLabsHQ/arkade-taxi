@@ -52,7 +52,8 @@ reports that blocker, such as
 The fee cap defaults to zero; `proceeds_fee_cap_exceeded` requires deliberately configuring
 `TAXI_PROCEEDS_MAX_FEE_SATS` for the deployment's settlement fees. Existing
 jobs retain their original authorization. A failed settlement keeps its inputs
-reserved until every input and its spendable output prove completion.
+reserved until every input and its spendable output prove completion, or until the
+collector drops the job as described below.
 
 A job's plan is immutable: the same inputs, outputs and fee. So a settlement that
 fails after Taxi entered the network is retried automatically, including a
@@ -67,27 +68,40 @@ A job that already recorded a commitment only ever verifies: it reports
 `proceeds_intent_pending` until the SDK's own stale-intent pass deletes that
 registration at arkd and cancels the record; that pass runs when the wallet starts
 and when the provider stream reconnects, not on the failsafe poll, so a record whose
-server-side deletion failed outright can hold the job until a reconnect or a restart. Taxi still marks network entry
-durably and independently of SDK intent storage, which is what stops a job that
-reached the network from being cancelled and its inputs released. Every failure is
-logged through the
-production logger as a sanitized message and code. A failure past network entry waits
+server-side deletion failed outright can hold the job until a reconnect or a restart.
+Taxi still marks network entry durably and independently of SDK intent storage, which
+is what keeps a job that reached the network out of the lease-free cancellation path.
+Every failure is logged through the production logger as a sanitized message and code. A failure past network entry waits
 one ban window — the greater of `TAXI_RECONCILE_INTERVAL_MS` and eleven advertised
 session durations — then doubles, because a settlement that dies mid-batch can convict
 the operator script and enough live convictions ban it for every flow. That wait is
 in memory only, so a restart retries at once.
 
-Quarantine is reserved for a plan that no longer matches its coins
-(`proceeds_plan_invalid`, `proceeds_input_facts_changed`,
-`proceeds_input_unavailable`, `proceeds_intent_inputs_changed`,
-`proceeds_input_conflict`); the collector still re-reads authoritative input state
-each tick and resumes on its own if the evidence changes. Two cases genuinely need
-an operator: a job whose inputs aged past their reserve headroom _after_ it entered
-the network cannot be cancelled, because releasing the inputs could strand an
-earlier intent's outputs, and the job holds the coins so the SDK cannot renew them;
-and `proceeds_fee_authorization_changed` or `proceeds_output_limit_exceeded` hold
-until the operator's advertised fees or limits move back inside the job's
-authorization. Do not delete reservations or reset submission markers. Reconcile
+A cause no retry of the stored plan can clear drops the job instead: the job row, its
+input reservations and its local intent records are deleted, and the next tick plans
+the collection again from current facts. That covers `proceeds_inputs_aged` — which
+releases the inputs for renewal — `proceeds_fee_authorization_changed`,
+`proceeds_output_limit_exceeded`, `proceeds_fee_cap_exceeded`, `proceeds_plan_invalid`,
+`proceeds_input_facts_changed`, `proceeds_input_unavailable` and
+`proceeds_intent_inputs_changed`, and it covers a job whose input was spent outside any
+batch, which can never complete. A drop happens on the same evidence as a retry, for an
+entered job too: no recorded commitment, no unresolved local SDK record, and the inputs
+either all unspent and unsettled or one spent with no commitment. Every drop is logged
+through the production logger as `proceeds collection failed` carrying the cause code,
+and that line is the alarm: a job that keeps being dropped and re-planned is reporting a
+cause that keeps recurring. A drop does not shorten the ban-window wait of a job that
+had entered the network, so the replacement plan still waits it out.
+
+Quarantine is left for two cases, both evidence that something outside the collector
+moved. One is an input settled by a commitment while the plan's others are not: either
+this plan's own batch still projecting, which the next tick finishes as
+`proceeds_output_pending`, or another signer spending a job input. The other is a stored
+plan that no longer holds (`proceeds_plan_invalid`, `proceeds_input_facts_changed`) on a
+job that already has a commitment or whose inputs are already settled — the job cannot
+be dropped, and its outputs may not be verified against a plan that fails its own
+checks. Both need an operator, because dropping either would discard `confirmOutput`'s
+verification of a batch that may have succeeded.
+Do not delete reservations or reset submission markers. Reconcile
 Taxi's evidence, SDK records and authoritative inputs with the Arkade operator
 before any manual repair. Back up both `proceeds_*` and `taxi_sdk_*` with the
 advance ledger, and drain collection before key rotation.

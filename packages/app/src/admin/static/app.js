@@ -30,7 +30,7 @@ const CLAIMS = [
 
 const ATTENTION = " Check it under Advances.";
 const PROCEEDS_STUCK =
-    "Collecting the fares and repayments the Taxi received failed; the code beside this names the cause. The collector retries the same plan by itself unless the job shows as quarantined.";
+    "Collecting the fares and repayments the Taxi received failed; the code beside this names the cause. The collector normally recovers by itself: it retries the same plan, or drops the job and plans the collection again from the current funds. A job that stays quarantined needs looking at.";
 
 // Readiness blockers and warnings by meaning, one sentence each. A code missing here is shown raw.
 const BLOCKER_GROUPS = [

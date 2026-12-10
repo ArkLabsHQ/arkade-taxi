@@ -278,6 +278,9 @@ function setup(
         setOutputs(value: typeof outputs) {
             outputs = value;
         },
+        mapInputs(change: (coin: (typeof coins)[number], index: number) => (typeof coins)[number]) {
+            coins = coins.map(change);
+        },
     };
 }
 
@@ -643,9 +646,14 @@ describe("proceeds restart reconciliation", () => {
             ),
         ).toEqual({ kind: "verify", commitmentTxid: id });
         expect(reconcileProceeds([{ ...receipt, isSpent: true, spentBy: id }, spare], [])).toEqual({
-            kind: "quarantined",
-            blocker: "proceeds_input_conflict",
+            kind: "dead",
         });
+        expect(
+            reconcileProceeds([{ ...receipt, isSpent: true, settledBy: id }, spare], []),
+        ).toEqual({ kind: "quarantined", blocker: "proceeds_input_conflict" });
+        expect(
+            reconcileProceeds([{ ...receipt, isSpent: true, spentBy: id }, spare], [{}]),
+        ).toEqual({ kind: "pending" });
     });
 });
 
@@ -755,6 +763,25 @@ describe("durable proceeds collector", () => {
         s.finish();
         await collector.tick();
         expect(s.jobs.active()).toBeUndefined();
+    });
+    it("never verifies a settled plan whose stored plan no longer holds", async () => {
+        const s = setup();
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+        s.finish();
+        const { plan_json: stored } = s.db
+            .prepare("SELECT plan_json FROM proceeds_jobs WHERE id = ?")
+            .get("job") as { plan_json: string };
+        s.db
+            .prepare("UPDATE proceeds_jobs SET plan_json = ? WHERE id = ?")
+            .run(JSON.stringify({ ...JSON.parse(stored), fee: "99" }), "job");
+        await collector.tick();
+
+        expect(s.jobs.active()).toMatchObject({
+            id: "job",
+            state: "quarantined",
+            blocker: "proceeds_plan_invalid",
+        });
     });
     it("retries the same plan after a settlement that failed past network entry", async () => {
         const s = setup();
@@ -882,6 +909,13 @@ describe("durable proceeds collector", () => {
             s.setNow(365 * 86400000);
             collector = createProceedsCollector(s.deps);
             await collector.tick();
+            if (reason === "maximum") {
+                // No retry of this plan can clear a limit refusal, so the job is
+                // dropped and discovery plans again under the current limit.
+                expect(s.jobs.get("job")).toBeUndefined();
+                expect(sdk.register).not.toHaveBeenCalled();
+                return;
+            }
             expect(sdk.register).toHaveBeenCalledTimes(1);
             expect(s.deps.reservations.listReservedOutpoints()).toHaveLength(2);
             s.finish();
@@ -2019,7 +2053,7 @@ describe("a plan whose inputs age out of their reserve headroom", () => {
         ).toMatchObject({ rows: 0n });
     });
 
-    it("keeps quarantining an input whose own facts no longer hold", async () => {
+    it("quarantines an input whose own facts no longer hold, then drops the job", async () => {
         const s = splitSetup();
         s.setOutputs([{ ...singleton, script: bytesToHex(senderTree.pkScript) }]);
         const collector = createProceedsCollector(s.deps);
@@ -2031,9 +2065,13 @@ describe("a plan whose inputs age out of their reserve headroom", () => {
             blocker: "proceeds_input_unavailable",
         });
         expect(held(s)).toEqual([{ txid: singleton.txid, vout: singleton.vout }]);
+
+        await collector.tick();
+        expect(s.jobs.get("job")).toBeUndefined();
+        expect(held(s)).toEqual([]);
     });
 
-    it("holds an entered submission it may not cancel, naming the aging as the cause", async () => {
+    it("drops an entered submission on the next tick, naming the aging as the cause", async () => {
         const s = splitSetup();
         const failures: { code: string }[] = [];
         s.deps.onFailure = (failure) => failures.push(failure);
@@ -2045,12 +2083,20 @@ describe("a plan whose inputs age out of their reserve headroom", () => {
         await collector.tick();
 
         expect(s.settle).not.toHaveBeenCalled();
-        // Cancelling would release an input an earlier intent of this job may still
-        // spend, so the job is held and the cause is reported instead.
         expect(s.jobs.active()).toMatchObject({ id: "job", state: "settling" });
         expect(collector.status().blocker).toBe("proceeds_inputs_aged");
-        expect(failures.map((f) => f.code)).toEqual(["proceeds_inputs_aged"]);
         expect(held(s)).toEqual([{ txid: singleton.txid, vout: singleton.vout }]);
+
+        // The inputs are unspent and unsettled, so dropping them moves nothing and
+        // releases them for renewal.
+        await collector.tick();
+        expect(s.jobs.get("job")).toBeUndefined();
+        expect(held(s)).toEqual([]);
+        expect(failures.map((f) => f.code)).toEqual([
+            "proceeds_inputs_aged",
+            "proceeds_inputs_aged",
+        ]);
+        expect(collector.status()).toMatchObject({ jobId: null, state: "idle", blocker: null });
     });
 
     it("cancels a restarted job carrying a local intent that never entered", async () => {
@@ -2079,5 +2125,141 @@ describe("a plan whose inputs age out of their reserve headroom", () => {
         expect(restarted.status()).toMatchObject({ jobId: null, state: "idle", blocker: null });
         expect(s.jobs.get("job")).toBeUndefined();
         expect(held(s)).toEqual([]);
+    });
+});
+
+describe("a job no retry of its plan can finish", () => {
+    const singleton = fundingCoin({ value: 100000 });
+    const protectedCfg = { ...cfg, operatorMinReserveSats: 10000n };
+    const splitSetup = () => {
+        const s = setup(
+            planInventorySplit([singleton], [], protectedCfg, {}, address, clock, -1n)!,
+            [singleton],
+        );
+        s.deps.config = protectedCfg;
+        return s;
+    };
+    const held = (s: ReturnType<typeof splitSetup>) => s.deps.reservations.listReservedOutpoints();
+    const stick = (s: ReturnType<typeof splitSetup>, blocker: string) =>
+        s.db
+            .prepare(
+                "UPDATE proceeds_jobs SET state = 'quarantined', blocker = ?, submission_state = 'entered' WHERE id = ?",
+            )
+            .run(blocker, "job");
+
+    it.each([
+        "proceeds_plan_invalid",
+        "proceeds_input_facts_changed",
+        "proceeds_input_unavailable",
+        "proceeds_intent_inputs_changed",
+        "proceeds_inputs_aged",
+        "proceeds_fee_authorization_changed",
+        "proceeds_output_limit_exceeded",
+        "proceeds_fee_cap_exceeded",
+    ])("drops a job stuck on %s and plans again from current facts", async (cause) => {
+        const s = splitSetup();
+        const failures: { code: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
+        stick(s, cause);
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(s.jobs.get("job")).toBeUndefined();
+        expect(failures.map((f) => f.code)).toEqual([cause]);
+        expect(held(s)).toEqual([]);
+        expect(s.settle).not.toHaveBeenCalled();
+
+        await collector.tick();
+        const replanned = s.jobs.active();
+        expect(replanned?.id).not.toBe("job");
+        expect(s.settle).toHaveBeenCalledTimes(1);
+        expect(held(s)).toEqual([{ txid: singleton.txid, vout: singleton.vout }]);
+    });
+
+    it("drops a job whose input was spent outside any batch", async () => {
+        const s = splitSetup();
+        const failures: { code: string; error: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
+        s.mapInputs((c) => ({ ...c, isSpent: true, spentBy: "ab".repeat(32) }));
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(s.jobs.get("job")).toBeUndefined();
+        expect(failures).toEqual([
+            {
+                code: "proceeds_input_conflict",
+                error: "proceeds job dropped, planning the collection again",
+            },
+        ]);
+        expect(held(s)).toEqual([]);
+    });
+
+    it("quarantines rather than drops one input settled without the others", async () => {
+        const s = setup();
+        stick(s, "proceeds_inputs_aged");
+        s.mapInputs((c, index) =>
+            index === 0 ? { ...c, isSpent: true, settledBy: "ab".repeat(32) } : c,
+        );
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(s.jobs.active()).toMatchObject({
+            id: "job",
+            state: "quarantined",
+            blocker: "proceeds_input_conflict",
+        });
+        expect(s.deps.reservations.listReservedOutpoints()).toHaveLength(2);
+    });
+
+    it("never drops a job while an intent of it may still be live", async () => {
+        const s = splitSetup();
+        stick(s, "proceeds_inputs_aged");
+        s.setIntents([{ state: "batch_in_progress" }]);
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(s.jobs.active()).toMatchObject({
+            id: "job",
+            state: "settling",
+            blocker: "proceeds_intent_pending",
+        });
+        expect(held(s)).toEqual([{ txid: singleton.txid, vout: singleton.vout }]);
+    });
+
+    it("never drops a job whose commitment is recorded", async () => {
+        const s = splitSetup();
+        stick(s, "proceeds_input_facts_changed");
+        s.db
+            .prepare("UPDATE proceeds_jobs SET commitment_txid = ? WHERE id = ?")
+            .run("cc".repeat(32), "job");
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(s.jobs.active()).toMatchObject({
+            id: "job",
+            state: "settling",
+            blocker: "proceeds_output_pending",
+        });
+        expect(held(s)).toEqual([{ txid: singleton.txid, vout: singleton.vout }]);
+    });
+
+    it("keeps the ban-window wait when it drops a job that entered the network", async () => {
+        const s = splitSetup();
+        s.settle.mockRejectedValueOnce(new Error("proceeds_input_unavailable"));
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+        expect(s.jobs.active()).toMatchObject({ id: "job", state: "quarantined" });
+
+        await collector.tick();
+        expect(s.jobs.get("job")).toBeUndefined();
+
+        await collector.tick();
+        expect(s.jobs.active()).toBeDefined();
+        expect(s.jobs.active()?.id).not.toBe("job");
+        expect(s.settle).toHaveBeenCalledTimes(1);
+
+        s.setNow(100 + 61_000);
+        await collector.tick();
+        expect(s.settle).toHaveBeenCalledTimes(2);
     });
 });
