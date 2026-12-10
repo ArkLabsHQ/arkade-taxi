@@ -168,7 +168,7 @@ function insertRawReceiveQuote(db: Database, overrides: Record<string, unknown> 
 describe("v1 schema initialization", () => {
     it("matches the canonical columns, indexes, foreign keys and constraints", () => {
         expect(schemaDigest(initialized())).toBe(
-            "fd5b8d3f9ff076edf73747e0a307167e86aad1a1c4813c89adacbc359b10d0b2",
+            "825864428558fdf3af0fb1872c25ec0f3d9fd50050192e8d37db69ef2e16ef3b",
         );
     });
 
@@ -315,7 +315,7 @@ describe("v1 schema initialization", () => {
             batch_expiry_kind batch_expiry_value operator_inputs_json unsigned_lockup_tx unsigned_lockup_id
             submission_key ark_txid submitted_at recovery_txid recovery_submitted_at last_observed_at
             failure_code failure_detail signed_envelope_digest submission_phase signed_lockup_envelope
-            prepared_ark_tx prepared_checkpoints_json server_final_ark_tx server_checkpoints_json
+            prepared_ark_tx prepared_checkpoints_json
             submission_lease_owner submission_lease_until submission_attempts submission_last_attempt_at
             submission_next_attempt_at finalized_at submission_lease_token observation_tip_hash
             observation_tip_height observation_stable_tip_hash observation_stable_count observation_stable_tip_height
@@ -491,12 +491,18 @@ describe("advances constraints", () => {
         },
     );
 
-    it.each(["claimed", "prepared", "responded", "finalized", "failed"])(
+    it.each(["claimed", "prepared", "finalized", "failed"])(
         "accepts the current submission phase %s",
         (submission_phase) => {
             expect(() => insertRaw(initialized(), { submission_phase })).not.toThrow();
         },
     );
+
+    it("refuses the retired responded submission phase", () => {
+        expect(() => insertRaw(initialized(), { submission_phase: "responded" })).toThrow(
+            /CHECK constraint failed/,
+        );
+    });
 
     it.each(["prepared", "submitted", "failed"])(
         "accepts the current recovery phase %s",

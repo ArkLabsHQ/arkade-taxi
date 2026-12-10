@@ -7,7 +7,7 @@ import { MIGRATIONS, SchemaDriftError, type Migration } from "../src/index";
 import { migrate } from "../src/migrate";
 import { PRE_RUNNER_SCHEMA } from "./preRunnerSchema";
 
-const BASELINE_CHECKSUM = "14d86c525134901b31905511fc68bbeca80345fea0d719a7d1330f86bc4c35f0";
+const BASELINE_CHECKSUM = "7ebcdb9b9f509800557ccfe4db80d611624e8c733da91c11a7360976400faa55";
 
 const dir = mkdtempSync(join(tmpdir(), "taxi-migrate-"));
 const handles: Database[] = [];
