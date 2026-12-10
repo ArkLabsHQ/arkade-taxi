@@ -602,6 +602,28 @@ describe("contract sender inputs", () => {
         expect(getArkPsbtFields(parsed.checkpoints[0]!, 0, OperatorKeyTweak)).toEqual([]);
     });
 
+    it("reveals only the tweaked sender input's hashes when its sibling carries none", () => {
+        const req = buildRequest();
+        req.senderInputs.push({
+            ...req.senderInputs[0]!,
+            txid: "cd".repeat(32),
+            vout: 0,
+            operatorKeyTweaks: tweaks,
+        });
+        req.senderSats += req.senderInputs[1]!.value;
+        const parsed = parseLockupEnvelope(
+            buildLockupEnvelope(req, config(), unroll),
+            req,
+            config(),
+            unroll,
+        );
+        expect([0, 1, 2].map((i) => getArkPsbtFields(parsed.arkTx, i, OperatorKeyTweak))).toEqual([
+            [],
+            [tweaks],
+            [],
+        ]);
+    });
+
     it("echoes the hashes in the envelope so a resubmission rebuilds the same graph", () => {
         const req = tweaked();
         const wire = JSON.parse(

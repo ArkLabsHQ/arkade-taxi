@@ -598,6 +598,28 @@ describe("sender contract key tweaks", () => {
         ).toEqual([tweaks]);
     });
 
+    it("pins a second sender input's hashes to its own ark tx input only", () => {
+        const [plain] = fundingInputs();
+        const senderInputs = [
+            plain!,
+            { ...plain!, txid: "bb".repeat(32), operatorKeyTweaks: tweaks },
+        ];
+        const verified = verifyQuote({
+            ...args(),
+            senderInputs,
+            senderSats: 1_320n,
+            quote: quote(params(), { senderInputs, senderSats: 1_320n }),
+        });
+        const tx = Transaction.fromPSBT(
+            base64.decode(decodeLockupEnvelope(verified.quote.unsignedLockupTx).arkTx),
+        );
+        expect([0, 1, 2].map((i) => getArkPsbtFields(tx, i, OperatorKeyTweak))).toEqual([
+            [],
+            [tweaks],
+            [],
+        ]);
+    });
+
     it("refuses a lockup that drops the hashes the sender declared", () => {
         const a = tweaked();
         a.quote = quote(params(), { senderInputs: fundingInputs() });
