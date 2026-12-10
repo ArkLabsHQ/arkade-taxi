@@ -245,38 +245,27 @@ describe("round-trip fidelity", () => {
         });
     });
 
-    it("re-arms a failed submission that reached arkd to its last durable phase", () => {
+    it("re-arms a failed submission that reached arkd as prepared", () => {
         const failed = {
             state: "locking" as const,
             submissionPhase: "failed" as const,
             preparedArkTx: "operator-signed-ark",
             preparedCheckpoints: ["checkpoint"],
-            failureCode: "lockup_submission_invalid_provider_response",
-            failureDetail: "server checkpoint 0 changed unsigned fields or metadata",
+            failureCode: "lockup_submission_pending_unfinalized",
+            failureDetail: "lockup submission observed as pending",
         };
         repo.insert(advance({ ...failed, id: "sent" }));
-        repo.insert(
-            advance({
-                ...failed,
-                id: "answered",
-                serverFinalArkTx: "server-ark",
-                serverCheckpoints: ["server-checkpoint"],
-                arkTxid: "aa".repeat(32),
-            }),
-        );
+        repo.insert(advance({ ...failed, id: "answered", arkTxid: "aa".repeat(32) }));
 
         expect(repo.expediteSubmission("sent", 100)).toBe("expedited");
         expect(repo.expediteSubmission("answered", 100)).toBe("expedited");
-        expect(repo.get("sent")).toMatchObject({
-            submissionPhase: "prepared",
-            preparedArkTx: "operator-signed-ark",
-            preparedCheckpoints: ["checkpoint"],
-            submissionNextAttemptAt: 100,
-        });
-        expect(repo.get("answered")).toMatchObject({
-            submissionPhase: "responded",
-            serverFinalArkTx: "server-ark",
-        });
+        for (const id of ["sent", "answered"])
+            expect(repo.get(id)).toMatchObject({
+                submissionPhase: "prepared",
+                preparedArkTx: "operator-signed-ark",
+                preparedCheckpoints: ["checkpoint"],
+                submissionNextAttemptAt: 100,
+            });
     });
 
     it("refuses submission retry for live leases, quarantine, terminal, and unknown rows", () => {
@@ -394,24 +383,13 @@ describe("round-trip fidelity", () => {
             ),
         ).toBe(true);
         expect(
-            other.recordSubmissionResponse(
-                "adv-1",
-                "worker-b",
-                "token-b",
-                "aa".repeat(32),
-                "server-final-ark",
-                ["server-checkpoint-1", "server-checkpoint-2"],
-                113,
-            ),
+            other.recordSubmissionFinalized("adv-1", "worker-b", "token-b", "aa".repeat(32), 124),
         ).toBe(true);
-        expect(other.recordSubmissionFinalized("adv-1", "worker-b", "token-b", 124)).toBe(true);
         expect(repo.get("adv-1")).toMatchObject({
             submissionPhase: "finalized",
             preparedArkTx: "operator-signed-ark",
             preparedCheckpoints: ["owner-checkpoint-1", "owner-checkpoint-2"],
             arkTxid: "aa".repeat(32),
-            serverFinalArkTx: "server-final-ark",
-            serverCheckpoints: ["server-checkpoint-1", "server-checkpoint-2"],
             finalizedAt: 124,
         });
         expect(repo.get("adv-1")?.submissionLeaseOwner).toBeUndefined();

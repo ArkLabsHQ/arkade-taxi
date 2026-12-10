@@ -1955,9 +1955,17 @@ const BLOCKER_GROUPS = [
     ],
     [
         "A payment's lockup failed a safety check, so the Taxi stopped sending it." + ATTENTION,
-        "lockup_submission_invalid_prepared_artifact lockup_submission_invalid_pending_proof " +
-            "lockup_submission_invalid_provider_response lockup_submission_invalid_persisted_artifact " +
-            "lockup_submission_invalid_persisted_envelope",
+        "lockup_submission_invalid_prepared_artifact lockup_submission_invalid_persisted_envelope",
+    ],
+    [
+        "A payment's lockup coins were spent by another transaction, so the Taxi stopped sending it." +
+            ATTENTION,
+        "lockup_submission_input_conflict",
+    ],
+    [
+        "The Arkade server holds a payment's lockup without finalizing it; the Taxi keeps checking." +
+            ATTENTION,
+        "lockup_submission_pending_unfinalized",
     ],
     [
         "The Taxi could not release the coins it held for a finished payment.",

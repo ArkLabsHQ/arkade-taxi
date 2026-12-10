@@ -276,6 +276,7 @@ liveScenario("v2-covenant-batch-renewal", async () => {
         config,
         SingleKey.fromPrivateKey(config.operatorPrivkey),
         runtime.providers.arkProvider,
+        runtime.providers.indexerProvider,
     );
     const submitted = await submitter.submit(
         submitter.validate(advances.get(advance.id)!, signedEnvelope),

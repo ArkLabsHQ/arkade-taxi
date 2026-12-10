@@ -106,11 +106,11 @@ export {
     createSubmissionResumer,
     productionLockupSubmitter,
     SubmissionAttemptError,
+    SubmissionOutcomeError,
     validateLockupSubmission,
     type LockupSubmitter,
     type PreparedLockupSubmission,
     type SubmissionResumer,
-    type ValidatedSubmissionResponse,
     type ValidatedLockupSubmission,
 } from "./arkade/submit";
 export { createAdminApp, createApp, type ServerDeps } from "./server";

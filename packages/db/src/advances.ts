@@ -776,7 +776,7 @@ export class AdvanceRepository {
         id: string,
         owner: string,
         token: string,
-        phase: "claimed" | "prepared" | "responded",
+        phase: "claimed" | "prepared",
         at: number,
         leaseUntil: number,
     ): boolean {
@@ -813,42 +813,26 @@ export class AdvanceRepository {
         );
     }
 
-    recordSubmissionResponse(
+    recordSubmissionFinalized(
         id: string,
         owner: string,
         token: string,
         arkTxid: string,
-        finalArkTx: string,
-        checkpoints: string[],
         at: number,
     ): boolean {
         assertNativeAccess(this.#db);
         return (
             this.#db
                 .prepare(
-                    `UPDATE advances SET submission_phase = 'responded', ark_txid = ?,
-                     server_final_ark_tx = ?, server_checkpoints_json = ?, updated_at = max(updated_at, ?)
-                     WHERE id = ? AND state = 'locking' AND submission_phase = 'prepared'
-                     AND submission_lease_owner = ? AND submission_lease_token = ?`,
-                )
-                .run(arkTxid, finalArkTx, JSON.stringify(checkpoints), at, id, owner, token)
-                .changes === 1
-        );
-    }
-
-    recordSubmissionFinalized(id: string, owner: string, token: string, at: number): boolean {
-        assertNativeAccess(this.#db);
-        return (
-            this.#db
-                .prepare(
-                    `UPDATE advances SET submission_phase = 'finalized', finalized_at = ?,
+                    `UPDATE advances SET submission_phase = 'finalized', ark_txid = ?,
+                     finalized_at = ?,
                      submission_lease_owner = NULL, submission_lease_token = NULL,
                      submission_lease_until = NULL,
                      failure_code = NULL, failure_detail = NULL, updated_at = max(updated_at, ?)
-                     WHERE id = ? AND state = 'locking' AND submission_phase = 'responded'
+                     WHERE id = ? AND state = 'locking' AND submission_phase = 'prepared'
                      AND submission_lease_owner = ? AND submission_lease_token = ?`,
                 )
-                .run(at, at, id, owner, token).changes === 1
+                .run(arkTxid, at, at, id, owner, token).changes === 1
         );
     }
 
