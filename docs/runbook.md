@@ -63,7 +63,11 @@ spent inputs, so a retry cannot double-register, and whichever intent lands prod
 the planned outputs that `confirmOutput` verifies. SDK intents carry no expiry
 (`expire_at: 0`) and arkd never expires a queued one, so expiry is never waited on.
 A job that already recorded a commitment only ever verifies: it reports
-`proceeds_output_pending` and never re-registers. Taxi still marks network entry
+`proceeds_output_pending` and never re-registers. An unresolved SDK record waits as
+`proceeds_intent_pending` until the SDK's own stale-intent pass deletes that
+registration at arkd and cancels the record; that pass runs when the wallet starts
+and when the provider stream reconnects, not on the failsafe poll, so a record whose
+server-side deletion failed outright can hold the job until a reconnect or a restart. Taxi still marks network entry
 durably and independently of SDK intent storage, which is what stops a job that
 reached the network from being cancelled and its inputs released. Every failure is
 logged through the
