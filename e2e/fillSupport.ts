@@ -225,8 +225,9 @@ export async function quotedFill(live: Live) {
         .getEmulatorPacket()
         ?.entries.find(({ vin }) => vin === depositIndex);
     expect(entry).toBeDefined();
-    const operator = hex.decode(live.info.serverKey);
-    const gateKey = hex.encode(arkade.computeArkadeScriptPublicKey(operator, entry!.script));
+    const gateKey = hex.encode(
+        arkade.computeArkadeScriptPublicKey(hex.decode(live.info.serverKey), entry!.script),
+    );
     const fulfill = scriptFromTapLeafScript(planned.getInput(depositIndex).tapLeafScript![0]!);
     expect(MultisigTapscript.decode(fulfill).params.pubkeys.map(hex.encode)).toEqual([
         takerKey,
