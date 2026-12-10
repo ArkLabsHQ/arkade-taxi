@@ -4,7 +4,7 @@ Taxi supplies the sats needed to carry an Arkade asset in a covenant VTXO.
 Alice funds the asset payment; Bob claims it into his existing Arkade account.
 Taxi either receives its sats back when Bob recycles, or earns an agreed fare
 at lockup when Bob purchases. Both wallets need access to their trusted Arkade
-Service and emulator as well as Taxi.
+Service (arkd) as well as Taxi.
 
 ## Recycle: send 200 USDT
 
@@ -46,7 +46,7 @@ there is no locktime, recovery, or refund leaf. See
 
 ## Alice: select, verify, submit
 
-Use `@arkade-taxi/client@1.1.6` with `@arkade-os/sdk@0.5.21`.
+Use `@arkade-taxi/client@2.0.0` with `@arkade-os/sdk@0.5.21`.
 Wallet apps should use [`createTaxiSender`](../packages/client/WALLET.md) for durable reservations and recovery.
 This lower-level example requires equivalent coordination. Pass Alice's initialized wallet, Bob's full address,
 the selected `fareId` and wallet-configured trust facts. `assetUnits` is Bob's quantity; the fare is additional.
@@ -61,7 +61,6 @@ type AlicePolicy = Pick<
     | "receiverAddress"
     | "fareId"
     | "trustedServerKey"
-    | "trustedEmulatorKey"
     | "trustedServerUnrollScript"
     | "vtxoMinAmount"
     | "hrp"
@@ -241,7 +240,7 @@ A UI replaces its active inbox on snapshots and applies changed records,
 including terminal ones, to remove completed claims.
 
 `CovenantSpendAmbiguousError.expectedTxid` identifies a spend that may already
-have reached the emulator. Persist it and observe that exact transaction and
+have reached arkd. Persist it and observe that exact transaction and
 outpoint before recovery; do not blindly rebuild and resubmit. Apply the same
 discipline to an uncertain lockup submission. Capability replay guards are
 in-memory and do not replace the wallet's durable operation store.
@@ -257,8 +256,8 @@ HTTP endpoints; covenant spends go directly through the public SDK providers.
 
 ### Trust facts
 
-Obtain Arkade/emulator signer keys independently from the services your wallet
-already trusts, or a pinned deployment configuration. Decode their compressed
+Obtain the Arkade operator key independently from the arkd your wallet already
+trusts, or a pinned deployment configuration. Decode its compressed
 `signerPubkey` to the 32-byte x-only form. Never copy Taxi's `/v1/info`
 keys into the trusted fields. Bob also pins Taxi's operator repayment key.
 The address HRP and embedded server key must agree with these trusted facts.
@@ -267,7 +266,7 @@ Validate the trusted service's `checkpointTapscript` using
 `assertValidServerUnrollScript(checkpointTapscript, network, forfeitPubkey)` with the locally configured SDK
 network and independently trusted x-only forfeit key. Pass its `.script` as Alice's
 `trustedServerUnrollScript` and its lowercase hex as Bob's `config.serverUnrollScript`.
-Bob's config also names the trusted `arkdUrl`, `emulatorUrl`, `network` and current
+Bob's config also names the trusted `arkdUrl`, `network` and current
 `chainHeight` for height-based expiry checks.
 
 The SDK REST providers use the realm's `globalThis.fetch`.
@@ -315,6 +314,6 @@ Each spend capability and matching outpoint/provider tuple is one-shot within
 the process, including concurrent use and ambiguous results. Pre-submission
 validation failures consume it too; only `CovenantSpendBusyError` releases it.
 A restart needs the application's durable record and canonical observation.
-Live Arkade/emulator acceptance, recovery and settlement assumptions must be
+Live arkd acceptance, recovery and settlement assumptions must be
 checked with the production-artifact E2E suite in [e2e/README.md](../e2e/README.md)
 for the deployed provider versions.

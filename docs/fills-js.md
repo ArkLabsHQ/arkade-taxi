@@ -7,8 +7,11 @@ with the integration that owns the payment rail. Swap callers use
 sign only its inputs, leaving the declared Taxi inputs unsigned. A
 provider-gated input whose spend leaf names the caller's key, as a directed
 swap's `fulfill` leaf names the taker, is the caller's to sign on both the Arkade
-transaction and its checkpoint; one that names only the server and the emulator
-stays unsigned.
+transaction and its checkpoint; one whose leaf names no key but the Arkade
+operator key, plain or tweaked by its packet script, stays unsigned. A gated
+leaf must name that tweaked key exactly once, so an offer gated by a separate
+co-signer key is refused. A directed offer qualifies when its `fulfill` names the
+taker and the tweaked operator key, with or without the plain operator key.
 
 Call `TaxiClient.submitFill` once with the quote ID, a durable operation ID,
 the signed Arkade PSBT and index-aligned checkpoints, Taxi input indexes,
@@ -21,6 +24,6 @@ ambiguous response requires reconciliation; do not build a replacement spend
 from the same inputs. The Taxi returns status rather than signed PSBTs. The
 receiver verifies the incoming covenant before claiming.
 
-Use the Taxi `1.1.6` client with the v1 service. The claim and send helpers,
+Use the Taxi `2.0.0` client with a 2.0 service. The claim and send helpers,
 transfer builder and sponsored-transfer builder share this protocol.
 See [the wire protocol](protocol.md#post-v1fills) for the request and validation rules.

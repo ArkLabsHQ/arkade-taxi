@@ -25,8 +25,18 @@ or edit generated artifacts.
 
 After a contract change, regenerate the artifacts and verify the diff. Run
 `node packages/covenant/test/engine/run.mjs` to execute the committed vectors
-against their pinned emulator engine. Update vectors only for an intentional
-contract change, with the reason in the commit message.
+in the pinned Arkade Script engine: `github.com/arkade-os/emulator/pkg/arkade`
+v0.2.0, the version arkd 0.9.27 imports, on Go 1.27. Update vectors only for an
+intentional contract change, with the reason in the commit message.
+
+## arkd's signer is the only co-signer
+
+Source names no separate co-signing service. CI runs this, and it must print
+nothing:
+
+```
+git grep -inE 'emulator' packages/*/src | grep -vE 'EmulatorPacket|getEmulatorPacket'
+```
 
 ## Never assemble the taproot tree by hand
 
@@ -35,8 +45,15 @@ default `taprootListToTree` is a Huffman builder. Tests measure agreement at fou
 and six leaves, but a different address at five. Use `VtxoScript` and recheck
 assembly parity whenever the leaf count changes.
 `packages/covenant/test/taptree.test.ts` guards this.
-`Leaf` in `packages/covenant/src/vtxo.ts` fixes their order: recycle, purchase,
-refund, reclaim, exit, renew. Preserve that order when loading compiler groups.
+`Leaf` in `packages/covenant/src/vtxo.ts` follows the artifact's order: recycle,
+purchase, refund, reclaim, renew, exit. `DustCovenantScript` asserts that its
+tree equals the SDK's, so a reorder fails at construction.
+
+## Database
+
+All SQL lives in `packages/db`. To change the schema, add a migration; never
+edit one that has shipped. The [runbook](docs/runbook.md#schema-migrations) has
+the steps.
 
 ## Comments
 

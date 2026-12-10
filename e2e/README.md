@@ -3,8 +3,8 @@
 End-to-end scenarios against the production Taxi image and the current
 [`ArkLabsHQ/arkade-regtest`](https://github.com/ArkLabsHQ/arkade-regtest) `master`.
 
-Twenty-six live scenarios in the main run, four isolated scenarios each on a
-stack of its own, and two integrity assertions must all pass. Skips,
+Twenty-six live scenarios in the main run, five isolated scenarios each on a
+stack of its own, and three integrity assertions must all pass. Skips,
 todos, missing registrations, duplicate registrations, and partial JSON results
 fail the run.
 
@@ -26,9 +26,8 @@ node e2e/assert-ran.mjs e2e-results.json
 ```
 
 For local direct Taxi testing without Solver or swap offers, use `pnpm e2e:stack
---direct`. Add `--emulator-image <local-image>` to exercise a local emulator
-build. This explicit local mode requires
-21 named scenarios and both integrity assertions plus the isolated runs below,
+--direct`. This explicit local mode requires
+21 named scenarios and the three integrity assertions plus the isolated runs below,
 stores each run in `e2e-artifacts/direct-<run>/`, and is rejected in CI.
 Wallet browser tests use the wallet repository's native harness, which owns its
 pinned solver, Taxi, regtest stack and Electrum endpoint. Run both browser lanes
@@ -44,27 +43,24 @@ option reports this command before starting any services.
 
 ### The renewal scenario
 
-`covenant-batch-renewal` needs **no emulator bump**: `OP_TUNNEL` and
-`OP_INSPECTINTENTMESSAGE` have both been in the emulator since `v0.0.8-rc.0`,
-and the covenant uses no other new opcode. Read the version a run actually
-resolved from `stack.json`'s `images.emulator` rather than trusting this line,
-and do not re-introduce an `--emulator-image` requirement for the scenario by
-reflex.
-
-Every scenario now builds the same covenant through the production config path:
-there is one covenant and no version to select. The renewal scenario still
+Every scenario builds the same covenant through the production config path:
+there is one covenant and no version to select. `v2-covenant-batch-renewal`
 stands up its own in-process Taxi — a fresh operator key, its own SQLite ledger,
 the production lockup builder, submitter and spend watcher — because it drives
 the renewal directly rather than through a delegatee.
 
 It renews a `recycle`-mode covenant, the shape production quotes, through the
 Taxi's own keeper (`renewCovenant` in `packages/app/src/arkade/renewal.ts`): leaf
-5 with a `register` intent the emulator co-signs, so it needs no delegatee. Its
-`renewal-r2.json` artifact
+4 with a `register` intent that arkd's signer signs once `renew` passes, so it
+needs no delegatee. Its `renewal-r2.json` artifact
 records what the indexer reports for the coin a renewal batch consumed —
 `isSpent`, `spentBy`, `settledBy`, `arkTxId`, `isSwept` — and is written even when
 the batch fails, because that record is the answer the watcher's discriminator
 depends on.
+
+The isolated live-Executor renewal scenario, `covenant-executor-renewal-claim`,
+starts the Executor image itself on the stack network. The regtest `executor`
+profile pulls in an emulator, so it is not used.
 
 ### Isolated scenarios
 
@@ -106,10 +102,11 @@ Check registration integrity without starting network services:
 pnpm vitest run --config vitest.e2e.config.ts e2e/suite-integrity.e2e.test.ts
 ```
 
-The harness shallow-clones unpinned `master`, discovers the current emulator
-profile, rewrites fixed upstream Compose names into a unique project, assigns
-unique host ports, sets `AUTOMINE_INTERVAL=0`, and validates the rendered
-configuration. Before stack startup it builds the production Docker image and
+The harness shallow-clones unpinned `master`, starts only its `ark` profile (with
+`base` and nothing else), pins arkd, arkd-signer and arkd-wallet v0.9.27 by
+digest (`ARKD_IMAGES` in `scripts/e2e-stack.mjs`), rewrites fixed upstream
+Compose names into a unique project, assigns unique host ports, sets
+`AUTOMINE_INTERVAL=0`, and validates the rendered configuration. Before stack startup it builds the production Docker image and
 uses that exact owned local image for Taxi. The client and its local workspace
 dependencies are also packed, installed in a temporary consumer, checked for
 mutation, and imported from the tarballs during the suite.
@@ -135,9 +132,11 @@ available for the complete suite.
 CI checks out `ArkLabsHQ/arkade-regtest` at unpinned `master` with depth one and
 prints the resolved commit. The isolated harness records its actual resolved
 master SHA, image identities, source identity, public fixtures, ports, profile,
-and UTC start in `e2e-artifacts/stack.json`. The workflow uploads that manifest,
-the Vitest JSON results, Taxi logs, and redacted stack diagnostics of both stacks
-on success or failure.
+and UTC start in `e2e-artifacts/stack.json`. Its `stack.native` records
+`emulatorAbsent: true`, the running services, the pinned images and
+`arkdVersion`, and `e2e/suite-integrity.e2e.test.ts` asserts it again. The
+workflow uploads that manifest, the Vitest JSON results, Taxi logs, and redacted
+stack diagnostics of both stacks on success or failure.
 
 ## The rule this suite exists to enforce
 
@@ -151,7 +150,7 @@ having asserted nothing is worse than no suite.
   every declared scenario is registered exactly once. It rejects direct
   skipped, todo, focused, or bare test registrations in scenario files.
 - `assert-ran.mjs` validates Vitest's JSON report independently: the shared
-  run's twenty-six scenarios and both integrity assertions, and each isolated
+  run's twenty-six scenarios and three integrity assertions, and each isolated
   run's scenario, must pass with zero failures, skips, or todos.
 
 ## What the scenarios prove
@@ -172,16 +171,17 @@ is how far ahead of the wall clock those scenarios leave chain time.
 It also covers lost submit responses, duplicate requests, stale provider
 identity, the warning and critical alarms a covenant raises as the coin it sits
 on nears expiry unrenewed, and one two-owner offer fill in which a solver and a
-sponsor each sign only their own inputs while the offer covenant is co-signed by
-nobody but the emulator and the Arkade Service. `receiver-paid-fill-claim` builds
+sponsor each sign only their own inputs while nobody but arkd's signer co-signs
+the offer covenant. `receiver-paid-fill-claim` builds
 the same shape for `POST /v1/fills` instead, on a directed offer whose `fulfill`
 names the caller as taker, with a receiver-paid sats fare: the caller signs its
 coins and the deposit, the Taxi's inputs arrive unsigned, and the settled deposit
-carries the taker's, the server's and the emulator's tweaked key, never the raw one.
+is signed by the taker and by the Arkade operator key, both plain and tweaked by
+the deposit's script.
 `receiver-paid-direct-fill-claim` instead uses only ordinary owner/server
 multisig leaves and a native asset packet. It proves one arkd submit and finalize,
-zero emulator submits, both owners' actual signatures and the returned loan plus
-exact receiver fare. With arkd and the emulator paused, the SDK's pre-signed exit
+both owners' actual signatures and the returned loan plus
+exact receiver fare. With arkd and arkd-signer paused, the SDK's pre-signed exit
 package puts a covenant on-chain and the sender and Taxi spend its exit leaf
 once the exit delay matures on median time past. The package skips the 330-sat
 covenant as uneconomic, so it reaches the chain only because the Taxi's change
@@ -247,7 +247,7 @@ that Taxi implements upstream settlement or a dedicated forfeit mechanism.
 
 Before release, record `pnpm view @arkade-os/sdk version dist-tags --json`.
 The harness always clones master afresh; read the tested SHA from the current
-`stack.json` and retain it with all 32 passing assertions. Capture the existing
+`stack.json` and retain it with all 34 passing assertions. Capture the existing
 default project's container, volume and network inventory before and after, and
 verify that no resources with the run's exact ownership labels remain after
 successful cleanup.

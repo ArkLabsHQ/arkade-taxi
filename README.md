@@ -33,30 +33,36 @@ One covenant, six leaves, compiled from
 [`contracts/dust_covenant.ark`](packages/covenant/contracts/dust_covenant.ark).
 Leaf order fixes the merkle root, so it is part of the address.
 
-| #   | Leaf           | Closure                                     | What it does                                                                         |
-| --- | -------------- | ------------------------------------------- | ------------------------------------------------------------------------------------ |
-| 0   | `recycle`      | `Multisig[server, ⊕recycle]`                | receiver merges the covenant into an account they own, repaying the operator in sats |
-| 1   | `purchase`     | `Multisig[server, ⊕purchase]`               | receiver keeps the whole covenant; the operator was paid at lockup                   |
-| 2   | `repayRefund`  | `Multisig[server, sender, ⊕repayRefund]`    | sender cancels: the loan is repaid and the rest returns to the coin they brought     |
-| 3   | `reclaimWhole` | `CLTV(L) + Multisig[server, ⊕reclaimWhole]` | after the deadline the whole lockup goes to the operator                             |
-| 4   | `exit`         | `CSV(E) + Multisig[sender, signer]`         | emergency only; no output constraint, and currently does not preserve an asset       |
-| 5   | `renew`        | `⊕renew`, intent-gated                      | re-dates the funding coins without moving the covenant                               |
+| #   | Leaf           | Closure                                  | What it does                                                                         |
+| --- | -------------- | ---------------------------------------- | ------------------------------------------------------------------------------------ |
+| 0   | `recycle`      | `Multisig[OP⊕recycle]`                   | receiver merges the covenant into an account they own, repaying the operator in sats |
+| 1   | `purchase`     | `Multisig[OP⊕purchase]`                  | receiver keeps the whole covenant; the operator was paid at lockup                   |
+| 2   | `repayRefund`  | `Multisig[sender, OP⊕repayRefund]`       | sender cancels: the loan is repaid and the rest returns to the coin they brought     |
+| 3   | `reclaimWhole` | `CLTV(L) + Multisig[OP⊕reclaimWhole]`    | after the deadline the whole lockup goes to the operator                             |
+| 4   | `renew`        | `Multisig[OP⊕renew]`, intent-gated       | re-dates the funding coins without moving the covenant                               |
+| 5   | `exit`         | `CSV(E) + Multisig[sender, taxiExitKey]` | emergency only; no output constraint, and currently does not preserve an asset       |
 
-`⊕script` is the emulator's key tweaked by the Arkade Script it will only sign
-under. `E` is arkd's unilateral exit delay, counted from the unroll's
-confirmation; `signer` is the Taxi's own signing key, not its payout key. `L` is
-a wall-clock deadline measured from the quote, not a margin inside the funding
-coins' batch expiry — it deliberately outlives them, so a renewal cannot push
-the Taxi's own claim out.
+`OP` is the Arkade operator key, arkd's signer key (`serverKey` on the wire).
+`OP⊕f` is that key tweaked by function `f`'s Arkade Script,
+`lift_x(OP) + TaggedHash("ArkScriptHash", script_f)·G`; arkd's signer
+(`arkd-signer`, arkd 0.9.27 or later) signs for it only once that script passes.
+The order is the compiled artifact's. The `claimMode` constructor input (0 both
+claims, 1 `recycle` only, 2 `purchase` only) is compiled into `recycle` and
+`purchase`, so a forbidden claim fails in script. `E` is arkd's unilateral exit
+delay, counted from the unroll's confirmation; `taxiExitKey` is the Taxi's own
+signing key, not its payout key (see the
+[naming map](docs/architecture.md#naming)). `L` is a wall-clock deadline
+measured from the quote, not a margin inside the funding coins' batch expiry —
+it deliberately outlives them, so a renewal cannot push the Taxi's own claim
+out. arkd itself refuses a reclaim before `L` with `FORFEIT_CLOSURE_LOCKED`.
 
 ### Four properties worth understanding before reading the code
 
 **On leaves 0-3 the operator is a payout destination, never a signer.** None of
 them carries the operator's key in a multisig — it appears only inside
 covenant-pinned outputs. So the operator **cannot censor a claim**: a receiver
-spends with the Arkade Service and emulator signatures alone. The operator must
-be reachable at lockup and is irrelevant afterwards, except to co-sign an
-emergency exit.
+spends with arkd's signature alone. The operator must be reachable at lockup and
+is irrelevant afterwards, except to co-sign an emergency exit.
 
 **Leaf 3 pays the operator, and the custody ledger is what makes that safe.**
 Unlike leaves 0-2, `reclaimWhole` names the operator as the sole payee, so a
@@ -99,10 +105,9 @@ graph across restart.
 
 Taxi records `locked` only when the exact covenant outpoint is observed
 spendable. The receiver can `recycle` or `purchase`, and the sender can refund.
-These wallet operations contact the Arkade Service and emulator directly. An
-offline receiver does not need to participate in lockup. Taxi records terminal
-states only after validating the canonical spend, including its signatures,
-outputs, assets and repayment.
+These wallet operations go to arkd directly. An offline receiver does not need
+to participate in lockup. Taxi records terminal states only after validating
+the canonical spend, including its signatures, outputs, assets and repayment.
 
 Taxi guarantees recovery of its covenant VTXOs before batch expiry through
 admission headroom checks, persisted tagged deadlines, deadline-prioritized
@@ -130,8 +135,8 @@ bitcoin:?ark=<ark1...>&assetid=<68-hex>&amount=<units>&taxi=<url-encoded-operato
 BTC sub-dust taxi omits `assetid` (`amount` is BTC as usual). Query keys are
 case-insensitive. The address path stays empty and `taxi` is
 mandatory-to-understand: a wallet without taxi support has nothing to pay and
-must abort, never fall back to a plain `ark` send. Server/emulator trust still
-comes from pinned wallet config, never from the URI.
+must abort, never fall back to a plain `ark` send. Trust in the Arkade operator
+key still comes from pinned wallet config, never from the URI.
 
 ## Development
 
@@ -154,8 +159,9 @@ install with `pnpm install --frozen-lockfile`. The E2E harness builds and packs 
 client, covenant and protocol packages, then installs those exact tarballs in a
 fresh consumer and verifies their identity and resolution before testing.
 
-Taxi's client, covenant, protocol and service packages share version `1.1.6`.
-It adds directed fills and renewal-aware claims to the `1.0.0` baseline, keeping its wire protocol and covenant.
+Taxi's client, covenant, protocol and service packages share version `2.0.0`.
+It speaks wire protocol version 2 and derives new covenant addresses, so a 1.x
+client and a 2.0 service refuse each other; see the [changelog](CHANGELOG.md).
 Worker wallets require the same SDK version in the page and worker. Reload
 existing tabs after updating the worker so both sides use the scoped requests.
 
@@ -167,10 +173,10 @@ node packages/covenant/test/engine/run.mjs
 ```
 
 The diff, not the compiler tag, is what pins the covenant's bytes: `arkadec`
-ships as a digest-pinned pre-release asset whose tag can move. The engine run
-executes the leaves against the emulator rather than comparing bytes, so it
-fails when a leaf's semantics change while its bytes still match a stale
-fixture.
+v0.1.1 is pinned by digest in `scripts/get-arkadec.mjs`, and a tag can move.
+The engine run executes the leaves in the pinned Arkade Script engine, the one
+arkd's signer runs, rather than comparing bytes, so it fails when a leaf's
+semantics change while its bytes still match a stale fixture.
 
 ## Release verification
 
@@ -182,14 +188,15 @@ observed to fail before being reverted.
 The production release gate additionally runs real joint lockups, all claim and
 refund paths, premature and eligible recovery, lost responses, duplicate POSTs,
 restarts, provider outages and pre-expiry warning/critical recovery against a
-fresh, unpinned `ArkLabsHQ/arkade-regtest` `master` checkout:
+fresh, unpinned `ArkLabsHQ/arkade-regtest` `master` checkout, with arkd,
+arkd-signer and arkd-wallet pinned to v0.9.27 by digest:
 
 ```bash
 pnpm e2e:stack
 node e2e/assert-ran.mjs e2e-results.json
 ```
 
-All 26 shared scenarios, three isolated scenarios and both integrity assertions must pass,
+All 26 shared scenarios, five isolated scenarios and three integrity assertions must pass,
 with zero skips, using the built production image and packed client. The
 harness records the exact master SHA, source identity, image identities and
 SDK version in `e2e-artifacts/stack.json`; retain it with the results and logs.
@@ -201,10 +208,9 @@ For a local Alice/Bob pass without Solver or swap offers:
 pnpm e2e:stack --direct
 ```
 
-`--direct` requires all 21 direct Taxi scenarios and both integrity assertions.
-Add `--emulator-image <local-image>` to test a local emulator build. These options
-are local only; CI continues to require the complete suite. The harness records the
-selected IDs and image identities in a unique `e2e-artifacts/direct-<run>/stack.json`
+`--direct` requires all 21 direct Taxi scenarios and the three integrity assertions.
+It is local only; CI continues to require the complete suite. The harness records
+the selected IDs and image identities in a unique `e2e-artifacts/direct-<run>/stack.json`
 and publishes its results alongside it. Verify those results with
 `node e2e/assert-ran.mjs --direct e2e-artifacts/direct-<run>/results.json`.
 

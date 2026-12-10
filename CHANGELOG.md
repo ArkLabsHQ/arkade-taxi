@@ -1,12 +1,49 @@
 # Changelog
 
-## Unreleased
+## 2.0.0 (unreleased)
 
+arkd's own signer (`arkd-signer`) replaces the standalone emulator as the covenants' co-signer. It
+runs a covenant leaf's Arkade Script, then signs with the Arkade operator key tweaked by that
+script. A spend that breaks a covenant used to need both the server key and the emulator key; it
+now needs arkd's signer alone. The unilateral exit needs neither, as before.
+
+- Every covenant address changes, and 1.x covenants have no migration path.
+- Claim mode is the contract's `claimMode` constructor input (0 both, 1 `recycle` only, 2
+  `purchase` only), compiled into `recycle` and `purchase`, so the tree is exactly the compiled
+  artifact. The leaves follow its order: `renew` is now leaf 4 and `exit` leaf 5. The artifact's
+  `operatorPayoutKey` and `operatorSignerKey` inputs are now `taxiPayoutKey` and `taxiExitKey`, as
+  `dustCovenantArgs` returns them; TypeScript, wire and database names stay `operatorKey` and
+  `operatorSignerKey`. `DustCovenantScript` and `compileDustCovenant` take no emulator key, and
+  `DISABLED_CLAIM_SCRIPT` is gone.
+- `/v1/info` drops `emulatorKey` and `emulatorUrl`, and `protocolVersion` is 2. Clients refuse a
+  mismatch, so a 1.x client fails closed against a 2.0 service.
+- The client drops `trustedEmulatorKey`, the `UNTRUSTED_EMULATOR_KEY` verification code,
+  `CovenantSpendConfig.emulatorUrl`, `emulatorKey` in `IncomingClaimTrust` and `ArkadeContext`, the
+  `emulator-key-mismatch` refusal and `arkadeContextOf`'s third argument. `trustedServerKey` is the
+  one trusted key, and the client still re-derives every address.
+- `TAXI_EMULATOR_URL` and `TAXI_PUBLIC_EMULATOR_URL` are removed; a leftover value is ignored.
+  `TAXI_EXECUTOR_RESERVE_SECONDS` (default 900) is new.
+- arkd must be 0.9.27 or later: a parseable older `version` raises the startup and readiness blocker
+  `server_version_unsupported`, while an empty or unparseable one passes. The
+  `emulator_key_unavailable`, `emulator_unavailable` and `emulator_identity_mismatch` blockers are
+  gone, and the admin provider view shows arkd's `version`.
+- The Executor renewal template declares the whole artifact, its 13 constructor inputs bound to
+  template variables, with no `taptree` or `packets`. Its id is
+  `896afb74cd4b62bcb27eb77f3f60d0940cd452c2bce90aeb86a695253c8a8a1c`, and Executor v0.0.7 runs
+  it. While an Executor renews, the keeper and the coin-expiry alarms give it a third of its
+  renewal lead before acting (`renewalWindows`).
+- Every covenant spend, fill and reclaim goes to arkd, `submitTx` then `finalizeTx`. Recovery
+  records a new phase, `responded`, between the two, which migration 1 admits, so a crash after
+  submit is finished by `finalizeTx` alone. A reclaim whose submit answer was lost raises
+  `recovery_response_lost`.
+- The keeper renews through the SDK's `renewProgramContractOutputs`. A covenant renewal cannot pay
+  an intent fee; with a non-zero one the keeper fails with
+  `arkd charges N sats per renewal and a covenant renewal cannot pay a fee: set arkd's intent fees to zero, or covenants expire unrenewed`.
 - The schema comes from numbered migrations in `packages/db/src/migrations`. Each start applies the
   pending ones in one transaction and records each, with its SHA-256, in `schema_migrations`. The
   Taxi refuses to start on an edited migration, on history newer than the build, and on a database
   from before the runner, which has no upgrade path: start on a new file. Migration 1 creates the
-  same tables, indexes and constraints as before.
+  same tables, indexes and constraints as 1.x, and admits the `responded` recovery phase.
 
 ## 1.1.6 (unreleased)
 
