@@ -1099,10 +1099,11 @@ describe("durable submission resumption", () => {
         facts: (validated: ValidatedLockupSubmission) => Partial<VirtualCoin>,
         reply?: Awaited<ReturnType<ArkProvider["submitTx"]>>,
         only?: number[],
+        refusal = new Error("timeout"),
     ) => {
         const external = provider();
         if (reply) external.submitTx.mockResolvedValue(reply);
-        else external.submitTx.mockRejectedValue(new Error("timeout"));
+        else external.submitTx.mockRejectedValue(refusal);
         const db = openDatabase(":memory:");
         const advances = new AdvanceRepository(db);
         const policy = new PolicyRepository(db);
@@ -1154,6 +1155,15 @@ describe("durable submission resumption", () => {
             failureCode: "lockup_submission_prepared_ambiguous",
             failureDetail: "lockup submission observed as absent; arkd answered Error: timeout",
         });
+        x.db.close();
+    });
+
+    it("redacts credentials from arkd's refusal before persisting it", async () => {
+        const refusal = new Error("Authorization: Bearer ghp_PRIVATE_TOKEN");
+        const x = await observed("redacting-worker", () => ({}), undefined, undefined, refusal);
+        expect(x.advances.get(x.id)?.failureDetail).toBe(
+            "lockup submission observed as absent; arkd answered Error: Authorization=[redacted]",
+        );
         x.db.close();
     });
 
