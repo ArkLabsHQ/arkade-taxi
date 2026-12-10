@@ -287,6 +287,14 @@ liveScenario("dropped-submit-response", async () => {
         expect(vtxos[0].isSpent).toBe(true);
         expect(vtxos[0].arkTxId).toBe(locked.lockup.txid);
     }
+    const routed = (await control("events")).events.filter(
+        (event: any) => event.target === "arkd" && event.action === "forwarded",
+    );
+    const routedTo = (path: string) => routed.filter((event: any) => event.path === path);
+    // Positive control: without a recorded submit the two refusals below prove nothing.
+    expect(routedTo("/v1/tx/submit").length).toBeGreaterThan(0);
+    expect(routedTo("/v1/tx/finalize")).toEqual([]);
+    expect(routedTo("/v1/tx/pending")).toEqual([]);
     await purchase(live, locked);
 });
 
