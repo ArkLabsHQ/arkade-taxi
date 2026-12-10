@@ -474,16 +474,18 @@ export function reconcileProceeds(
         coins.every((c) => c.isSpent && c.settledBy === settled)
     )
         return { kind: "verify", commitmentTxid: settled };
-    const moved = coins.filter((c) => c.isSpent || c.isUnrolled || c.spentBy || c.settledBy);
-    // An input settled without the others may be this plan's own batch still projecting,
-    // which only `confirmOutput` may judge, so that stays a conflict for the operator.
-    if (!coins.length || moved.some((c) => c.settledBy))
-        return { kind: "quarantined", blocker: "proceeds_input_conflict" };
+    if (!coins.length) return { kind: "quarantined", blocker: "proceeds_input_conflict" };
     // The plan is immutable and arkd refuses an intent duplicating a live one's input, so
     // re-registering needs no proof that an earlier intent is dead. Only an unresolved
-    // local record must clear first: it hides the coins from the SDK's own settle.
+    // local record must clear first: it hides the coins from the SDK's own settle, and
+    // nothing may be judged conflicting or dead while such a record could still settle it.
     const live = intents.filter((i) => !i.state || !resolvedIntents.has(i.state));
     if (live.length) return { kind: "pending" };
+    const moved = coins.filter((c) => c.isSpent || c.isUnrolled || c.spentBy || c.settledBy);
+    // An input settled without the others may be this plan's own batch still projecting,
+    // which only `confirmOutput` may judge, so that stays a conflict.
+    if (moved.some((c) => c.settledBy))
+        return { kind: "quarantined", blocker: "proceeds_input_conflict" };
     // No input reached a batch and one is gone, so no settlement of this plan can ever
     // complete: the job holds its inputs for nothing.
     return { kind: moved.length ? "dead" : "retry" };
@@ -700,10 +702,30 @@ export function createProceedsCollector(deps: Deps) {
     let retryAfter = 0;
     let banWindowMs = 0;
     let networkEntered = false;
+    // A wait for state only the operator can produce is bounded: in memory, so a restart
+    // only delays the drop.
+    let waiting: { key: string; at: number } | undefined;
     const report = (code: string, error: string) => {
         try {
             deps.onFailure?.({ code, error });
         } catch {}
+    };
+    const outstayed = (key: string) => {
+        if (waiting?.key !== key) waiting = { key, at: now() };
+        return now() - waiting.at >= Math.max(10 * config.reconcileIntervalMs, banWindowMs);
+    };
+    const drop = (id: string, cause: string) => {
+        report(cause, "proceeds job dropped, planning the collection again");
+        const entered = jobs.submissionEvidence(id).state === "entered";
+        if (!jobs.cancel(id, { owner, now: now() })) return false;
+        blocker = null;
+        waiting = undefined;
+        // The next plan's registration can still meet the conviction window.
+        if (!entered) {
+            enteredFailures = 0;
+            retryAfter = 0;
+        }
+        return true;
     };
     const confirmOutput = async (id: string, plan: CollectionPlan, commitmentTxid: string) => {
         const observed = await runtime.providers.indexerProvider.getVtxos({
@@ -736,10 +758,14 @@ export function createProceedsCollector(deps: Deps) {
         ) {
             jobs.update(id, "settling", "proceeds_output_pending", commitmentTxid);
             blocker = "proceeds_output_pending";
+            // A batch that never projects leaves nothing to verify: outstaying the wait
+            // drops the bookkeeping, not the funds, which are the operator's either way.
+            if (outstayed(`${id}:${blocker}`)) drop(id, blocker);
             return;
         }
         jobs.complete(id, commitmentTxid);
         blocker = null;
+        waiting = undefined;
         enteredFailures = 0;
         retryAfter = 0;
     };
@@ -844,17 +870,40 @@ export function createProceedsCollector(deps: Deps) {
         } catch (error) {
             broken = error instanceof Error ? error : new Error("proceeds_plan_invalid");
         }
-        if (!broken && outcome.kind === "verify") {
+        // A plan that fails its own checks can never be verified, so once its batch has
+        // moved the funds the job is bookkeeping with nothing left to prove.
+        if (broken) {
+            if (outcome.kind !== "pending" && drop(job.id, broken.message)) return;
+            throw broken;
+        }
+        if (outcome.kind === "verify") {
             await confirmOutput(job.id, plan, outcome.commitmentTxid);
             return;
         }
         // A recorded commitment means this plan already reached a batch: only
         // verification can finish the job, and arkd holds its inputs claimed until the
         // batch projects, so an indexer still reporting them unspent is not a retry.
-        if (job.commitmentTxid || outcome.kind === "pending") {
-            if (broken) throw broken;
-            blocker = job.commitmentTxid ? "proceeds_output_pending" : "proceeds_intent_pending";
+        if (job.commitmentTxid) {
+            blocker = "proceeds_output_pending";
+            if (blocker !== job.blocker) report(blocker, blocker);
             jobs.update(job.id, "settling", blocker, null);
+            if (outstayed(`${job.id}:${blocker}`)) drop(job.id, blocker);
+            return;
+        }
+        // Only an unresolved local record keeps the inputs hidden from the SDK's own
+        // settle, and only its own stale-intent pass can release one: ask for that pass
+        // rather than waiting for the next wallet start or stream reconnect.
+        if (outcome.kind === "pending") {
+            blocker = "proceeds_intent_pending";
+            jobs.update(job.id, "settling", blocker, null);
+            try {
+                const manager = await timed("proceeds.intentRelease", () =>
+                    runtime.wallet!.getContractManager?.(),
+                );
+                await manager?.reconcilePendingBatchRegistrations?.();
+            } catch (error) {
+                report(blocker, sanitizeOperationalError(error, "proceeds intent release failed"));
+            }
             return;
         }
         // Dropping is safe on the same evidence as a retry: arkd refuses an intent
@@ -865,28 +914,16 @@ export function createProceedsCollector(deps: Deps) {
             outcome.kind === "dead"
                 ? "proceeds_input_conflict"
                 : outcome.kind === "retry"
-                  ? (broken?.message ?? stuck)
+                  ? stuck
                   : undefined;
-        if (cause) {
-            report(cause, "proceeds job dropped, planning the collection again");
-            const entered = jobs.submissionEvidence(job.id).state === "entered";
-            if (jobs.cancel(job.id, { owner, now: now() })) {
-                blocker = null;
-                // The next plan's registration can still meet the conviction window.
-                if (!entered) {
-                    enteredFailures = 0;
-                    retryAfter = 0;
-                }
-                return;
-            }
-        }
+        if (cause && drop(job.id, cause)) return;
         if (outcome.kind === "quarantined") {
-            if (outcome.blocker !== blocker) report(outcome.blocker, outcome.blocker);
             blocker = outcome.blocker;
+            if (blocker !== job.blocker) report(blocker, blocker);
             jobs.update(job.id, "quarantined", blocker, null);
+            if (outstayed(`${job.id}:${blocker}`)) drop(job.id, blocker);
             return;
         }
-        if (broken) throw broken;
         // The persisted blocker still names the cause being backed off from.
         if (now() < retryAfter) {
             blocker = null;

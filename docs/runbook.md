@@ -65,10 +65,11 @@ the planned outputs that `confirmOutput` verifies. SDK intents carry no expiry
 (`expire_at: 0`) and arkd never expires a queued one, so expiry is never waited on.
 A job that already recorded a commitment only ever verifies: it reports
 `proceeds_output_pending` and never re-registers. An unresolved SDK record waits as
-`proceeds_intent_pending` until the SDK's own stale-intent pass deletes that
-registration at arkd and cancels the record; that pass runs when the wallet starts
-and when the provider stream reconnects, not on the failsafe poll, so a record whose
-server-side deletion failed outright can hold the job until a reconnect or a restart.
+`proceeds_intent_pending`, and on every such tick the collector asks the SDK's own
+stale-intent pass to run (`reconcilePendingBatchRegistrations`) rather than waiting for
+the next wallet start or stream reconnect: that pass deletes the registration at arkd
+and cancels the record, after which the plan is retried. It skips any intent whose
+inputs a settlement on this wallet still holds, so it cannot cancel work in flight.
 Taxi still marks network entry durably and independently of SDK intent storage, which
 is what keeps a job that reached the network out of the lease-free cancellation path.
 Every failure is logged through the production logger as a sanitized message and code. A failure past network entry waits
@@ -92,15 +93,15 @@ and that line is the alarm: a job that keeps being dropped and re-planned is rep
 cause that keeps recurring. A drop does not shorten the ban-window wait of a job that
 had entered the network, so the replacement plan still waits it out.
 
-Quarantine is left for two cases, both evidence that something outside the collector
-moved. One is an input settled by a commitment while the plan's others are not: either
-this plan's own batch still projecting, which the next tick finishes as
-`proceeds_output_pending`, or another signer spending a job input. The other is a stored
-plan that no longer holds (`proceeds_plan_invalid`, `proceeds_input_facts_changed`) on a
-job that already has a commitment or whose inputs are already settled — the job cannot
-be dropped, and its outputs may not be verified against a plan that fails its own
-checks. Both need an operator, because dropping either would discard `confirmOutput`'s
-verification of a batch that may have succeeded.
+Two waits depend on state the collector cannot produce, so both are bounded by one
+grace period of the greater of ten reconcile intervals and one ban window, measured in
+memory from when the wait was first seen — a restart only delays the drop. An input
+settled by a commitment while the plan's others are not quarantines as
+`proceeds_input_conflict`; a recorded commitment whose outputs never project waits as
+`proceeds_output_pending`. If either outstays the grace the job is dropped through the
+same path and alarm. A stored plan that no longer holds is dropped at once once its
+batch has moved the funds, because nothing is left to verify against it; it is never
+verified against. No proceeds state needs an operator to clear it.
 Do not delete reservations or reset submission markers. Reconcile
 Taxi's evidence, SDK records and authoritative inputs with the Arkade operator
 before any manual repair. Back up both `proceeds_*` and `taxi_sdk_*` with the
