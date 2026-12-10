@@ -30,6 +30,13 @@ function ownerOutputScript(key: Uint8Array, amount: bigint, config: RuntimeConfi
 
 export function operatorFundingInput(coin: ExtendedVirtualCoin): FundingInputValue {
     if (coin.assets?.length) throw new LockupShapeError("operator asset inputs are not selectable");
+    // `operatorKey` is a DefaultVtxo script key (config.ts), and a client checks
+    // the funding tree yields it, so a contract coin here is a misconfiguration.
+    // Refuse at quote time rather than strand the lockup at arkd.
+    if (coin.operatorKeyTweaks?.length)
+        throw new LockupShapeError(
+            "operator contract inputs needing a key tweak are not selectable",
+        );
     const input = {
         txid: coin.txid,
         vout: coin.vout,
@@ -108,6 +115,7 @@ export function toArkInput(
         value: Number(input.value),
         tapTree: input.tapTree,
         tapLeafScript: leaf,
+        ...(input.operatorKeyTweaks?.length ? { operatorKeyTweaks: input.operatorKeyTweaks } : {}),
     };
 }
 

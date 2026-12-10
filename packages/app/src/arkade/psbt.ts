@@ -6,6 +6,7 @@ import {
     Extension,
     VtxoScript,
     VtxoTaprootTree,
+    OperatorKeyTweak,
     setArkPsbtField,
     P2A,
     type ArkTxInput,
@@ -347,6 +348,8 @@ export function parseJointEnvelope(
         );
         expectedArk.addInput(arkInput);
         setArkPsbtField(expectedArk, i, VtxoTaprootTree, tree.encode());
+        if (input.operatorKeyTweaks?.length)
+            setArkPsbtField(expectedArk, i, OperatorKeyTweak, input.operatorKeyTweaks);
     }
     for (const output of plan.outputs) expectedArk.addOutput(output);
     expectedArk.addOutput(P2A);
