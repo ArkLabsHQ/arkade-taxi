@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DustCovenantScript } from "@arkade-taxi/covenant";
-import { Extension, Transaction } from "@arkade-os/sdk";
+import { Extension, MultisigTapscript, Transaction, VtxoScript } from "@arkade-os/sdk";
 import { base64 } from "@scure/base";
 import { assetIdToWire, bytesToHex } from "@arkade-taxi/protocol";
 import type { ServiceError } from "../src/errors";
@@ -32,6 +32,7 @@ import {
     quoteInfrastructure,
     serverUnroll,
     signedEnvelope,
+    strangerKey,
 } from "./fixtures";
 import type { Policy } from "@arkade-taxi/core";
 import { ProductionLockupBuilder } from "../src/arkade/lockupBuilder";
@@ -585,27 +586,56 @@ describe("createQuote admission", () => {
         ).rejects.toThrow(/dust floor/);
         expect(advances.rows.size).toBe(0);
     });
-    it.each(["value", "script", "assets", "expiry", "spent", "missing"])(
-        "refuses unverified sender %s without reserving",
-        async (field) => {
-            const d = deps();
-            const body = quoteBody();
-            const original = d.senderInventory.getVtxos.bind(d.senderInventory);
-            d.senderInventory.getVtxos = async (opts) => {
-                const response = structuredClone(await original(opts));
-                if (field === "value") response.vtxos[0].value++;
-                if (field === "script") response.vtxos[0].script = "00";
-                if (field === "assets")
-                    response.vtxos[0].assets = [{ assetId: "12".repeat(34), amount: 1n }];
-                if (field === "expiry") response.vtxos[0].expiresAtHeight!++;
-                if (field === "spent") response.vtxos[0].isSpent = true;
-                if (field === "missing") response.vtxos = [];
-                return response;
-            };
-            await expect(createQuote(d, body)).rejects.toMatchObject({ code: "invalid_request" });
-            expect(advances.rows.size).toBe(0);
-        },
-    );
+    it.each([
+        ["value", /input 0 value differs/],
+        ["script", /input 0 script differs/],
+        ["assets", /input 0 assets differ/],
+        ["expiry", /input 0 expiry differs/],
+        ["spent", /input 0 is spent, swept or expired/],
+        ["missing", /missing or duplicated/],
+    ])("refuses unverified sender %s without reserving", async (field, reason) => {
+        const d = deps();
+        const body = quoteBody();
+        const original = d.senderInventory.getVtxos.bind(d.senderInventory);
+        d.senderInventory.getVtxos = async (opts) => {
+            const response = structuredClone(await original(opts));
+            if (field === "value") response.vtxos[0].value++;
+            if (field === "script") response.vtxos[0].script = "00";
+            if (field === "assets")
+                response.vtxos[0].assets = [{ assetId: "12".repeat(34), amount: 1n }];
+            if (field === "expiry") response.vtxos[0].expiresAtHeight!++;
+            if (field === "spent") response.vtxos[0].isSpent = true;
+            if (field === "missing") response.vtxos = [];
+            return response;
+        };
+        await expect(createQuote(d, body)).rejects.toMatchObject({
+            code: "invalid_request",
+            message: expect.stringMatching(reason),
+        });
+        expect(advances.rows.size).toBe(0);
+    });
+    it("names the expiry headroom a sender coin lacks", async () => {
+        await expect(
+            createQuote(deps(), quoteBody({ senderExpiry: { kind: "height", value: "700100" } })),
+        ).rejects.toMatchObject({
+            code: "invalid_request",
+            message: expect.stringMatching(/input 0 expires within the 144-block headroom/),
+        });
+        expect(advances.rows.size).toBe(0);
+    });
+    it("names a sender leaf keyed to another signer", async () => {
+        const tree = new VtxoScript([
+            MultisigTapscript.encode({ pubkeys: [strangerKey, senderKey] }).script,
+        ]);
+        const body = quoteBody() as Record<string, any>;
+        body.senderInputs[0].tapTree = bytesToHex(tree.encode());
+        body.senderInputs[0].spendLeaf = bytesToHex(tree.scripts[0]);
+        await expect(createQuote(deps(), body)).rejects.toMatchObject({
+            code: "invalid_request",
+            message: expect.stringMatching(/exactly owner and Arkade Service/),
+        });
+        expect(advances.rows.size).toBe(0);
+    });
     it("uses the earliest compatible sender or operator expiry", async () => {
         const response = await createQuote(
             deps(),
