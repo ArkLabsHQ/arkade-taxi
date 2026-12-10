@@ -23,8 +23,11 @@ import {
 type Outpoint = { txid: string; vout: number };
 export type Evidence = Record<string, any>;
 
-export const coinAt = async (live: Live, outpoint: Outpoint) =>
-    (await live.indexer.getVtxos({ outpoints: [outpoint] })).vtxos[0]!;
+export async function coinAt(live: Live, outpoint: Outpoint) {
+    const [coin] = (await live.indexer.getVtxos({ outpoints: [outpoint] })).vtxos;
+    if (!coin) throw new Error(`no coin indexed at ${outpoint.txid}:${outpoint.vout}`);
+    return coin;
+}
 
 export async function withRenewalEvidence(
     artifact: string,
