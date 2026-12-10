@@ -557,7 +557,7 @@ describe("persistent operator runtime safety", () => {
         },
     );
     it.each(["acknowledged", "reply lost"] as const)(
-        "retains durable ambiguity when the SDK deletes a duplicate intent (%s)",
+        "re-enters submission when the SDK deletes and re-registers a duplicate intent (%s)",
         async (deletion) => {
             const debug = vi.fn();
             const s = setup({ phaseLogger: { debug } });
@@ -612,9 +612,9 @@ describe("persistent operator runtime safety", () => {
                     guard,
                 );
                 if (deletion === "acknowledged")
-                    await expect(attempt).rejects.toThrow("proceeds_submission_ambiguous");
+                    await expect(attempt).resolves.toBe("second-registration");
                 else await expect(attempt).rejects.toBe(deleteError);
-                expect(register).toHaveBeenCalledTimes(1);
+                expect(register).toHaveBeenCalledTimes(deletion === "acknowledged" ? 2 : 1);
                 expect(wrapped).toHaveBeenCalledTimes(deletion === "acknowledged" ? 2 : 1);
                 expect(remove).toHaveBeenCalledExactlyOnceWith(deleteProof);
                 expect(signDelete).toHaveBeenCalledExactlyOnceWith(inputs);
@@ -622,21 +622,11 @@ describe("persistent operator runtime safety", () => {
                     state: "entered",
                     localIntents: [digest],
                 });
-                expect(
-                    reconcileProceeds(
-                        inputs,
-                        [],
-                        1000000,
-                        jobs.submissionEvidence("duplicate-input"),
-                    ),
-                ).toEqual({
-                    kind: "quarantined",
-                    blocker: "proceeds_submission_ambiguous",
-                });
+                expect(reconcileProceeds(inputs, [])).toEqual({ kind: "retry" });
                 await expect(
                     s.runtime.withSettlement(() => sdk.safeRegisterIntent(request, inputs), guard),
-                ).rejects.toThrow("proceeds_submission_ambiguous");
-                expect(register).toHaveBeenCalledTimes(1);
+                ).resolves.toBe("second-registration");
+                expect(register).toHaveBeenCalledTimes(deletion === "acknowledged" ? 3 : 2);
                 expect(remove).toHaveBeenCalledTimes(1);
                 const logs = debug.mock.calls.filter(([fields]) =>
                     /runtime\.(?:proceeds\.(?:registrationGuard|registerIntent)|intent\.deleteIntent)$/.test(
@@ -653,11 +643,15 @@ describe("persistent operator runtime safety", () => {
                     ...(deletion === "acknowledged"
                         ? [
                               ["runtime.proceeds.registrationGuard", "start"],
-                              ["runtime.proceeds.registrationGuard", "error"],
+                              ["runtime.proceeds.registrationGuard", "ok"],
+                              ["runtime.proceeds.registerIntent", "start"],
+                              ["runtime.proceeds.registerIntent", "ok"],
                           ]
                         : []),
                     ["runtime.proceeds.registrationGuard", "start"],
-                    ["runtime.proceeds.registrationGuard", "error"],
+                    ["runtime.proceeds.registrationGuard", "ok"],
+                    ["runtime.proceeds.registerIntent", "start"],
+                    ["runtime.proceeds.registerIntent", "ok"],
                 ]);
                 for (const [fields, message] of logs) {
                     expect(Object.keys(fields).sort()).toEqual(["elapsedMs", "outcome", "phase"]);

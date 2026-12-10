@@ -40,8 +40,8 @@ and the same settlement fee cap, and uses the collector's durable input fences
 and submission evidence. Pending outputs are never quote inventory: a job's
 inputs stay reserved until it completes, so quotes skip them and use the normal
 reserve rule.
-Reserved, asset-bearing, renewing and short-lived coins are not split. An
-ambiguous submission retains its job and input reservations across restart.
+Reserved, asset-bearing, renewing and short-lived coins are not split. A
+failed submission retains its job and input reservations across restart.
 
 Inspect `proceeds` in `/health`, or `readiness.proceeds` in the admin port's `/admin/api/status`:
 it reports the active job,
@@ -51,19 +51,75 @@ reports that blocker, such as
 `proceeds_output_pending`. Existing covenant recovery continues independently.
 The fee cap defaults to zero; `proceeds_fee_cap_exceeded` requires deliberately configuring
 `TAXI_PROCEEDS_MAX_FEE_SATS` for the deployment's settlement fees. Existing
-jobs retain their original authorization. An ambiguous settlement keeps its
-inputs reserved across restart until every input and its spendable output
-prove completion. Taxi durably marks network entry independently of SDK intent
-storage. `proceeds_submission_ambiguous` never automatically resubmits, even
-when SDK records are empty, cancelled or expired. A known local guard refusal
-can resume when its blocker clears only if Taxi's exact intent digest and
-unsubmitted marker prove registration never began. Unknown cancelled intents
-remain quarantined; cancellation alone is not proof of non-submission.
-SDK 0.4.72 intents have no default expiry and SDK persistence can fail without
-stopping registration. Do not delete reservations or reset submission markers.
-Reconcile Taxi's evidence, SDK records and authoritative inputs with the Arkade
-operator before any manual repair. Back up both `proceeds_*`
-and `taxi_sdk_*` with the advance ledger, and drain collection before key rotation.
+jobs retain their original authorization. A failed settlement keeps its inputs
+reserved until every input and its spendable output prove completion, or until the
+collector drops the job as described below.
+
+A job's plan is immutable: the same inputs, outputs and fee. So a settlement that
+fails after Taxi entered the network is retried automatically, including a
+`BatchFailed` another participant caused. The retry waits until the inputs are
+observed unspent and unsettled, no local SDK record of the job is unresolved, and the
+job has no recorded commitment. arkd refuses an intent that duplicates a live intent's
+input and refuses spent inputs (v0.9.27 `RegisterIntent`, through its intent store's
+`Push`), so a retry cannot double-register, and whichever intent lands produces
+the planned outputs that `confirmOutput` verifies. SDK intents carry no expiry
+(`expire_at: 0`) and arkd never expires a queued one, so expiry is never waited on.
+A job that already recorded a commitment only ever verifies: it reports
+`proceeds_output_pending` and never re-registers. An unresolved SDK record waits as
+`proceeds_intent_pending`, and on every such tick the collector asks the SDK's own
+stale-intent pass to run (`reconcilePendingBatchRegistrations`) rather than waiting for
+the next wallet start or stream reconnect: that pass deletes the registration at arkd
+and cancels the record, after which the plan is retried. It skips any intent whose
+inputs a settlement on this wallet instance still holds, and every intent it can see is
+one that same wallet's `settle` persisted, so it does not cancel work in flight; a
+retired wallet's settle is invisible to a new instance's pass. The wait is bounded by
+the grace below in any case, because that pass can also leave a record in a state this
+collector never reads as resolved.
+Taxi still marks network entry durably and independently of SDK intent storage, which
+is what keeps a job that reached the network out of the lease-free cancellation path.
+
+Every failure is logged through the production logger as a sanitized message and code.
+A failure past network entry waits one ban window — the greater of `TAXI_RECONCILE_INTERVAL_MS` and eleven advertised
+session durations — then doubles, because a settlement that dies mid-batch can convict
+the operator script and enough live convictions ban it for every flow. That wait is
+in memory only, so a restart retries at once.
+
+A cause no retry of the stored plan can clear drops the job instead: the job row, its
+input reservations and its local intent records are deleted, and the next tick plans
+the collection again from current facts. That covers `proceeds_inputs_aged` — which
+releases the inputs for renewal — `proceeds_fee_authorization_changed`,
+`proceeds_output_limit_exceeded`, `proceeds_fee_cap_exceeded`, `proceeds_plan_invalid`,
+`proceeds_input_facts_changed`, `proceeds_input_unavailable` and
+`proceeds_intent_inputs_changed`, and it covers a job whose input was spent outside any
+batch, which can never complete. A drop happens on the same evidence as a retry, for an
+entered job too: no recorded commitment, no unresolved local SDK record, and the inputs
+either all unspent and unsettled or one spent with no commitment. Every drop is logged
+through the production logger as `proceeds collection failed` carrying the cause code,
+once the job is gone, and that line is the alarm: a job that keeps being dropped and
+re-planned is reporting a cause that keeps recurring. A cause first reported as a failed
+tick appears again when its drop lands, with the error `proceeds job dropped, planning
+the collection again`. A drop does not shorten the ban-window wait of a job that
+had entered the network, so the replacement plan still waits it out.
+
+Every wait on state the collector cannot produce is bounded by one grace period of the
+greater of ten reconcile intervals and one ban window, measured in memory from when the
+wait was first seen — a restart only delays the drop. That covers an input settled by a
+commitment while the plan's others are not (`proceeds_partial_settlement`), a recorded
+commitment whose outputs never project (`proceeds_output_pending`), and an unresolved
+registration (`proceeds_intent_pending`). Outstaying the grace drops the job through the
+same path and alarm. A stored plan that no longer holds is dropped at once, because
+nothing is left to verify against it; it is never verified against.
+
+What is left is bounded by its own cause clearing rather than by a timer: a retryable
+cause that keeps recurring (`proceeds_collection_failed`, `proceeds_reserve_unavailable`,
+`proceeds_provider_unsafe`, `proceeds_chain_tip_invalid`) keeps retrying the same plan,
+`proceeds_inputs_missing` retries while an indexer omits a plan input, and the discovery
+guards below hold planning. None needs a step from an operator, but each holds the
+collector's one job slot while it stands.
+Do not delete reservations or reset submission markers. Reconcile
+Taxi's evidence, SDK records and authoritative inputs with the Arkade operator
+before any manual repair. Back up both `proceeds_*` and `taxi_sdk_*` with the
+advance ledger, and drain collection before key rotation.
 
 Receiver feed sampling and projection failures log a stage and safe error code
 through the production logger. The stream still returns only a generic error;

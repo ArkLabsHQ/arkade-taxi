@@ -95,6 +95,7 @@ async function runServe(): Promise<void> {
         receiveQuotes,
         jobs,
         phaseLogger: log.isLevelEnabled("debug") ? log : undefined,
+        onFailure: ({ code, error }) => log.warn({ code, error }, "proceeds collection failed"),
     });
     const boarding = createBoarding(runtime);
     const lockupSubmitter = productionLockupSubmitter(

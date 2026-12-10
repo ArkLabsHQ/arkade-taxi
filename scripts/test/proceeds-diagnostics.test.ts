@@ -29,7 +29,7 @@ describe("proceeds diagnostics", () => {
                 exposure: { outstandingSats: "330", activeCount: 1 },
                 readiness: {
                     status: "degraded",
-                    blockers: ["proceeds_submission_ambiguous"],
+                    blockers: ["proceeds_intent_pending"],
                     proceeds: {
                         jobId: "job-one",
                         state: "quarantined",

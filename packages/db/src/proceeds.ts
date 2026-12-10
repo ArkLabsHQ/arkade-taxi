@@ -92,13 +92,13 @@ export class ProceedsRepository {
                 .map(({ digest }) => digest),
         };
     }
+    /** Re-entrant: a retry of the same plan, and the SDK's own delete-and-re-register
+     * on a duplicated input, both offer a fresh proof for an already entered job. */
     rememberLocalIntent(id: string, owner: string, now: number, digest: string): void {
         assertNativeAccess(this.db);
         this.db
             .transaction(() => {
                 this.assertLease(id, owner, now);
-                if (this.submissionEvidence(id).state !== "unsubmitted")
-                    throw new Error("proceeds_submission_ambiguous");
                 this.db
                     .prepare(
                         "INSERT OR IGNORE INTO proceeds_local_intents (job_id, digest) VALUES (?, ?)",
@@ -112,10 +112,7 @@ export class ProceedsRepository {
         this.db
             .transaction(() => {
                 this.assertLease(id, owner, now);
-                const evidence = this.submissionEvidence(id);
-                if (evidence.state !== "unsubmitted")
-                    throw new Error("proceeds_submission_ambiguous");
-                if (!evidence.localIntents.includes(digest))
+                if (!this.submissionEvidence(id).localIntents.includes(digest))
                     throw new Error("proceeds_intent_unbound");
                 this.db
                     .prepare("UPDATE proceeds_jobs SET submission_state = 'entered' WHERE id = ?")
@@ -201,9 +198,11 @@ export class ProceedsRepository {
             )
             .run(state, blocker, commitmentTxid, id);
     }
-    /** Drops a job that never reached the network and releases its inputs. Deletes
-     * rather than adding a fifth state, which the state CHECK would have to migrate. */
-    cancel(id: string): boolean {
+    /** Drops a job and releases its inputs. Deletes rather than adding a fifth state,
+     * which the state CHECK would have to migrate. Under `lease` the caller has proven
+     * from authoritative state that no local record of the job can still settle it, so
+     * an entered job goes too; without it, only a job that never reached the network. */
+    cancel(id: string, lease?: { owner: string; now: number }): boolean {
         assertNativeAccess(this.db);
         return this.db
             .transaction(() => {
@@ -212,10 +211,11 @@ export class ProceedsRepository {
                         "SELECT state, submission_state AS submission FROM proceeds_jobs WHERE id = ?",
                     )
                     .get(id);
+                if (!row || row.state === "complete") return false;
                 // `enterSubmission` is fenced ahead of registerIntent, so an unsubmitted
                 // job never offered an intent: the ones it remembered cannot confirm.
-                if (!row || row.state === "complete" || row.submission !== "unsubmitted")
-                    return false;
+                if (lease) this.assertLease(id, lease.owner, lease.now);
+                else if (row.submission !== "unsubmitted") return false;
                 this.db.prepare("DELETE FROM proceeds_local_intents WHERE job_id = ?").run(id);
                 this.db.prepare("DELETE FROM proceeds_inputs WHERE job_id = ?").run(id);
                 this.db.prepare("DELETE FROM proceeds_jobs WHERE id = ?").run(id);

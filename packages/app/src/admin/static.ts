@@ -1860,7 +1860,7 @@ const CLAIMS = [
 
 const ATTENTION = " Check it under Advances.";
 const PROCEEDS_STUCK =
-    "Collecting the fares and repayments the Taxi received is stuck; the code beside this names the cause.";
+    "Collecting the fares and repayments the Taxi received failed; the code beside this names the cause. The collector recovers by itself: it retries the same plan, or drops the job and plans the collection again from the current funds. A job stuck waiting on something it cannot finish is dropped within about ten reconcile intervals; a cause that keeps recurring keeps being retried. No step here is yours.";
 
 // Readiness blockers and warnings by meaning, one sentence each. A code missing here is shown raw.
 const BLOCKER_GROUPS = [
@@ -2090,8 +2090,8 @@ const BLOCKER_GROUPS = [
         "proceeds_submission_not_authorized proceeds_wallet_unavailable proceeds_output_limit_invalid " +
             "proceeds_asset_invalid proceeds_plan_invalid proceeds_fee_invalid proceeds_ownership_invalid " +
             "proceeds_duplicate_inventory proceeds_input_reserved proceeds_output_limit_exceeded " +
-            "proceeds_fee_authorization_changed proceeds_input_conflict proceeds_submission_ambiguous " +
-            "proceeds_ambiguous_intent proceeds_receipt_missing proceeds_receipt_mismatch " +
+            "proceeds_fee_authorization_changed proceeds_input_conflict proceeds_partial_settlement " +
+            "proceeds_receipt_missing proceeds_receipt_mismatch " +
             "proceeds_payout_key_changed proceeds_lockup_mismatch proceeds_covenant_missing " +
             "proceeds_spend_mismatch proceeds_inputs_missing proceeds_input_facts_changed " +
             "proceeds_stopped proceeds_provider_unsafe proceeds_chain_tip_invalid " +

@@ -61,7 +61,6 @@ const spare = fundingCoin({ value: 1000, vout: 1 });
 const address = new ArkAddress(cfg.serverPubkey, cfg.operatorKey, cfg.addressHrp).encode();
 const clock = { height: 700000, timestamp: new Date("2026-09-12T00:00:00Z") };
 const makePlan = () => planProceeds([receipt], [carrier, spare], [], cfg, {}, address, clock, -1n);
-const localEvidence = { state: "unsubmitted" as const, localIntents: [] };
 const sdkIntent = {
     proof: "test-proof",
     message: {
@@ -106,8 +105,12 @@ function setup(
     let beforeEntry = () => {};
     const info = arkInfo({ fees: { intentFee: {}, txFeeRate: "0" } });
     const settle = vi.fn(async (_params: unknown) => "cc".repeat(32));
+    const releaseIntents = vi.fn(async () => {});
     const wallet = {
         getAddress: async () => address,
+        getContractManager: async () => ({
+            reconcilePendingBatchRegistrations: releaseIntents,
+        }),
         getSpendableVtxos: async () =>
             outputs.filter((c) => !sdkLocks.some((p) => p.txid === c.txid && p.vout === c.vout)),
         getVtxos: async () =>
@@ -165,6 +168,7 @@ function setup(
             return jobs;
         },
         settle,
+        releaseIntents,
         info,
         get db() {
             return db;
@@ -278,6 +282,9 @@ function setup(
         },
         setOutputs(value: typeof outputs) {
             outputs = value;
+        },
+        mapInputs(change: (coin: (typeof coins)[number], index: number) => (typeof coins)[number]) {
+            coins = coins.map(change);
         },
     };
 }
@@ -619,23 +626,20 @@ describe("proceeds restart reconciliation", () => {
                 assertProceedsPlan({ ...plan, ...mutation }, [receipt, spare], cfg),
             ).toThrow(/plan_invalid/);
     });
-    it("retries only unspent inputs without a live intent", () => {
-        expect(reconcileProceeds([receipt, spare], [], 100, localEvidence)).toEqual({
-            kind: "retry",
-        });
-        expect(
-            reconcileProceeds([receipt, spare], [{ validUntil: 99 }], 100, localEvidence),
-        ).toEqual({
-            kind: "retry",
-        });
-        expect(
-            reconcileProceeds([receipt, spare], [{ validUntil: 101 }], 100, localEvidence),
-        ).toEqual({
+    it("retries unspent inputs once no intent of the job can still be live", () => {
+        expect(reconcileProceeds([receipt, spare], [])).toEqual({ kind: "retry" });
+        for (const state of ["batch_failed", "cancelled"] as const)
+            expect(reconcileProceeds([receipt, spare], [{ state }])).toEqual({ kind: "retry" });
+        for (const state of [
+            "waiting_to_submit",
+            "waiting_for_batch",
+            "batch_in_progress",
+            "batch_succeeded",
+        ] as const)
+            expect(reconcileProceeds([receipt, spare], [{ state }])).toEqual({ kind: "pending" });
+        expect(reconcileProceeds([receipt, spare], [{}])).toEqual({ kind: "pending" });
+        expect(reconcileProceeds([receipt, spare], [{ state: "cancelled" }, {}])).toEqual({
             kind: "pending",
-        });
-        expect(reconcileProceeds([receipt, spare], [{}], 100, localEvidence)).toEqual({
-            kind: "quarantined",
-            blocker: "proceeds_ambiguous_intent",
         });
     });
     it("accepts only all inputs settled by the same commitment", () => {
@@ -644,18 +648,18 @@ describe("proceeds restart reconciliation", () => {
             reconcileProceeds(
                 [receipt, spare].map((c) => ({ ...c, isSpent: true, settledBy: id })),
                 [],
-                100,
-                localEvidence,
             ),
         ).toEqual({ kind: "verify", commitmentTxid: id });
+        expect(reconcileProceeds([{ ...receipt, isSpent: true, spentBy: id }, spare], [])).toEqual({
+            kind: "dead",
+        });
         expect(
-            reconcileProceeds(
-                [{ ...receipt, isSpent: true, spentBy: id }, spare],
-                [],
-                100,
-                localEvidence,
-            ),
-        ).toEqual({ kind: "quarantined", blocker: "proceeds_input_conflict" });
+            reconcileProceeds([{ ...receipt, isSpent: true, settledBy: id }, spare], []),
+        ).toEqual({ kind: "quarantined", blocker: "proceeds_partial_settlement" });
+        for (const gone of [{ spentBy: id }, { settledBy: id }])
+            expect(
+                reconcileProceeds([{ ...receipt, isSpent: true, ...gone }, spare], [{}]),
+            ).toEqual({ kind: "pending" });
     });
 });
 
@@ -751,43 +755,130 @@ describe("durable proceeds collector", () => {
         expect(s.jobs.submissionEvidence("job").state).toBe("unsubmitted");
         expect(s.deps.reservations.listReservedOutpoints()).toHaveLength(2);
     });
-    it("does not turn an expired SDK record into retry authority after Taxi entered submission", async () => {
+    it("never resettles a plan whose commitment is recorded but not yet indexed", async () => {
         const s = setup();
         const collector = createProceedsCollector(s.deps);
         await collector.tick();
         expect(s.settle).toHaveBeenCalledTimes(1);
-        s.setIntents([{ state: "cancelled", validUntil: 99 }]);
+        expect(s.jobs.active()).toMatchObject({ commitmentTxid: "cc".repeat(32) });
+        s.setIntents([{ state: "batch_succeeded" }]);
+        s.setNow(100 + 61_000);
         await collector.tick();
         expect(s.settle).toHaveBeenCalledTimes(1);
-        expect(collector.status().blocker).toBe("proceeds_submission_ambiguous");
+        expect(collector.status().blocker).toBe("proceeds_output_pending");
+        s.finish();
+        await collector.tick();
+        expect(s.jobs.active()).toBeUndefined();
+    });
+    it("drops rather than verifies a settled plan whose stored plan no longer holds", async () => {
+        const s = setup();
+        const failures: { code: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+        s.finish();
+        const { plan_json: stored } = s.db
+            .prepare("SELECT plan_json FROM proceeds_jobs WHERE id = ?")
+            .get("job") as { plan_json: string };
+        s.db
+            .prepare("UPDATE proceeds_jobs SET plan_json = ? WHERE id = ?")
+            .run(JSON.stringify({ ...JSON.parse(stored), fee: "99" }), "job");
+        await collector.tick();
+
+        // The funds already moved into the batch, so the job is bookkeeping that can
+        // never be proved: it is dropped with the cause, never verified.
+        expect(s.jobs.get("job")).toBeUndefined();
+        expect(failures.map((f) => f.code)).toEqual(["proceeds_plan_invalid"]);
+        expect(s.settle).toHaveBeenCalledTimes(1);
+    });
+    it("retries the same plan after a settlement that failed past network entry", async () => {
+        const s = setup();
+        const failures: { code: string; error: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
+        s.settle.mockRejectedValueOnce(new Error("BatchFailed: forfeit timeout"));
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+        expect(s.jobs.submissionEvidence("job").state).toBe("entered");
+        expect(failures).toEqual([
+            { code: "proceeds_collection_failed", error: "BatchFailed: forfeit timeout" },
+        ]);
+        s.setIntents([{ state: "batch_failed" }]);
+        s.setNow(100 + 61_000);
+        await collector.tick();
+        expect(s.settle).toHaveBeenCalledTimes(2);
+        s.finish();
+        await collector.tick();
+        expect(s.jobs.active()).toBeUndefined();
+        expect(collector.status().blocker).toBeNull();
+        expect(s.deps.reservations.listReservedOutpoints()).toEqual([]);
+    });
+    it("holds a retry back while an intent of the job may still be live", async () => {
+        const s = setup();
+        s.settle.mockRejectedValueOnce(new Error("stream closed"));
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+        s.setIntents([{ state: "batch_in_progress" }]);
+        s.setNow(100 + 61_000);
+        await collector.tick();
+        expect(s.settle).toHaveBeenCalledTimes(1);
+        expect(collector.status()).toMatchObject({
+            state: "settling",
+            blocker: "proceeds_intent_pending",
+        });
         expect(s.deps.reservations.listReservedOutpoints()).toHaveLength(2);
+    });
+    it("doubles the wait between retries that failed past network entry", async () => {
+        const s = setup();
+        s.settle.mockRejectedValue(new Error("BatchFailed: nonce collection timed out"));
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+        await collector.tick();
+        expect(s.settle).toHaveBeenCalledTimes(1);
+        // One window of max(reconcileIntervalMs, 11 x sessionDuration) after the failure.
+        s.setNow(30_200);
+        await collector.tick();
+        expect(s.settle).toHaveBeenCalledTimes(2);
+        s.setNow(60_300);
+        await collector.tick();
+        expect(s.settle).toHaveBeenCalledTimes(2);
+        s.setNow(90_300);
+        await collector.tick();
+        expect(s.settle).toHaveBeenCalledTimes(3);
     });
     it("reports a persisted quarantine before the first tick after a restart", async () => {
         const s = setup(makePlan(), [receipt, spare, carrier], true);
+        s.setOutputs([{ ...receipt, script: bytesToHex(senderTree.pkScript) }, spare, carrier]);
         const collector = createProceedsCollector(s.deps);
-        await collector.tick();
-        s.setIntents([{ state: "cancelled", validUntil: 99 }]);
         await collector.tick();
         collector.stop();
         s.restartDatabase();
         expect(createProceedsCollector(s.deps).status()).toMatchObject({
             state: "quarantined",
-            blocker: "proceeds_submission_ambiguous",
+            blocker: "proceeds_input_unavailable",
         });
     });
-    it("does not retry a cancelled record with an unrecognized proof after a known local refusal", async () => {
+    it("waits on a record whose undeleted registration still locks the inputs, then retries it", async () => {
         vi.spyOn(console, "warn").mockImplementation(() => {});
         const s = setup();
-        const sdk = s.useActualSdk({ reject: () => s.setOutputs([receipt, spare]) });
+        let reject = true;
+        const sdk = s.useActualSdk({
+            reject: () => reject && s.setOutputs([receipt, spare]),
+        });
         const collector = createProceedsCollector(s.deps);
         await collector.tick();
         expect(sdk.register).not.toHaveBeenCalled();
         const records = await collectBatchRegistrations(s.deps.runtime.storage.intentRepository);
+        expect(records[0]).toMatchObject({ state: "waiting_to_submit" });
         s.setIntents([{ ...records[0], registerProof: "unknown-proof" }]);
+        reject = false;
         s.setOutputs([receipt, spare, carrier]);
         await collector.tick();
         expect(sdk.register).not.toHaveBeenCalled();
-        expect(collector.status().blocker).toBe("proceeds_ambiguous_intent");
+        expect(collector.status().blocker).toBe("proceeds_intent_pending");
+        // SDK reconciliation deletes it from the operator and cancels the record.
+        s.setIntents([{ ...records[0], state: "cancelled", registerProof: "unknown-proof" }]);
+        await collector.tick();
+        expect(sdk.register).toHaveBeenCalledTimes(1);
     });
     it.each(["reserve", "maximum"])(
         "resumes an SDK-cancelled, definitely unsubmitted %s refusal after restart",
@@ -826,6 +917,13 @@ describe("durable proceeds collector", () => {
             s.setNow(365 * 86400000);
             collector = createProceedsCollector(s.deps);
             await collector.tick();
+            if (reason === "maximum") {
+                // No retry of this plan can clear a limit refusal, so the job is
+                // dropped and discovery plans again under the current limit.
+                expect(s.jobs.get("job")).toBeUndefined();
+                expect(sdk.register).not.toHaveBeenCalled();
+                return;
+            }
             expect(sdk.register).toHaveBeenCalledTimes(1);
             expect(s.deps.reservations.listReservedOutpoints()).toHaveLength(2);
             s.finish();
@@ -833,7 +931,7 @@ describe("durable proceeds collector", () => {
             expect(s.jobs.active()).toBeUndefined();
         },
     );
-    it("never retries a network-entered SDK settlement whose failed writes left no intent records", async () => {
+    it("retries a network-entered SDK settlement whose failed writes left no intent records", async () => {
         vi.spyOn(console, "warn").mockImplementation(() => {});
         const errors = vi.spyOn(console, "error").mockImplementation(() => {});
         const s = setup(makePlan(), [receipt, spare, carrier], true);
@@ -850,10 +948,10 @@ describe("durable proceeds collector", () => {
         collector.stop();
         s.restartDatabase();
         s.setNow(365 * 86400000);
+        sdk.save.mockImplementation(async (intent: any) => s.setIntents([intent]));
         collector = createProceedsCollector(s.deps);
         await collector.tick();
-        expect(sdk.register).toHaveBeenCalledTimes(1);
-        expect(collector.status().blocker).toBe("proceeds_submission_ambiguous");
+        expect(sdk.register).toHaveBeenCalledTimes(2);
         expect(s.deps.reservations.listReservedOutpoints()).toHaveLength(2);
         s.finish();
         await collector.tick();
@@ -1029,7 +1127,7 @@ describe("durable proceeds collector", () => {
         await collector.tick();
         expect(pages).toHaveBeenCalledTimes(2);
         expect(pages.mock.calls[1]![1].after).toBe(record.proofTxId);
-        expect(collector.status().blocker).toBe("proceeds_ambiguous_intent");
+        expect(collector.status().blocker).toBe("proceeds_intent_pending");
         expect(s.settle).not.toHaveBeenCalled();
         expect(s.deps.reservations.listReservedOutpoints()).toHaveLength(2);
         pages.mockImplementation(async (_filter, page) => {
@@ -1098,13 +1196,13 @@ describe("durable proceeds collector", () => {
             Extension.fromBytes(oldOutputs[1]!.script).getAssetPacket()!.groups[0]!.outputs,
         ).toMatchObject([{ vout: 0, amount: 9n }]);
     });
-    it("reconciles an ambiguous cancelled SDK intent across restart without resubmitting", async () => {
+    it("verifies a settled plan across restart rather than resubmitting it", async () => {
         const s = setup();
         s.jobs.update("job", "settling", null, null);
-        s.setIntents([{ state: "cancelled" }]);
+        s.setIntents([{ state: "batch_in_progress" }]);
         let collector = createProceedsCollector(s.deps);
         await collector.tick();
-        expect(collector.status().blocker).toBe("proceeds_ambiguous_intent");
+        expect(collector.status().blocker).toBe("proceeds_intent_pending");
         expect(s.deps.reservations.listReservedOutpoints()).toHaveLength(2);
         s.finish();
         s.setNow(60101);
@@ -1566,7 +1664,7 @@ describe("inventory split safety", () => {
         expect(collector.status().blocker).toBe("proceeds_input_reserved");
         expect(s.jobs.submissionEvidence("job").state).toBe("unsubmitted");
     });
-    it("retains an ambiguous entered submission through a database restart without resubmitting", async () => {
+    it("retains an entered submission through a database restart and re-offers it", async () => {
         const s = splitSetup(true);
         vi.spyOn(console, "error").mockImplementation(() => {});
         vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -1577,10 +1675,11 @@ describe("inventory split safety", () => {
         expect(s.jobs.submissionEvidence("job").state).toBe("entered");
         s.restartDatabase();
         s.setNow(60200);
+        sdk.save.mockImplementation(async (intent: any) => s.setIntents([intent]));
         const recovered = createProceedsCollector(s.deps);
         await recovered.tick();
-        expect(sdk.register).toHaveBeenCalledTimes(1);
-        expect(recovered.status().blocker).toBe("proceeds_submission_ambiguous");
+        expect(sdk.register).toHaveBeenCalledTimes(2);
+        expect(s.jobs.submissionEvidence("job").state).toBe("entered");
         expect(s.deps.reservations.listReservedOutpoints()).toHaveLength(1);
     });
     it("uses SDK settlement with explicit same-owner plain outputs and holds the input before registration", async () => {
@@ -1962,7 +2061,7 @@ describe("a plan whose inputs age out of their reserve headroom", () => {
         ).toMatchObject({ rows: 0n });
     });
 
-    it("keeps quarantining an input whose own facts no longer hold", async () => {
+    it("quarantines an input whose own facts no longer hold, then drops the job", async () => {
         const s = splitSetup();
         s.setOutputs([{ ...singleton, script: bytesToHex(senderTree.pkScript) }]);
         const collector = createProceedsCollector(s.deps);
@@ -1974,10 +2073,16 @@ describe("a plan whose inputs age out of their reserve headroom", () => {
             blocker: "proceeds_input_unavailable",
         });
         expect(held(s)).toEqual([{ txid: singleton.txid, vout: singleton.vout }]);
+
+        await collector.tick();
+        expect(s.jobs.get("job")).toBeUndefined();
+        expect(held(s)).toEqual([]);
     });
 
-    it("quarantines rather than cancelling once there is an entered submission", async () => {
+    it("drops an entered submission on the next tick, naming the aging as the cause", async () => {
         const s = splitSetup();
+        const failures: { code: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
         s.db
             .prepare("UPDATE proceeds_jobs SET submission_state = 'entered' WHERE id = ?")
             .run("job");
@@ -1986,11 +2091,20 @@ describe("a plan whose inputs age out of their reserve headroom", () => {
         await collector.tick();
 
         expect(s.settle).not.toHaveBeenCalled();
-        expect(s.jobs.active()).toMatchObject({ id: "job", state: "quarantined" });
-        // Refused before the guard: an entered submission with no matching intent
-        // is already ambiguous, which is the stronger reason to hold the job.
-        expect(collector.status().blocker).toBe("proceeds_submission_ambiguous");
+        expect(s.jobs.active()).toMatchObject({ id: "job", state: "settling" });
+        expect(collector.status().blocker).toBe("proceeds_inputs_aged");
         expect(held(s)).toEqual([{ txid: singleton.txid, vout: singleton.vout }]);
+
+        // The inputs are unspent and unsettled, so dropping them moves nothing and
+        // releases them for renewal.
+        await collector.tick();
+        expect(s.jobs.get("job")).toBeUndefined();
+        expect(held(s)).toEqual([]);
+        expect(failures.map((f) => f.code)).toEqual([
+            "proceeds_inputs_aged",
+            "proceeds_inputs_aged",
+        ]);
+        expect(collector.status()).toMatchObject({ jobId: null, state: "idle", blocker: null });
     });
 
     it("cancels a restarted job carrying a local intent that never entered", async () => {
@@ -2019,5 +2133,294 @@ describe("a plan whose inputs age out of their reserve headroom", () => {
         expect(restarted.status()).toMatchObject({ jobId: null, state: "idle", blocker: null });
         expect(s.jobs.get("job")).toBeUndefined();
         expect(held(s)).toEqual([]);
+    });
+});
+
+describe("a job no retry of its plan can finish", () => {
+    const singleton = fundingCoin({ value: 100000 });
+    const protectedCfg = { ...cfg, operatorMinReserveSats: 10000n };
+    const splitSetup = () => {
+        const s = setup(
+            planInventorySplit([singleton], [], protectedCfg, {}, address, clock, -1n)!,
+            [singleton],
+        );
+        s.deps.config = protectedCfg;
+        return s;
+    };
+    const held = (s: ReturnType<typeof splitSetup>) => s.deps.reservations.listReservedOutpoints();
+    const stick = (s: ReturnType<typeof splitSetup>, blocker: string) =>
+        s.db
+            .prepare(
+                "UPDATE proceeds_jobs SET state = 'quarantined', blocker = ?, submission_state = 'entered' WHERE id = ?",
+            )
+            .run(blocker, "job");
+
+    it.each([
+        "proceeds_plan_invalid",
+        "proceeds_input_facts_changed",
+        "proceeds_input_unavailable",
+        "proceeds_intent_inputs_changed",
+        "proceeds_inputs_aged",
+        "proceeds_fee_authorization_changed",
+        "proceeds_output_limit_exceeded",
+        "proceeds_fee_cap_exceeded",
+    ])("drops a job stuck on %s and plans again from current facts", async (cause) => {
+        const s = splitSetup();
+        const failures: { code: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
+        stick(s, cause);
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(s.jobs.get("job")).toBeUndefined();
+        expect(failures.map((f) => f.code)).toEqual([cause]);
+        expect(held(s)).toEqual([]);
+        expect(s.settle).not.toHaveBeenCalled();
+
+        await collector.tick();
+        const replanned = s.jobs.active();
+        expect(replanned?.id).not.toBe("job");
+        expect(s.settle).toHaveBeenCalledTimes(1);
+        expect(held(s)).toEqual([{ txid: singleton.txid, vout: singleton.vout }]);
+    });
+
+    it("drops a job whose input was spent outside any batch", async () => {
+        const s = splitSetup();
+        const failures: { code: string; error: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
+        s.mapInputs((c) => ({ ...c, isSpent: true, spentBy: "ab".repeat(32) }));
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(s.jobs.get("job")).toBeUndefined();
+        expect(failures).toEqual([
+            {
+                code: "proceeds_input_conflict",
+                error: "proceeds job dropped, planning the collection again",
+            },
+        ]);
+        expect(held(s)).toEqual([]);
+    });
+
+    it("reports a drop only once the job is gone", async () => {
+        const s = splitSetup();
+        const failures: { code: string; error: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
+        s.mapInputs((c) => ({ ...c, isSpent: true, spentBy: "ab".repeat(32) }));
+        vi.spyOn(s.jobs, "cancel").mockImplementation(() => {
+            throw new Error("proceeds_lease_lost");
+        });
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(s.jobs.get("job")).toBeDefined();
+        expect(failures.map((f) => f.code)).toEqual(["proceeds_lease_lost"]);
+    });
+
+    it("quarantines rather than drops one input settled without the others", async () => {
+        const s = setup();
+        stick(s, "proceeds_inputs_aged");
+        s.mapInputs((c, index) =>
+            index === 0 ? { ...c, isSpent: true, settledBy: "ab".repeat(32) } : c,
+        );
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(s.jobs.active()).toMatchObject({
+            id: "job",
+            state: "quarantined",
+            blocker: "proceeds_partial_settlement",
+        });
+        expect(s.deps.reservations.listReservedOutpoints()).toHaveLength(2);
+    });
+
+    it("never drops a job while an intent of it may still be live", async () => {
+        const s = splitSetup();
+        stick(s, "proceeds_inputs_aged");
+        s.setIntents([{ state: "batch_in_progress" }]);
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(s.jobs.active()).toMatchObject({
+            id: "job",
+            state: "settling",
+            blocker: "proceeds_intent_pending",
+        });
+        expect(held(s)).toEqual([{ txid: singleton.txid, vout: singleton.vout }]);
+    });
+
+    it("never drops a job whose commitment is recorded", async () => {
+        const s = splitSetup();
+        stick(s, "proceeds_input_facts_changed");
+        s.db
+            .prepare("UPDATE proceeds_jobs SET commitment_txid = ? WHERE id = ?")
+            .run("cc".repeat(32), "job");
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(s.jobs.active()).toMatchObject({
+            id: "job",
+            state: "settling",
+            blocker: "proceeds_output_pending",
+        });
+        expect(held(s)).toEqual([{ txid: singleton.txid, vout: singleton.vout }]);
+    });
+
+    it("keeps the ban-window wait when it drops a job that entered the network", async () => {
+        const s = splitSetup();
+        s.settle.mockRejectedValueOnce(new Error("proceeds_input_unavailable"));
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+        expect(s.jobs.active()).toMatchObject({ id: "job", state: "quarantined" });
+
+        await collector.tick();
+        expect(s.jobs.get("job")).toBeUndefined();
+
+        await collector.tick();
+        expect(s.jobs.active()).toBeDefined();
+        expect(s.jobs.active()?.id).not.toBe("job");
+        expect(s.settle).toHaveBeenCalledTimes(1);
+
+        s.setNow(100 + 61_000);
+        await collector.tick();
+        expect(s.settle).toHaveBeenCalledTimes(2);
+    });
+});
+
+describe("bounded waits on state only an operator can produce", () => {
+    const grace = 10 * 30_000;
+    const settled = (id: string) => (c: any) => ({ ...c, isSpent: true, settledBy: id });
+
+    it("asks the SDK to release a stuck registration, then retries the plan", async () => {
+        const s = setup();
+        s.settle.mockRejectedValueOnce(new Error("stream closed"));
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+        s.setIntents([{ state: "waiting_for_batch" }]);
+        s.setNow(100 + 61_000);
+        s.releaseIntents.mockImplementation(async () => s.setIntents([{ state: "cancelled" }]));
+        await collector.tick();
+
+        expect(s.releaseIntents).toHaveBeenCalledTimes(1);
+        expect(collector.status().blocker).toBe("proceeds_intent_pending");
+        await collector.tick();
+        expect(s.settle).toHaveBeenCalledTimes(2);
+        expect(s.releaseIntents).toHaveBeenCalledTimes(1);
+    });
+
+    it("never asks for that pass on a tick that settles the plan", async () => {
+        const s = setup();
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(s.settle).toHaveBeenCalledTimes(1);
+        expect(s.releaseIntents).not.toHaveBeenCalled();
+    });
+
+    it("drops a commitment whose outputs never project, but not before the grace", async () => {
+        const s = setup();
+        const failures: { code: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+        expect(s.jobs.active()).toMatchObject({ commitmentTxid: "cc".repeat(32) });
+
+        await collector.tick();
+        expect(collector.status().blocker).toBe("proceeds_output_pending");
+        s.setNow(100 + grace - 1);
+        await collector.tick();
+        expect(s.jobs.get("job")).toMatchObject({ state: "settling" });
+
+        s.setNow(100 + grace);
+        await collector.tick();
+        expect(s.jobs.get("job")).toBeUndefined();
+        expect(failures).toEqual([
+            {
+                code: "proceeds_output_pending",
+                error: "proceeds job dropped, planning the collection again",
+            },
+        ]);
+        expect(s.deps.reservations.listReservedOutpoints()).toEqual([]);
+    });
+
+    it("alarms a discovery integrity guard rather than failing silently", async () => {
+        const s = setup();
+        const failures: { code: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
+        expect(s.jobs.cancel("job")).toBe(true);
+        s.deps.advances = {
+            byState: () => {
+                throw new Error("proceeds_payout_key_changed");
+            },
+        };
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+
+        expect(failures.map((f) => f.code)).toEqual(["proceeds_payout_key_changed"]);
+        expect(collector.status().blocker).toBe("proceeds_payout_key_changed");
+    });
+
+    it("verifies a commitment whose outputs project inside the grace", async () => {
+        const s = setup();
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+        await collector.tick();
+        expect(collector.status().blocker).toBe("proceeds_output_pending");
+
+        s.setNow(100 + grace - 1);
+        s.finish();
+        await collector.tick();
+        expect(s.jobs.active()).toBeUndefined();
+        expect(s.jobs.get("job")).toMatchObject({ state: "complete" });
+    });
+
+    it("drops a partial settlement after the grace", async () => {
+        const s = setup();
+        const failures: { code: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
+        s.mapInputs((c, index) => (index === 0 ? settled("ab".repeat(32))(c) : c));
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+        expect(s.jobs.active()).toMatchObject({
+            state: "quarantined",
+            blocker: "proceeds_partial_settlement",
+        });
+
+        s.setNow(100 + grace - 1);
+        await collector.tick();
+        expect(s.jobs.get("job")).toMatchObject({ state: "quarantined" });
+
+        s.setNow(100 + grace);
+        await collector.tick();
+        expect(s.jobs.get("job")).toBeUndefined();
+        expect(failures.map((f) => f.code)).toEqual([
+            "proceeds_partial_settlement",
+            "proceeds_partial_settlement",
+        ]);
+        expect(s.settle).not.toHaveBeenCalled();
+    });
+});
+
+describe("a pending registration the SDK's own pass cannot release", () => {
+    const grace = 10 * 30_000;
+
+    it("drops the job after the grace rather than waiting on the record", async () => {
+        const s = setup();
+        const failures: { code: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
+        // Spent with no commitment, which the SDK's reconciliation still calls succeeded,
+        // so its record never reaches a state this collector reads as resolved.
+        s.mapInputs((c) => ({ ...c, isSpent: true, spentBy: "ab".repeat(32) }));
+        s.setIntents([{ state: "batch_succeeded" }]);
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+        expect(collector.status().blocker).toBe("proceeds_intent_pending");
+        expect(s.jobs.get("job")).toMatchObject({ state: "settling" });
+
+        s.setNow(100 + grace);
+        await collector.tick();
+        expect(s.jobs.get("job")).toBeUndefined();
+        expect(failures.map((f) => f.code)).toEqual(["proceeds_intent_pending"]);
+        expect(s.settle).not.toHaveBeenCalled();
     });
 });
