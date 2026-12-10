@@ -40,7 +40,6 @@ import {
     scriptFromTapLeafScript,
     verifyTapscriptSignatures,
     type ArkadeInfo,
-    type EmulatorProvider,
     type Identity,
     type VirtualCoin,
 } from "@arkade-os/sdk";
@@ -51,6 +50,7 @@ import { decodeClaimsSnapshot, decodeInfo, decodeLockup, decodeStatus } from "./
 import { WeakValueRegistry } from "./lifecycle";
 import { activeQuoteStateFor, immutablePlainCopy } from "./lockup";
 import { assertExitDelayFloor, type VerifiedQuote } from "./verify";
+import type { SubmittedGraph } from "./joint/operatorSubmit";
 import { claimLeafDisabled } from "@arkade-taxi/covenant";
 
 const { AssetGroup, AssetId, AssetInput, AssetOutput, Packet } = asset;
@@ -1463,7 +1463,7 @@ const execute = async (
     if (needsRefundExtensionPlacement && submissionCapacity === undefined)
         reject("Ark provider no longer advertises three-OP_RETURN capacity");
 
-    let response: Awaited<ReturnType<EmulatorProvider["submitTx"]>>;
+    let response: SubmittedGraph;
     try {
         response = await state.dependencies.emulator.submitTx(
             base64.encode(ownerArk.toPSBT()),

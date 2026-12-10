@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
     buildOffchainTx,
+    CLTVMultisigTapscript,
     CSVMultisigTapscript,
     MultisigTapscript,
     SingleKey,
@@ -9,21 +10,19 @@ import {
     type ArkProvider,
 } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
-import { createArkFillSubmitter } from "../src/arkade/arkFillSubmitter";
+import { createOperatorSubmitter } from "../../src/joint/operatorSubmit";
 
 const seeds = [1, 2, 3].map((n) => new Uint8Array(32).fill(n));
 const identities = seeds.map((seed) => SingleKey.fromPrivateKey(seed));
 const parse = (psbt: string) => Transaction.fromPSBT(base64.decode(psbt));
 const encode = (tx: Transaction) => base64.encode(tx.toPSBT());
 
-const fixture = async () => {
+type Leaf = (pubkeys: Uint8Array[]) => Uint8Array;
+const multisig: Leaf = (pubkeys) => MultisigTapscript.encode({ pubkeys }).script;
+
+const fixture = async (leaf: Leaf = multisig) => {
     const keys = await Promise.all(identities.map((identity) => identity.xOnlyPublicKey()));
-    const trees = keys
-        .slice(0, 2)
-        .map(
-            (owner) =>
-                new VtxoScript([MultisigTapscript.encode({ pubkeys: [owner, keys[2]!] }).script]),
-        );
+    const trees = keys.slice(0, 2).map((owner) => new VtxoScript([leaf([owner, keys[2]!])]));
     const unroll = CSVMultisigTapscript.encode({
         timelock: { type: "blocks", value: 10n },
         pubkeys: [keys[2]!],
@@ -72,7 +71,7 @@ describe("direct Ark fill submission", () => {
         );
         expect(f.serverCheckpoints.every((cp) => cp.getInput(0).unknown === undefined)).toBe(true);
         expect(f.owners.every((cp) => cp.getInput(0).unknown!.length > 0)).toBe(true);
-        const result = await createArkFillSubmitter(f.provider).submitTx(
+        const result = await createOperatorSubmitter(f.provider).submitTx(
             encode(f.ark),
             f.owners.map(encode),
         );
@@ -90,10 +89,36 @@ describe("direct Ark fill submission", () => {
         });
     });
 
+    it("merges a CLTV multisig spend leaf", async () => {
+        const f = await fixture(
+            (pubkeys) => CLTVMultisigTapscript.encode({ absoluteTimelock: 500n, pubkeys }).script,
+        );
+        const result = await createOperatorSubmitter(f.provider).submitTx(
+            encode(f.ark),
+            f.owners.map(encode),
+        );
+        expect(f.finalizeTx).toHaveBeenCalledWith(f.ark.id, result.signedCheckpointTxs);
+        result.signedCheckpointTxs.forEach((psbt) =>
+            expect(parse(psbt).getInput(0).tapScriptSig).toHaveLength(2),
+        );
+    });
+
+    it("refuses a spend leaf that is not plain or CLTV multisig", async () => {
+        const f = await fixture(
+            (pubkeys) =>
+                CSVMultisigTapscript.encode({ timelock: { type: "blocks", value: 5n }, pubkeys })
+                    .script,
+        );
+        await expect(
+            createOperatorSubmitter(f.provider).submitTx(encode(f.ark), f.owners.map(encode)),
+        ).rejects.toThrow("has no canonical multisig spend leaf");
+        expect(f.finalizeTx).not.toHaveBeenCalled();
+    });
+
     it("matches reordered checkpoints by txid", async () => {
         const f = await fixture();
         f.response.signedCheckpointTxs.reverse();
-        const result = await createArkFillSubmitter(f.provider).submitTx(
+        const result = await createOperatorSubmitter(f.provider).submitTx(
             encode(f.ark),
             f.owners.map(encode),
         );
@@ -188,7 +213,7 @@ describe("direct Ark fill submission", () => {
             f.response.signedCheckpointTxs[0] = encode(checkpoint);
         }
         await expect(
-            createArkFillSubmitter(f.provider).submitTx(encode(f.ark), f.owners.map(encode)),
+            createOperatorSubmitter(f.provider).submitTx(encode(f.ark), f.owners.map(encode)),
         ).rejects.toThrow();
         expect(f.finalizeTx).not.toHaveBeenCalled();
     });
@@ -198,7 +223,7 @@ describe("direct Ark fill submission", () => {
         const failure = new Error("finalization reply lost");
         f.finalizeTx.mockRejectedValueOnce(failure);
         await expect(
-            createArkFillSubmitter(f.provider).submitTx(encode(f.ark), f.owners.map(encode)),
+            createOperatorSubmitter(f.provider).submitTx(encode(f.ark), f.owners.map(encode)),
         ).rejects.toBe(failure);
         expect(f.submitTx).toHaveBeenCalledOnce();
         expect(f.finalizeTx).toHaveBeenCalledOnce();

@@ -11,7 +11,6 @@ import {
     matchServerCheckpoints,
     toXOnly,
     verifyTapscriptSignatures,
-    type EmulatorProvider,
     type Identity,
 } from "@arkade-os/sdk";
 import {
@@ -24,6 +23,7 @@ import {
     type TapScriptSigEntry,
 } from "./arkTransaction";
 import { deepFreeze, verifyJointGraph, type JointGraph } from "./jointGraph";
+import type { GraphSubmitter } from "./operatorSubmit";
 
 const computeArkadeScriptPublicKey = arkade.computeArkadeScriptPublicKey;
 
@@ -731,7 +731,7 @@ export async function submitJointFill(args: {
     prepared: PreparedJointSubmission;
     // submitTx is the only method reached; taking the whole provider would
     // force every caller to build one.
-    provider: Pick<EmulatorProvider, "submitTx">;
+    provider: GraphSubmitter;
     pins: JointPins;
     ownerKeys: JointOwnerKeys;
     template: string;

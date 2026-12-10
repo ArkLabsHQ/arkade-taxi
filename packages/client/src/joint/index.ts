@@ -32,3 +32,8 @@ export {
     type FillOwner,
     type FillOwnerKeys,
 } from "./fillSigning";
+export {
+    createOperatorSubmitter,
+    type GraphSubmitter,
+    type SubmittedGraph,
+} from "./operatorSubmit";

@@ -13,7 +13,6 @@ import {
     scriptFromTapLeafScript,
     type ArkProvider,
     type CSVMultisigTapscript,
-    type EmulatorProvider,
     type Identity,
     type VirtualCoin,
 } from "@arkade-os/sdk";
@@ -30,11 +29,13 @@ import type {
 } from "@arkade-taxi/db";
 import {
     sdkAssetId,
+    createOperatorSubmitter,
     fillCosignerKeys,
     prepareFillSubmission,
     sealFillGraph,
     signFillForTaxi,
     submitFillGraph,
+    type GraphSubmitter,
     type JointGraph,
     type JointSignerBinding,
     type PreparedJointSubmission,
@@ -55,7 +56,6 @@ import {
 } from "./arkade/jointGraphDerivation";
 import { assertCheckpointForInput } from "./arkade/psbt";
 import { assertForeignInput, assertTaxiUnsigned } from "./arkade/fillForeignInputs";
-import { createArkFillSubmitter } from "./arkade/arkFillSubmitter";
 import { normalizeExpiry, withinVtxoMaxAmount } from "./arkade/providers";
 
 export interface FillGraphArgs {
@@ -490,7 +490,7 @@ export interface FillDeps {
     nowMs: () => number;
     randomId: () => string;
     taxiIdentity: () => Identity;
-    emulator: Pick<EmulatorProvider, "submitTx">;
+    emulator: GraphSubmitter;
     arkProvider: Pick<ArkProvider, "submitTx" | "finalizeTx">;
     providerLimits: () => Promise<{ vtxoMaxAmount: bigint }>;
     getServerUnroll: () => CSVMultisigTapscript.Type;
@@ -978,8 +978,8 @@ async function signAndSubmit(
             409,
             `fill ${row.id} lease lost before submission (not submitted)`,
         );
-    const provider: Pick<EmulatorProvider, "submitTx"> =
-        gated.size > 0 ? deps.emulator : createArkFillSubmitter(deps.arkProvider);
+    const provider: GraphSubmitter =
+        gated.size > 0 ? deps.emulator : createOperatorSubmitter(deps.arkProvider);
     try {
         const submitted = await submitFillGraph({
             expected: sealed,
