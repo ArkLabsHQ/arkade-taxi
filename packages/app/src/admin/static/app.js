@@ -30,7 +30,7 @@ const CLAIMS = [
 
 const ATTENTION = " Check it under Advances.";
 const PROCEEDS_STUCK =
-    "Collecting the fares and repayments the Taxi received failed; the code beside this names the cause. The collector recovers by itself: it retries the same plan, or drops the job and plans the collection again from the current funds. A job it cannot finish is dropped within about ten reconcile intervals, so no step here is yours.";
+    "Collecting the fares and repayments the Taxi received failed; the code beside this names the cause. The collector recovers by itself: it retries the same plan, or drops the job and plans the collection again from the current funds. A job stuck waiting on something it cannot finish is dropped within about ten reconcile intervals; a cause that keeps recurring keeps being retried. No step here is yours.";
 
 // Readiness blockers and warnings by meaning, one sentence each. A code missing here is shown raw.
 const BLOCKER_GROUPS = [

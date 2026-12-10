@@ -2385,3 +2385,27 @@ describe("bounded waits on state only an operator can produce", () => {
         expect(s.settle).not.toHaveBeenCalled();
     });
 });
+
+describe("a pending registration the SDK's own pass cannot release", () => {
+    const grace = 10 * 30_000;
+
+    it("drops the job after the grace rather than waiting on the record", async () => {
+        const s = setup();
+        const failures: { code: string }[] = [];
+        s.deps.onFailure = (failure) => failures.push(failure);
+        // Spent with no commitment, which the SDK's reconciliation still calls succeeded,
+        // so its record never reaches a state this collector reads as resolved.
+        s.mapInputs((c) => ({ ...c, isSpent: true, spentBy: "ab".repeat(32) }));
+        s.setIntents([{ state: "batch_succeeded" }]);
+        const collector = createProceedsCollector(s.deps);
+        await collector.tick();
+        expect(collector.status().blocker).toBe("proceeds_intent_pending");
+        expect(s.jobs.get("job")).toMatchObject({ state: "settling" });
+
+        s.setNow(100 + grace);
+        await collector.tick();
+        expect(s.jobs.get("job")).toBeUndefined();
+        expect(failures.map((f) => f.code)).toEqual(["proceeds_intent_pending"]);
+        expect(s.settle).not.toHaveBeenCalled();
+    });
+});

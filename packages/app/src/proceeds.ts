@@ -870,10 +870,29 @@ export function createProceedsCollector(deps: Deps) {
         } catch (error) {
             broken = error instanceof Error ? error : new Error("proceeds_plan_invalid");
         }
+        // Only an unresolved local record keeps the inputs hidden from the SDK's own
+        // settle, and only its own stale-intent pass can release one: ask for that pass
+        // rather than waiting for the next wallet start or stream reconnect. The wait is
+        // bounded all the same, since that pass can leave a record this collector never
+        // reads as resolved; the record keeps the coins out of the next plan either way.
+        if (!job.commitmentTxid && outcome.kind === "pending") {
+            blocker = "proceeds_intent_pending";
+            jobs.update(job.id, "settling", blocker, null);
+            try {
+                const manager = await timed("proceeds.intentRelease", () =>
+                    runtime.wallet!.getContractManager?.(),
+                );
+                await manager?.reconcilePendingBatchRegistrations?.();
+            } catch (error) {
+                report(blocker, sanitizeOperationalError(error, "proceeds intent release failed"));
+            }
+            if (outstayed(`${job.id}:${blocker}`)) drop(job.id, blocker);
+            return;
+        }
         // A plan that fails its own checks can never be verified, so once its batch has
         // moved the funds the job is bookkeeping with nothing left to prove.
         if (broken) {
-            if (outcome.kind !== "pending" && drop(job.id, broken.message)) return;
+            if (drop(job.id, broken.message)) return;
             throw broken;
         }
         if (outcome.kind === "verify") {
@@ -888,22 +907,6 @@ export function createProceedsCollector(deps: Deps) {
             if (blocker !== job.blocker) report(blocker, blocker);
             jobs.update(job.id, "settling", blocker, null);
             if (outstayed(`${job.id}:${blocker}`)) drop(job.id, blocker);
-            return;
-        }
-        // Only an unresolved local record keeps the inputs hidden from the SDK's own
-        // settle, and only its own stale-intent pass can release one: ask for that pass
-        // rather than waiting for the next wallet start or stream reconnect.
-        if (outcome.kind === "pending") {
-            blocker = "proceeds_intent_pending";
-            jobs.update(job.id, "settling", blocker, null);
-            try {
-                const manager = await timed("proceeds.intentRelease", () =>
-                    runtime.wallet!.getContractManager?.(),
-                );
-                await manager?.reconcilePendingBatchRegistrations?.();
-            } catch (error) {
-                report(blocker, sanitizeOperationalError(error, "proceeds intent release failed"));
-            }
             return;
         }
         // Dropping is safe on the same evidence as a retry: arkd refuses an intent
