@@ -135,17 +135,18 @@ across domains.
 
 The sweeper schedules eligible work by deadline urgency. Atomically persisting
 the exact recovery intent changes `locked` to `recovering` with phase `prepared`,
-before the reclaim goes to arkd: `submitTx`, then `finalizeTx`. A validated
-`submitTx` answer advances the phase to `responded`, holding arkd's signed
-checkpoints, so a crash after submit is finished by `finalizeTx` alone. A
-finalized reclaim, or one whose output the indexer shows after a lost finalize
-answer, advances the phase to `submitted` while the state remains `recovering`;
-the canonical watcher alone establishes `recovered`. The worker retains
-ambiguous graphs for bounded retry and resumes them after restart. If arkd
-accepted a submit whose answer was lost before the Taxi recorded it, arkd
-refuses the same graph as `duplicated offchain tx` and the Taxi holds none of
-its checkpoints: the advance records `recovery_response_lost`, a sweeper blocker
-retried with backoff in case arkd drops the pending transaction. Warning and
+before the reclaim goes to arkd. The Taxi signs the reclaim and its checkpoint,
+so arkd finalizes it inside one `submitTx`. A reply naming the expected txid
+advances the phase to `submitted` while the state remains `recovering`; the
+canonical watcher alone establishes `recovered`. After any other reply or error
+the worker reads the ledger instead. An indexed output at the expected txid is
+also `submitted`. An unspent covenant means arkd holds nothing, since a refused
+submit persists nothing, so the exact graph is resent. A covenant spent by the
+reclaim with no output yet is `recovery_submission_pending_unfinalized`; one
+spent by another transaction is `recovery_input_conflict`, and the watcher
+classifies that spend. Each retries with backoff and none pauses admission. A
+conflict does not block readiness either: any claim or refund that lands first
+causes one. The worker resumes retained graphs after restart. Warning and
 critical headroom appear in readiness and admin diagnostics; critical or expired
 work automatically pauses admission.
 Admission inventory degradation does not prevent recovery using fresh verified
@@ -183,9 +184,10 @@ controls, and the address check would be self-consistent and worthless.
 
 One key guards every collaborative leaf. arkd's signer runs a covenant leaf's
 Arkade Script and only then signs with the Arkade operator key tweaked by that
-script; no other party co-signs. A spend that breaks a covenant therefore needs
-arkd's signer alone. The Taxi's own signing key appears only on the exit leaf,
-which the sender and the Taxi sign without arkd.
+script; no other signer runs the script. A spend that breaks a covenant
+therefore needs arkd's signer alone. The Taxi's own signing key appears on two
+leaves: the reclaim, which it signs beside arkd's signer so that nobody else can
+submit it, and the exit leaf, which the sender and the Taxi sign without arkd.
 
 ## Naming
 
@@ -193,5 +195,5 @@ which the sender and the Taxi sign without arkd.
 | ------------------ | --------------------------------------------- | ----------------------- | ------------------------------- | ----------------------------- |
 | arkd's signer key  | `serverKey`, `serverPubkey`; wire `serverKey` | the built-in `operator` | `operatorKey`, `<OPERATOR_KEY>` | the Arkade operator key       |
 | Taxi payout key    | `operatorKey`                                 | `taxiPayoutKey`         | —                               | the operator's payout key     |
-| Taxi exit-leaf key | `operatorSignerKey`                           | `taxiExitKey`           | —                               | the Taxi's exit key           |
+| Taxi signer key    | `operatorSignerKey`                           | `taxiSignerKey`         | —                               | the Taxi's signer key         |
 | script-tweaked key | —                                             | `tweak(operator, f)`    | `<OPERATOR_KEY:f>`              | operator key ⊕ script, `OP⊕f` |

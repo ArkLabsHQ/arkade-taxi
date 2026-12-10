@@ -33,14 +33,14 @@ One covenant, six leaves, compiled from
 [`contracts/dust_covenant.ark`](packages/covenant/contracts/dust_covenant.ark).
 Leaf order fixes the merkle root, so it is part of the address.
 
-| #   | Leaf           | Closure                                  | What it does                                                                         |
-| --- | -------------- | ---------------------------------------- | ------------------------------------------------------------------------------------ |
-| 0   | `recycle`      | `Multisig[OP⊕recycle]`                   | receiver merges the covenant into an account they own, repaying the operator in sats |
-| 1   | `purchase`     | `Multisig[OP⊕purchase]`                  | receiver keeps the whole covenant; the operator was paid at lockup                   |
-| 2   | `repayRefund`  | `Multisig[sender, OP⊕repayRefund]`       | sender cancels: the loan is repaid and the rest returns to the coin they brought     |
-| 3   | `reclaimWhole` | `CLTV(L) + Multisig[OP⊕reclaimWhole]`    | after the deadline the whole lockup goes to the operator                             |
-| 4   | `renew`        | `Multisig[OP⊕renew]`, intent-gated       | re-dates the funding coins without moving the covenant                               |
-| 5   | `exit`         | `CSV(E) + Multisig[sender, taxiExitKey]` | emergency only; no output constraint, and currently does not preserve an asset       |
+| #   | Leaf           | Closure                                              | What it does                                                                         |
+| --- | -------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| 0   | `recycle`      | `Multisig[OP⊕recycle]`                               | receiver merges the covenant into an account they own, repaying the operator in sats |
+| 1   | `purchase`     | `Multisig[OP⊕purchase]`                              | receiver keeps the whole covenant; the operator was paid at lockup                   |
+| 2   | `repayRefund`  | `Multisig[sender, OP⊕repayRefund]`                   | sender cancels: the loan is repaid and the rest returns to the coin they brought     |
+| 3   | `reclaimWhole` | `CLTV(L) + Multisig[taxiSignerKey, OP⊕reclaimWhole]` | after the deadline the whole lockup goes to the operator                             |
+| 4   | `renew`        | `Multisig[OP⊕renew]`, intent-gated                   | re-dates the funding coins without moving the covenant                               |
+| 5   | `exit`         | `CSV(E) + Multisig[sender, taxiSignerKey]`           | emergency only; no output constraint, and currently does not preserve an asset       |
 
 `OP` is the Arkade operator key, arkd's signer key (`serverKey` on the wire).
 `OP⊕f` is that key tweaked by function `f`'s Arkade Script,
@@ -49,7 +49,7 @@ Leaf order fixes the merkle root, so it is part of the address.
 The order is the compiled artifact's. The `claimMode` constructor input (0 both
 claims, 1 `recycle` only, 2 `purchase` only) is compiled into `recycle` and
 `purchase`, so a forbidden claim fails in script. `E` is arkd's unilateral exit
-delay, counted from the unroll's confirmation; `taxiExitKey` is the Taxi's own
+delay, counted from the unroll's confirmation; `taxiSignerKey` is the Taxi's own
 signing key, not its payout key (see the
 [naming map](docs/architecture.md#naming)). `L` is a wall-clock deadline
 measured from the quote, not a margin inside the funding coins' batch expiry —
@@ -58,11 +58,12 @@ out. arkd itself refuses a reclaim before `L` with `FORFEIT_CLOSURE_LOCKED`.
 
 ### Four properties worth understanding before reading the code
 
-**On leaves 0-3 the operator is a payout destination, never a signer.** None of
+**On leaves 0-2 the operator is a payout destination, never a signer.** None of
 them carries the operator's key in a multisig — it appears only inside
 covenant-pinned outputs. So the operator **cannot censor a claim**: a receiver
 spends with arkd's signature alone. The operator must be reachable at lockup and
-is irrelevant afterwards, except to co-sign an emergency exit.
+is irrelevant afterwards, except to sign its own reclaim or co-sign an emergency
+exit.
 
 **Leaf 3 pays the operator, and the custody ledger is what makes that safe.**
 Unlike leaves 0-2, `reclaimWhole` names the operator as the sole payee, so a
@@ -196,7 +197,7 @@ pnpm e2e:stack
 node e2e/assert-ran.mjs e2e-results.json
 ```
 
-All 26 shared scenarios, five isolated scenarios and three integrity assertions must pass,
+All 28 shared scenarios, five isolated scenarios and three integrity assertions must pass,
 with zero skips, using the built production image and packed client. The
 harness records the exact master SHA, source identity, image identities and
 SDK version in `e2e-artifacts/stack.json`; retain it with the results and logs.
@@ -208,7 +209,7 @@ For a local Alice/Bob pass without Solver or swap offers:
 pnpm e2e:stack --direct
 ```
 
-`--direct` requires all 21 direct Taxi scenarios and the three integrity assertions.
+`--direct` requires all 23 direct Taxi scenarios and the three integrity assertions.
 It is local only; CI continues to require the complete suite. The harness records
 the selected IDs and image identities in a unique `e2e-artifacts/direct-<run>/stack.json`
 and publishes its results alongside it. Verify those results with
