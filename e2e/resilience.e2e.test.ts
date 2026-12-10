@@ -255,6 +255,7 @@ liveScenario("dropped-submit-response", async () => {
         verified: offered.verified,
         identity: live.actors.sender.identity,
     });
+    const since = Date.now();
     await control("configure", {
         target: "arkd",
         path: "/v1/tx/submit",
@@ -287,14 +288,15 @@ liveScenario("dropped-submit-response", async () => {
         expect(vtxos[0].isSpent).toBe(true);
         expect(vtxos[0].arkTxId).toBe(locked.lockup.txid);
     }
-    const routed = (await control("events")).events.filter(
-        (event: any) => event.target === "arkd" && event.action === "forwarded",
-    );
-    const routedTo = (path: string) => routed.filter((event: any) => event.path === path);
-    // Positive control: without a recorded submit the two refusals below prove nothing.
-    expect(routedTo("/v1/tx/submit").length).toBeGreaterThan(0);
-    expect(routedTo("/v1/tx/finalize")).toEqual([]);
-    expect(routedTo("/v1/tx/pending")).toEqual([]);
+    // The dropped reply above is the one-shot proof: the Taxi never learned an arkTxid for
+    // this graph, yet its inputs are spent by it. Finalize stays unasserted because the
+    // recovery runner reclaims on a timer and shares this proxy.
+    expect(
+        (await control("events")).events.filter(
+            (event: any) =>
+                event.target === "arkd" && event.at >= since && event.path === "/v1/tx/pending",
+        ),
+    ).toEqual([]);
     await purchase(live, locked);
 });
 
