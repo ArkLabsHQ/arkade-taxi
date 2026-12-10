@@ -364,9 +364,10 @@ transaction it accepted but never finalized: the spend's output is still not
 indexed five minutes after the watcher first saw it. Anyone who submits a spend
 two-step and stops there causes it, so it neither pauses admission nor blocks
 readiness. The advance keeps its state until the output is indexed, when the
-watcher books the spend, and the Taxi cannot reclaim the coin meanwhile. Only
-the submitter, who holds the spend's signed checkpoints, can finalize it; the
-Taxi has no step that ends it. The five minutes restart when the Taxi does.
+watcher books the spend, and the Taxi cannot reclaim the coin meanwhile. A
+recycle or refund needs its submitter's own checkpoint signature, so only the
+submitter can finalize it; the Taxi has no step that ends any stranded spend.
+The five minutes restart when the Taxi does.
 
 ## Pause, rescan and retry
 
