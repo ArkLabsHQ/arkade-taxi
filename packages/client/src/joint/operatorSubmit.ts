@@ -27,17 +27,18 @@ export interface GraphSubmitter {
 
 const spendLeafKeys = (script: Uint8Array, context: string): string[] => {
     const decoded = decodeTapscript(script);
+    // CLTV admits the native reclaim leaf; fills never carry one (assertForeignInput).
     const canonical = MultisigTapscript.is(decoded)
-        ? MultisigTapscript.encode(decoded.params).script
+        ? MultisigTapscript.encode(decoded.params)
         : CLTVMultisigTapscript.is(decoded)
-          ? CLTVMultisigTapscript.encode(decoded.params).script
+          ? CLTVMultisigTapscript.encode(decoded.params)
           : undefined;
-    const keys = (decoded.params.pubkeys as Uint8Array[]).map((key) => hex.encode(key));
+    const keys = canonical?.params.pubkeys.map((key) => hex.encode(key)) ?? [];
     if (
         !canonical ||
         keys.length === 0 ||
         new Set(keys).size !== keys.length ||
-        hex.encode(canonical) !== hex.encode(script)
+        hex.encode(canonical.script) !== hex.encode(script)
     )
         throw new Error(`${context} has no canonical multisig spend leaf`);
     return keys;
