@@ -28,7 +28,8 @@ import {
     payoutPkScript,
     type DustCovenantParams,
 } from "@arkade-taxi/covenant";
-import { AdvanceRepository, openDatabase, PolicyRepository, type Database } from "@arkade-taxi/db";
+import { AdvanceRepository, PolicyRepository } from "@arkade-taxi/db";
+import { openTestStore, type Database } from "@arkade-taxi/db/testing";
 import { fundingInputToWire } from "@arkade-taxi/protocol";
 import { covenantParamsOf, type Advance } from "@arkade-taxi/core";
 import type { RuntimeConfig } from "../../src/config";
@@ -239,7 +240,7 @@ const dbFile = () => {
     return join(directory, "taxi.db");
 };
 const open = (path: string) => {
-    const database = openDatabase(path);
+    const database = openTestStore(path).db;
     databases.push(database);
     return database;
 };
@@ -798,7 +799,7 @@ describe("renewed covenant recovery", () => {
 
 describe("startup recovery invariant", () => {
     it("fails closed on persisted quotes bound to a different operator payout after restart", () => {
-        const db = openDatabase(":memory:");
+        const db = openTestStore(":memory:").db;
         databases.push(db);
         const advances = new AdvanceRepository(db);
         const row = sourceAdvance();

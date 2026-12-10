@@ -2,14 +2,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
     AdvanceRepository,
     CustodyRepository,
-    openDatabase,
     PolicyRepository,
     ProceedsRepository,
     ReceiveQuoteRepository,
     ReservationRepository,
     totalExposure as fenceExposure,
-    type Database,
 } from "@arkade-taxi/db";
+import { openTestStore, type Database } from "@arkade-taxi/db/testing";
 import { ArkAddress } from "@arkade-os/sdk";
 import { unionReservedOutpoints } from "../src/arkade/reservedOutpoints";
 import { totalExposure } from "../src/exposure";
@@ -39,6 +38,7 @@ import {
 import { insertReceiveQuote } from "./jointFillFixtures";
 import { arkInfo } from "./arkade/fixtures";
 
+const openDatabase = (path: string) => openTestStore(path).db;
 const V2_DEADLINE = 1_757_000_000n + 8_640_000n;
 
 const COIN_A = { txid: "aa".repeat(32), vout: 0 };

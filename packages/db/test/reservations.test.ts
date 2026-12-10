@@ -13,9 +13,9 @@ import {
     RecoveryBudgetConflictError,
     ReservationRepository,
     ProceedsRepository,
-    migrate,
-    openDatabase,
 } from "../src/index";
+import { migrate } from "../src/migrate";
+import { openDatabase } from "../src/store";
 
 const input = (vout = 0) => ({ txid: "aa".repeat(32), vout });
 const DEADLINE = 1_757_000_000n + 8_640_000n;
@@ -115,21 +115,21 @@ describe("durable reservations", () => {
                     `
                     const { parentPort, workerData } = require("node:worker_threads");
                     (async () => {
-                        const { openDatabase, ReservationRepository } = await import(workerData.module);
-                        const db = openDatabase(workerData.path);
+                        const { openTestStore } = await import(workerData.module);
+                        const store = openTestStore(workerData.path);
                         parentPort.postMessage({ ready: true });
                         Atomics.wait(new Int32Array(workerData.gate), 0, 0);
                         try {
-                            const result = new ReservationRepository(db).claimLockup(workerData.id, workerData.txid, "cc".repeat(32), "signed", () => 2);
+                            const result = store.reservations.claimLockup(workerData.id, workerData.txid, "cc".repeat(32), "signed", () => 2);
                             parentPort.postMessage({ id: workerData.id, claimed: result.claimed });
                         } catch (error) { parentPort.postMessage({ id: workerData.id, code: error.code }); }
-                        finally { db.close(); }
+                        finally { store.close(); }
                     })().catch(error => { throw error; });
                 `,
                     {
                         eval: true,
                         workerData: {
-                            module: new URL("../dist/index.js", import.meta.url).href,
+                            module: new URL("../dist/testing.js", import.meta.url).href,
                             path,
                             id: advance.id,
                             txid: advance.unsignedLockupId,

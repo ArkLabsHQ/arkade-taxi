@@ -46,9 +46,8 @@ import {
     PolicyRepository,
     ProceedsRepository,
     ReservationRepository,
-    openDatabase,
-    type Database,
 } from "@arkade-taxi/db";
+import { openTestStore, type Database } from "@arkade-taxi/db/testing";
 import { covenantParamsOf, type Advance, type AdvanceState } from "@arkade-taxi/core";
 import { buildLockupEnvelope } from "../src/arkade/lockupBuilder";
 import { decodeLockupEnvelope } from "../src/arkade/psbt";
@@ -72,6 +71,8 @@ vi.mock("@arkade-os/sdk", async (importOriginal) => {
     const sdk = await importOriginal<typeof import("@arkade-os/sdk")>();
     return { ...sdk, verifyTapscriptSignatures: vi.fn(sdk.verifyTapscriptSignatures) };
 });
+
+const openDatabase = (path: string) => openTestStore(path).db;
 
 const directories: string[] = [];
 afterEach(async () => {

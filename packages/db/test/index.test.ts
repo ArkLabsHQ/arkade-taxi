@@ -7,10 +7,9 @@ import {
     AdvanceRepository,
     DEFAULT_POLICY,
     MIGRATIONS,
-    openDatabase,
     PolicyRepository,
-    migrate,
 } from "../src/index";
+import { openDatabase } from "../src/store";
 
 const dir = mkdtempSync(join(tmpdir(), "arkade-taxi-db-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -79,7 +78,6 @@ describe("openDatabase", () => {
 
     it("re-exports the schema surface", () => {
         expect(ADVANCE_STATES).toContain("locked");
-        expect(typeof migrate).toBe("function");
         expect(MIGRATIONS.map(({ version, name }) => [version, name])).toEqual([[1, "baseline"]]);
     });
 });

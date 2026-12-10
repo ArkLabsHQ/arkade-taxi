@@ -1,11 +1,7 @@
+import type { Database } from "better-sqlite3";
 import type { Advance, AssetRule, ExpiryDeadline } from "@arkade-taxi/core";
-import {
-    AdvanceRepository,
-    PolicyRepository,
-    openDatabase,
-    type Database,
-    type ReserveQuoteRequest,
-} from "../src/index";
+import { AdvanceRepository, PolicyRepository, type ReserveQuoteRequest } from "../src/index";
+import { openDatabase } from "../src/store";
 
 const DEADLINE = 1_757_000_000n + 8_640_000n;
 

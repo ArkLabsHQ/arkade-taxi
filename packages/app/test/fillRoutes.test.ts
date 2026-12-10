@@ -15,12 +15,8 @@ import {
     type Identity,
     type VirtualCoin,
 } from "@arkade-os/sdk";
-import {
-    AdvanceRepository,
-    FillRepository,
-    ReceiveQuoteRepository,
-    type Database,
-} from "@arkade-taxi/db";
+import { AdvanceRepository, FillRepository, ReceiveQuoteRepository } from "@arkade-taxi/db";
+import type { Database } from "@arkade-taxi/db/testing";
 import { submitFill, getFill, type FillDeps } from "../src/fills";
 import type { ServiceError } from "../src/errors";
 import { NOW, operatorPrivkey, runtimeSafety, serverUnroll } from "./fixtures";

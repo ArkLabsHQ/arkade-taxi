@@ -19,8 +19,8 @@ import {
     type ExtendedVirtualCoin,
     type OnchainProvider,
 } from "@arkade-os/sdk";
+import type { SQLExecutor } from "@arkade-os/sdk/repositories/sqlite";
 import { base64, hex } from "@scure/base";
-import type { Database } from "@arkade-taxi/db";
 import type { Outpoint } from "@arkade-taxi/core";
 import { bytesToHex } from "@arkade-taxi/protocol";
 import type { RuntimeConfig } from "../config";
@@ -83,7 +83,7 @@ export interface OperatorRuntimeOptions {
 
 export function createOperatorRuntime(
     config: RuntimeConfig,
-    db: Database,
+    executor: SQLExecutor,
     options: OperatorRuntimeOptions,
 ) {
     const now = options.now ?? Date.now;
@@ -113,7 +113,7 @@ export function createOperatorRuntime(
     };
     const providers = createProviders(config);
     const onchainProvider = options.onchainProvider ?? new EsploraProvider(config.esploraUrl);
-    const storage = createOperatorStorage(db);
+    const storage = createOperatorStorage(executor);
     let wallet: Wallet | undefined;
     let pending: Promise<RuntimeSafety> | undefined;
     let admission: Promise<void> | undefined;

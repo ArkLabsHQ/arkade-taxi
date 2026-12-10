@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { AdvanceRepository, type Database } from "@arkade-taxi/db";
+import { AdvanceRepository } from "@arkade-taxi/db";
+import type { Database } from "@arkade-taxi/db/testing";
 import type { RuntimeConfig } from "../src/config";
 import { advance, config } from "./fixtures";
 import { insertReceiveQuote } from "./jointFillFixtures";
@@ -15,12 +16,13 @@ vi.mock("../src/config", async (original) => ({
 }));
 vi.mock("@arkade-taxi/db", async (original) => {
     const actual = await original<typeof import("@arkade-taxi/db")>();
+    const { openTestStore } = await import("@arkade-taxi/db/testing");
     return {
         ...actual,
-        openDatabase: (path: string) => {
-            const db = actual.openDatabase(path);
-            current.seed?.(db);
-            return db;
+        openStore: (...args: Parameters<typeof actual.openStore>) => {
+            const store = openTestStore(...args);
+            current.seed?.(store.db);
+            return store;
         },
     };
 });

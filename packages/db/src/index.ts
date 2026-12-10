@@ -1,7 +1,3 @@
-import DatabaseCtor from "better-sqlite3";
-import type { Database } from "better-sqlite3";
-import { migrate } from "./migrate";
-
 export {
     AdvanceRepository,
     type AdvanceRepositoryOptions,
@@ -32,7 +28,7 @@ export {
     type ReserveQuoteRequest,
 } from "./reservations";
 export { ADVANCE_STATES } from "./schema";
-export { migrate, SchemaDriftError, type Migration } from "./migrate";
+export { SchemaDriftError, type Migration } from "./migrate";
 export { MIGRATIONS } from "./migrations";
 export {
     FillRepository,
@@ -46,23 +42,7 @@ export {
     type FillState,
 } from "./fills";
 export { assetRulesFromJson, assetRulesToJson } from "./assetRules";
-export type { Database } from "better-sqlite3";
-export { assertNativeAccess, withSdkAccess, DatabaseBusyError } from "./coordination";
-
-/** `path` may be `":memory:"`. Every INTEGER read on the returned handle is a
- * BigInt: sats above 2^53 do not survive the default number mode. */
-export function openDatabase(path: string): Database {
-    const db = new DatabaseCtor(path);
-    try {
-        db.pragma("synchronous = FULL");
-        db.defaultSafeIntegers(true);
-        migrate(db);
-        db.pragma("journal_mode = WAL");
-        return db;
-    } catch (error) {
-        db.close();
-        throw error;
-    }
-}
+export { DatabaseBusyError } from "./coordination";
+export { openStore, type Store } from "./store";
 export * from "./proceeds";
 export * from "./receiveQuotes";

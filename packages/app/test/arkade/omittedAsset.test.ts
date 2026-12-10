@@ -5,12 +5,7 @@ import { tmpdir } from "node:os";
 import { asset, arkade, Extension, SingleKey, Transaction } from "@arkade-os/sdk";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { base64, hex } from "@scure/base";
-import {
-    AdvanceRepository,
-    openDatabase,
-    PolicyRepository,
-    ReservationRepository,
-} from "@arkade-taxi/db";
+import { openStore } from "@arkade-taxi/db";
 import type { Advance } from "@arkade-taxi/core";
 import { DustCovenantScript } from "@arkade-taxi/covenant";
 import { fareToWire, quoteParamsToWire } from "@arkade-taxi/protocol";
@@ -133,8 +128,8 @@ it.each([false, true])(
         const directory = mkdtempSync(join(tmpdir(), "taxi-omitted-asset-"));
         directories.push(directory);
         const path = join(directory, "taxi.sqlite");
-        const db = openDatabase(path);
-        const p = new PolicyRepository(db);
+        const store = openStore(path);
+        const p = store.policy;
         const rules = policy();
         rules.assetRules.push({
             assetId: req.params.assetId,
@@ -144,7 +139,7 @@ it.each([false, true])(
             fares: [],
         });
         p.update(rules, "test");
-        const reservations = new ReservationRepository(db);
+        const reservations = store.reservations;
         reservations.reserveQuote({
             advance: row,
             expectedPolicyRevision: p.getSnapshot().revision,
@@ -159,11 +154,11 @@ it.each([false, true])(
         );
         const submitted = await submitter.submit(validated);
         expect(finalized).toBe(true);
-        new AdvanceRepository(db).recordLockupObserved(row.id, submitted.outpoint, NOW + 2);
-        db.close();
-        const reopened = openDatabase(path);
+        store.advances.recordLockupObserved(row.id, submitted.outpoint, NOW + 2);
+        store.close();
+        const reopened = openStore(path);
         try {
-            const advances = new AdvanceRepository(reopened);
+            const advances = reopened.advances;
             const locked = advances.get(row.id)!;
             expect(locked.assetUnits).toBe(expected);
             assertRecoveryStartupInvariants([locked], config());

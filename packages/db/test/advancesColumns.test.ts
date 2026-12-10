@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { openDatabase } from "../src/index";
+import { openDatabase } from "../src/store";
 import { COLUMNS } from "../src/advances";
 
 it("binds every column of the advances table, and nothing else", () => {

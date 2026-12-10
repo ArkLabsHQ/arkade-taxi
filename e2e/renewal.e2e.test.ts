@@ -20,13 +20,7 @@ import {
     type Wallet,
 } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
-import {
-    AdvanceRepository,
-    PolicyRepository,
-    ReceiveQuoteRepository,
-    ReservationRepository,
-    openDatabase,
-} from "@arkade-taxi/db";
+import { openStore } from "@arkade-taxi/db";
 import { DustCovenantScript, lockupSats, type DustCovenantParams } from "@arkade-taxi/covenant";
 import type { Advance } from "@arkade-taxi/core";
 import { loadConfig, resolveRuntimeConfig, type RuntimeConfig } from "../packages/app/src/config";
@@ -115,14 +109,11 @@ liveScenario("v2-covenant-batch-renewal", async () => {
     );
 
     const root = mkdtempSync(join(tmpdir(), "taxi-v2-renewal-"));
-    const db = openDatabase(join(root, "taxi.sqlite"));
-    const advances = new AdvanceRepository(db, {
+    const store = openStore(join(root, "taxi.sqlite"), {
         custodyWindowSeconds: Number(config.custodyWindowSeconds),
     });
-    const policy = new PolicyRepository(db);
-    const reservations = new ReservationRepository(db);
-    const receiveQuotes = new ReceiveQuoteRepository(db);
-    const runtime = createOperatorRuntime(config, db, {
+    const { advances, policy, reservations, receiveQuotes } = store;
+    const runtime = createOperatorRuntime(config, store.sdkExecutor, {
         onchainProvider: new EsploraProvider(esploraUrl),
         reservedOutpoints: () => unionReservedOutpoints(reservations, receiveQuotes),
         heldOutpoints: () => [],
@@ -138,7 +129,7 @@ liveScenario("v2-covenant-batch-renewal", async () => {
             await disposeActorWallets(actors);
         } finally {
             await runtime.dispose();
-            if (db.open) db.close();
+            store.close();
             const target = resolve(root);
             if (!target.startsWith(resolve(tmpdir()) + sep))
                 throw new Error("refusing cleanup outside temp");

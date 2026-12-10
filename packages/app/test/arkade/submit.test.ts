@@ -18,12 +18,8 @@ import { base64, hex } from "@scure/base";
 import { RawPSBTV0 } from "@scure/btc-signer/psbt.js";
 import type { Advance } from "@arkade-taxi/core";
 import { DustCovenantScript } from "@arkade-taxi/covenant";
-import {
-    AdvanceRepository,
-    openDatabase,
-    PolicyRepository,
-    ReservationRepository,
-} from "@arkade-taxi/db";
+import { AdvanceRepository, PolicyRepository, ReservationRepository } from "@arkade-taxi/db";
+import { openTestStore } from "@arkade-taxi/db/testing";
 import { buildLockupEnvelope } from "../../src/arkade/lockupBuilder";
 import {
     createLockupSubmitter,
@@ -44,6 +40,8 @@ import {
     serverKey,
 } from "../fixtures";
 import { buildRequest, operatorTree, receiverPays, senderTree, unroll } from "./lockupFixtures";
+
+const openDatabase = (path: string) => openTestStore(path).db;
 
 const senderIdentity = SingleKey.fromPrivateKey(new Uint8Array(32).fill(2));
 const operatorIdentity = SingleKey.fromPrivateKey(new Uint8Array(32).fill(3));

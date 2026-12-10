@@ -11,7 +11,7 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { base64 } from "@scure/base";
 import type { JointGraph } from "@arkade-taxi/client";
 import type { Advance, Outpoint } from "@arkade-taxi/core";
-import { AdvanceRepository, CustodyRepository, openDatabase, type Database } from "@arkade-taxi/db";
+import { openStore, type AdvanceRepository, type CustodyRepository } from "@arkade-taxi/db";
 import {
     assertCustodyReleaseAuthorised,
     createCustodyReleaser,
@@ -114,7 +114,6 @@ function advance(overrides: Partial<Advance> = {}): Advance {
     return result;
 }
 
-let db: Database;
 let advances: AdvanceRepository;
 let custody: CustodyRepository;
 
@@ -127,9 +126,7 @@ const reclaim = (overrides: Partial<Advance> = {}) => {
 };
 
 beforeEach(() => {
-    db = openDatabase(":memory:");
-    advances = new AdvanceRepository(db, { custodyWindowSeconds: WINDOW });
-    custody = new CustodyRepository(db);
+    ({ advances, custody } = openStore(":memory:", { custodyWindowSeconds: WINDOW }));
 });
 
 describe("planCustodyRelease", () => {
