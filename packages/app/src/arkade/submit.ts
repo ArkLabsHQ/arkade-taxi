@@ -107,8 +107,8 @@ export class SenderInputSpentError extends SubmissionAttemptError {
     }
 }
 
-const OUTCOME_CODES: Record<Exclude<SubmissionOutcome, "finalized">, string> = {
-    absent: "",
+const OUTCOME_CODES: Record<Exclude<SubmissionOutcome, "finalized">, string | undefined> = {
+    absent: undefined,
     pending: "lockup_submission_pending_unfinalized",
     conflict: "lockup_submission_input_conflict",
 };
@@ -831,8 +831,9 @@ export function createSubmissionResumer(deps: {
                 leaseToken,
                 // An observed outcome names itself, so a residual only arkd can cause is
                 // distinguishable from an ordinary ambiguous attempt.
-                (cause instanceof SubmissionOutcomeError && OUTCOME_CODES[cause.outcome]) ||
-                    `lockup_submission_${phase}_ambiguous`,
+                (cause instanceof SubmissionOutcomeError
+                    ? OUTCOME_CODES[cause.outcome]
+                    : undefined) ?? `lockup_submission_${phase}_ambiguous`,
                 sanitizeOperationalError(cause, "submission attempt failed"),
                 at,
                 at + delay,
