@@ -3,6 +3,7 @@ import { mineBlocks } from "../scripts/e2e-mine.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { expect } from "vitest";
 import {
     ArkAddress,
@@ -499,6 +500,33 @@ export const lifeOf = (coin: VirtualCoin) => {
     return { createdAt, expiresAt, dueAt: expiresAt - (expiresAt - createdAt) / 2n };
 };
 
+const collectorIdle = (proceeds: { state: string; jobId: unknown; blocker: unknown }) =>
+    proceeds.state === "idle" && proceeds.jobId === null && proceeds.blocker === null;
+
+/** The Taxi's own SDK refuses a batch under its regtest floor, and a proceeds job that meets one
+ * quarantines for good, so the short tree waits for a whole reconcile interval without a job. */
+async function collectorSettled(evidence: Record<string, any>) {
+    const { config } = await admin("config");
+    const interval = Number(
+        config.find((entry: { key: string }) => entry.key === "reconcileIntervalMs")?.value,
+    );
+    expect(interval, "the Taxi's reconcile interval").toBeGreaterThan(0);
+    const started = Date.now();
+    const jobs = new Set<string>();
+    let since: number | undefined;
+    await poll(
+        "the Taxi's proceeds collector goes a reconcile interval without a job",
+        async () => (await admin("status")).readiness.proceeds,
+        (proceeds) => {
+            if (proceeds.jobId) jobs.add(proceeds.jobId);
+            since = collectorIdle(proceeds) ? (since ?? Date.now()) : undefined;
+            return since !== undefined && Date.now() - since > interval;
+        },
+        120_000,
+    );
+    evidence.collectorSettled = { waitedMs: Date.now() - started, jobs: [...jobs] };
+}
+
 export async function settleOnShortTree(
     live: Live,
     coin: ExtendedVirtualCoin,
@@ -507,6 +535,7 @@ export async function settleOnShortTree(
 ) {
     const original = await treeExpiry();
     expect(original).toMatch(/^\d+$/);
+    await collectorSettled(evidence);
     const seed = JSON.parse(readFileSync(required("TAXI_E2E_SECRET_FILE"), "utf8")).sender;
     const attempts: Record<string, unknown>[] = [];
     evidence.shortBatches = attempts;
@@ -563,6 +592,14 @@ export async function settleOnShortTree(
     evidence.tree = { original, short: tree, restored: await treeExpiry() };
     expect(evidence.tree.restored).toBe(original);
     expect(minted, "no settlement minted on the short tree; see shortBatches").toBeDefined();
+    // A round keeps the tree it opened with; outlast any opened before the restore.
+    const { sessionDuration } = await new RestArkProvider(required("TAXI_E2E_ARKD_URL")).getInfo();
+    await sleep(Number(sessionDuration) * 1000);
+    const proceeds = (await admin("status")).readiness.proceeds;
+    expect(
+        collectorIdle(proceeds),
+        `the Taxi's collector met the short tree: ${JSON.stringify(proceeds)}`,
+    ).toBe(true);
     const own = (await poll(
         "the sender's own wallet sees the short-tree coin",
         async () =>
