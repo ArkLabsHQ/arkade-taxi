@@ -926,37 +926,11 @@ export class AdvanceRepository {
         );
     }
 
-    /** arkd signed the prepared reclaim; kept before `finalizeTx`, which needs these checkpoints. */
-    recordRecoveryResponded(
-        id: string,
-        owner: string,
-        token: string,
-        signedArkTx: string,
-        signedCheckpoints: string[],
-        at: number,
-    ): boolean {
-        assertNativeAccess(this.#db);
-        return (
-            this.#db
-                .prepare(
-                    `UPDATE advances SET recovery_phase = 'responded', recovery_response_ark_tx = ?,
-                     recovery_response_checkpoints_json = ?, failure_code = NULL,
-                     failure_detail = NULL, updated_at = max(updated_at, ?)
-                     WHERE id = ? AND state = 'recovering' AND recovery_phase = 'prepared'
-                     AND recovery_lease_owner = ? AND recovery_lease_token = ?`,
-                )
-                .run(signedArkTx, JSON.stringify(signedCheckpoints), at, id, owner, token)
-                .changes === 1
-        );
-    }
-
     recordRecoveryResponse(
         id: string,
         owner: string,
         token: string,
         txid: string,
-        signedArkTx: string,
-        signedCheckpoints: string[],
         at: number,
     ): boolean {
         assertNativeAccess(this.#db);
@@ -964,8 +938,7 @@ export class AdvanceRepository {
             this.#db
                 .prepare(
                     `UPDATE advances SET recovery_phase = 'submitted', recovery_txid = ?,
-                     recovery_submitted_at = ?, recovery_response_ark_tx = ?,
-                     recovery_response_checkpoints_json = ?, recovery_lease_owner = NULL,
+                     recovery_submitted_at = ?, recovery_lease_owner = NULL,
                      recovery_lease_token = NULL, recovery_lease_until = NULL,
                      recovery_next_attempt_at = NULL,
                      failure_code = NULL, failure_detail = NULL, updated_at = max(updated_at, ?)
@@ -974,17 +947,7 @@ export class AdvanceRepository {
                      AND recovery_expected_txid = ? AND recovery_lease_owner = ?
                      AND recovery_lease_token = ?`,
                 )
-                .run(
-                    txid,
-                    at,
-                    signedArkTx,
-                    JSON.stringify(signedCheckpoints),
-                    at,
-                    id,
-                    txid,
-                    owner,
-                    token,
-                ).changes === 1
+                .run(txid, at, at, id, txid, owner, token).changes === 1
         );
     }
 

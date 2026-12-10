@@ -11,6 +11,7 @@ import type { Advance, ExpiryDeadline } from "@arkade-taxi/core";
 import { advanceKind, covenantParamsOf } from "@arkade-taxi/core";
 import type { AdvanceRepository, PolicyRepository } from "@arkade-taxi/db";
 import {
+    CLTVMultisigTapscript,
     CSVMultisigTapscript,
     EmulatorPacket,
     Extension,
@@ -20,7 +21,6 @@ import {
     VtxoScript,
     VtxoTaprootTree,
     asset,
-    arkade,
     assertAllowedSighashTypes,
     getArkPsbtFields,
     isVtxoSpent,
@@ -764,10 +764,9 @@ async function classifySpend(
                   : leaf === Leaf.Recovery
                     ? (facts.script.covenant.reclaim ?? facts.script.covenant.refund)
                     : facts.script.covenant.refund;
-        const covenantSigners = [
-            ...(leaf === Leaf.RefundSender ? [advance.senderKey] : []),
-            arkade.computeArkadeScriptPublicKey(deps.config.serverPubkey, covenantProgram),
-        ];
+        const covenantSigners = (reclaim ? CLTVMultisigTapscript : MultisigTapscript).decode(
+            facts.script.scripts[leaf],
+        ).params.pubkeys;
         const checkpointTree = directCheckpoint(
             checkpoint,
             outpoint,
@@ -852,9 +851,9 @@ async function classifySpend(
 
         const params = covenantParamsOf(advance);
         if (leaf === Leaf.Recovery) {
-            // A reclaim is permissionless and the leaf pins only out[0] against
-            // in[0], so a stranger's own input and change must still classify. Read
-            // as a disagreement it would pause the Taxi, and clearing never unpauses.
+            // The leaf pins only out[0] against in[0], so an extra input and its change
+            // must still classify. Read as a disagreement it would pause the Taxi, and
+            // clearing never unpauses.
             exactOutput(
                 arkTx,
                 0,

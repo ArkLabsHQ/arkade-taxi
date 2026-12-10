@@ -9,7 +9,7 @@ import type { ObservedCovenant } from "./watcher";
 import type { AdvanceStore } from "./quotes";
 import {
     RecoveryArtifactError,
-    RecoveryResponseLostError,
+    RecoveryOutcomeError,
     RecoverySourceUnavailableError,
     type RecoverySubmission,
 } from "./arkade/recovery";
@@ -238,10 +238,13 @@ export function createSweeper(deps: SweeperDeps): Sweeper {
         );
     };
 
+    // A conflict is a claim or refund that beat the reclaim: anyone can cause one, and the
+    // watcher books it, so it must not block readiness.
     const hasRecoveryFailure = (advance: Advance): boolean =>
         advance.recoveryPhase === "failed" ||
         ((advance.recoveryPhase === "prepared" || advance.recoveryPhase === "responded") &&
-            advance.failureCode !== undefined) ||
+            advance.failureCode !== undefined &&
+            advance.failureCode !== "recovery_input_conflict") ||
         (advance.state === "locked" && unbuilt.has(advance.id));
 
     const deadlineWithFailure = (
@@ -292,7 +295,7 @@ export function createSweeper(deps: SweeperDeps): Sweeper {
             const errorCode =
                 error instanceof RecoveryArtifactError ||
                 error instanceof RecoverySourceUnavailableError ||
-                error instanceof RecoveryResponseLostError
+                error instanceof RecoveryOutcomeError
                     ? error.code
                     : "recovery_submission_ambiguous";
             if (error instanceof RecoverySourceUnavailableError) unbuilt.set(a.id, error.code);

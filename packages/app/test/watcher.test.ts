@@ -85,6 +85,7 @@ const numberToBytes = (value: bigint): Uint8Array =>
     hex.decode(value.toString(16).padStart(64, "0"));
 const serverIdentity = SingleKey.fromPrivateKey(new Uint8Array(32).fill(4));
 const senderIdentity = SingleKey.fromPrivateKey(new Uint8Array(32).fill(2));
+const taxiIdentity = SingleKey.fromPrivateKey(new Uint8Array(32).fill(3));
 
 const operatorIdentity = (script: Uint8Array): SingleKey => {
     const curve = secp256k1.Point.CURVE();
@@ -434,6 +435,7 @@ async function setup(
                 Array.from({ length: ark.inputsLength - 1 }, (_, index) => index + 1),
             );
         if (kind === "refunded") ark = await senderIdentity.sign(ark, [0]);
+        if (kind === "recovered") ark = await taxiIdentity.sign(ark, [0]);
         if (receiverSource && hex.encode(receiverOwner) !== hex.encode(serverKey))
             ark = await receiverIdentity.sign(ark, [1]);
         const checkpoints = await Promise.all(
@@ -444,6 +446,8 @@ async function setup(
                         : await serverIdentity.sign(checkpoint, [0]);
                 if (index === 0 && kind === "refunded")
                     signed = await senderIdentity.sign(signed, [0]);
+                if (index === 0 && kind === "recovered")
+                    signed = await taxiIdentity.sign(signed, [0]);
                 if (
                     index === 1 &&
                     receiverSource &&
@@ -781,8 +785,6 @@ describe("canonical covenant observation", () => {
                         "worker",
                         "token",
                         intent.expectedTxid,
-                        intent.arkTx,
-                        intent.checkpoints,
                         NOW + 4,
                     );
                 await state.watcher.catchUp();
@@ -808,8 +810,6 @@ describe("canonical covenant observation", () => {
                         "worker",
                         "token",
                         intent.expectedTxid,
-                        intent.arkTx,
-                        intent.checkpoints,
                         NOW + 11,
                     ),
                 ).toBe(false);
@@ -824,13 +824,13 @@ describe("canonical covenant observation", () => {
         const runner = createRecoveryRunner({
             advances: state.advances,
             indexer: state.indexer,
+            identity: taxiIdentity,
             config: config(),
             workerId: "worker",
             now: () => NOW + 3,
             leaseSeconds: 30,
             backoffSeconds: 1,
             ark: {
-                finalizeTx: async () => {},
                 submitTx: async (arkTx, checkpoints) => {
                     await state.watcher.catchUp();
                     return {
@@ -999,9 +999,27 @@ describe("canonical covenant observation", () => {
         state.db.close();
     });
 
-    // A reclaim is permissionless (Fork 3), so a stranger's broadcast must not
-    // read as a disagreement: that pauses the Taxi and clearing it never unpauses.
-    it("classifies a third party's v2 reclaim carrying its own input and change", async () => {
+    it("refuses a reclaim signed by arkd's reclaim key alone", async () => {
+        const state = await setupV2("recovered");
+        const taxi = hex.encode(await taxiIdentity.xOnlyPublicKey());
+        const spent = state.coins.get(`${state.outpoint.txid}:${state.outpoint.vout}`)!;
+        for (const tx of [state.finalArk!, state.txs.get(spent.spentBy!)!]) {
+            const arkdOnly = (tx.getInput(0).tapScriptSig ?? []).filter(
+                ([meta]) => hex.encode(meta.pubKey) !== taxi,
+            );
+            tx.updateInput(0, { tapScriptSig: undefined });
+            tx.updateInput(0, { tapScriptSig: arkdOnly });
+        }
+        await state.watcher.catchUp();
+        expect(state.advances.get(state.advance.id)).toMatchObject({
+            state: "locked",
+            failureCode: "covenant_spend_unknown",
+            failureDetail: expect.stringContaining("signer set mismatch"),
+        });
+        state.db.close();
+    });
+
+    it("classifies a v2 reclaim carrying an extra input and change", async () => {
         const state = await setupV2("recovered", 100n, undefined, true);
         const ark = state.finalArk!;
         expect(ark.inputsLength).toBe(2);
@@ -1040,7 +1058,7 @@ describe("canonical covenant observation", () => {
                 });
             },
         ],
-    ] as const)("rejects a third party's v2 reclaim that %s", async (_, mutate) => {
+    ] as const)("rejects a v2 reclaim with an extra input that %s", async (_, mutate) => {
         const state = await setupV2("recovered", 100n, (graph) => mutate(graph.arkTx), true);
         await expect(
             classifyObservedSpend(
@@ -1225,7 +1243,7 @@ describe("canonical covenant observation", () => {
         state.db.close();
     });
 
-    it("opens a custody row for an early third-party reclaim", async () => {
+    it("opens a custody row for an early reclaim", async () => {
         const early = Number(BigInt(NOW) + 8_640_000n) - 86_400;
         const state = await setupV2(
             "recovered",

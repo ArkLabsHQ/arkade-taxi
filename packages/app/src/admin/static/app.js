@@ -245,6 +245,14 @@ const BLOCKER_GROUPS = [
         "recovery_submission_ambiguous",
     ],
     [
+        "The Arkade server holds a payment's recovery without finalizing it; the Taxi keeps checking.",
+        "recovery_submission_pending_unfinalized",
+    ],
+    [
+        "A claim or refund spent a payment's coin before its recovery; the Taxi records whichever won.",
+        "recovery_input_conflict",
+    ],
+    [
         "The Arkade server accepted a recovery but its answer was lost, so the Taxi cannot finalize it; it retries in case the server drops it." +
             ATTENTION,
         "recovery_response_lost",

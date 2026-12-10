@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -129,7 +130,7 @@ describe("the covenant is compiled from Arkade source", () => {
         }
     });
 
-    it("names only arkd's key, tweaked by the leaf's own script, beside the sender's", () => {
+    it("names arkd's key, tweaked by the leaf's own script, beside the sender's or the Taxi's", () => {
         for (const [name, p] of Object.entries(SHAPES)) {
             const s = new DustCovenantScript(opts(p));
             const keys = (leaf: Leaf) =>
@@ -146,10 +147,50 @@ describe("the covenant is compiled from Arkade source", () => {
             expect(
                 reclaim.pubkeys.map((k) => hex.encode(k)),
                 name,
-            ).toEqual([hex.encode(tweaked(s.covenant.reclaim))]);
+            ).toEqual([hex.encode(p.operatorSignerKey), hex.encode(tweaked(s.covenant.reclaim))]);
             for (const leaf of s.scripts)
                 expect(hex.encode(leaf), name).not.toContain(hex.encode(SERVER));
         }
+    });
+
+    it("names the Taxi's key taxiSignerKey on both leaves it signs", () => {
+        const asm = (fn: string) =>
+            DUST_COVENANT_ARTIFACT.functions.find((f) => f.name === fn)!.leaves[0]!.asm;
+        expect(asm("reclaimWhole")).toEqual([
+            "<locktime>",
+            "OP_CHECKLOCKTIMEVERIFY",
+            "OP_DROP",
+            "<taxiSignerKey>",
+            "OP_CHECKSIGVERIFY",
+            "<OPERATOR_KEY:reclaimWhole>",
+            "OP_CHECKSIG",
+        ]);
+        expect(asm("exit")).toContain("<taxiSignerKey>");
+        expect(DUST_COVENANT_ARTIFACT.constructorInputs.map((i) => i.name)).not.toContain(
+            "taxiExitKey",
+        );
+    });
+
+    it("moves only the reclaim leaf from the two-step artifact", () => {
+        const all = Object.values(SHAPES).map((p) => new DustCovenantScript(opts(p)));
+        const digest = (parts: Uint8Array[]) =>
+            parts.reduce((h, part) => h.update(part), createHash("sha256")).digest("hex");
+        const leaves = [Leaf.Recycle, Leaf.Purchase, Leaf.RefundSender, Leaf.Renew, Leaf.Exit];
+        expect(leaves.map((leaf) => digest(all.map((s) => s.scripts[leaf]!)))).toEqual([
+            "b8cbaa83f99c47afc0026a12059872a08d3c9f7a2e6291ad751c04782d5599b9",
+            "408afa5a6950d642e662178e1eccb4060770bdabed02eab41fee6f1a04b970ff",
+            "bf13bf2e8740af474661abfd08f7d53ca68c6687d3bcf6d2c35ce86145de199b",
+            "7654c7d02a5d2a9240f1b307fc274abb74b82e843d19df251418cdda89825ec7",
+            "7d5038bbdab30e6c34b15cce463f387d0b24ce8f20ea0b5f3797c825e13360fc",
+        ]);
+        const bodies = ["recycle", "purchase", "refund", "reclaim", "renew"] as const;
+        expect(bodies.map((body) => digest(all.map((s) => s.covenant[body])))).toEqual([
+            "76972e43f7a2434a8f98872fcc11f31d79c59091b197a12025e5cdf251959373",
+            "14c77ac5ee203793fadeda72b62f7a9e99da5a752da38b92fa2aff070f24f639",
+            "c2a6adfe3154396719ad9cd6a572ed0ff878ee486cb341afb35245b435e9789b",
+            "2cd520c255cd34b97f361f92c5b91a40e7aac41bc271fefbb115a7a0744e2c72",
+            "0ee01e60ee09f09f222bd6ea4fec7f22be2b788580a7d7968db3c1ef9cc16972",
+        ]);
     });
 
     it("reveals the four other covenant scripts on every covenant spend", () => {
