@@ -2923,6 +2923,14 @@ describe("a spend is final only once its output is indexed", () => {
         state.db.close();
     });
 
+    it("gives the sweeper no coin expiry to alarm on while a spend is pending", async () => {
+        const state = await setup("recycled");
+        state.coins.delete(`${state.finalArk!.id}:0`);
+        await state.watcher.catchUp();
+        expect(state.watcher.observedCovenant(state.advance.id)).toBeUndefined();
+        state.db.close();
+    });
+
     it("the same spend becomes recycled on the tick after the output is indexed", async () => {
         const state = await setup("recycled");
         const key = `${state.finalArk!.id}:0`;
