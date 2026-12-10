@@ -56,6 +56,13 @@ function imports(file: string, source: string) {
             const [argument] = node.arguments;
             const spec = argument && ts.isStringLiteralLike(argument) ? argument.text : "<dynamic>";
             found.push({ spec, typeOnly: false, names: [] });
+        } else if (
+            ts.isImportTypeNode(node) &&
+            ts.isLiteralTypeNode(node.argument) &&
+            ts.isStringLiteral(node.argument.literal)
+        ) {
+            const names = node.qualifier ? [node.qualifier.getText().split(".")[0]] : [];
+            found.push({ spec: node.argument.literal.text, typeOnly: true, names });
         }
         ts.forEachChild(node, visit);
     };
@@ -125,12 +132,13 @@ describe("layer boundaries", () => {
         ["R1", "core", 'import { AssetIdRef } from "@arkade-taxi/covenant";'],
         ["R2", "core", "export const now = () => Date.now();"],
         ["R3", "app", 'import type { Database } from "@arkade-taxi/db";'],
+        ["R3", "app", 'export type Handle = import("@arkade-taxi/db").Database;'],
         ["R4", "db", 'import { Wallet } from "@arkade-os/sdk";'],
         ["R6", "app", 'export const sql = "SELECT id FROM advances";'],
         ["testing", "app", 'import { openTestStore } from "@arkade-taxi/db/testing";'],
         ["testing", "db", 'export * from "./testing";'],
         ["escape", "app", 'import { openDatabase } from "../../db/src/store";'],
-    ])("flags a planted %s violation in %s", (rule, pkg, source) => {
+    ])("flags a planted %s violation in %s: %s", (rule, pkg, source) => {
         expect(violations(resolve(root, "packages", pkg, "src", "planted.ts"), source)).toEqual([
             expect.stringMatching(new RegExp(`^${rule}: `)),
         ]);
