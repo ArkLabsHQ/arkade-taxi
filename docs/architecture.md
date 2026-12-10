@@ -77,12 +77,13 @@ A leased background worker resumes only that persisted graph. It never inspects
 an error to decide what happened. When a reply does not name the expected txid,
 the worker reads the ledger instead: the expected output means final, unspent
 inputs mean arkd holds nothing and the identical payload is safe to resend, and
-and an input spent by another transaction is a conflict that can never confirm.
+an input spent by another transaction is a conflict that can never confirm.
 Inputs spent by our own txid with no output yet are projection lag, which clears
-on the next attempt. Every outcome but `finalized` retries the identical payload
-after bounded exponential backoff under its own failure code; none of them
-pauses admission, because a conflict can be an ordinary sender moving its own
-coin after signing. A token-bound heartbeat renews ownership during slow signing
+on the next attempt. A conflict whose operator inputs are all unspent was caused
+by the sender moving its own coin, so that one advance expires and releases its
+reservations without pausing admission. Every other outcome but `finalized`
+retries the identical payload after bounded exponential backoff under its own
+failure code. A token-bound heartbeat renews ownership during slow signing
 and submission; losing the token prevents the worker from starting another
 effect or persisting its stale result.
 

@@ -333,12 +333,17 @@ canonical observation. Do not edit leases, phases or signed artifacts by hand.
 For a spent covenant still shown active, rescan and inspect the actual spending
 transaction. The watcher verifies its leaf and outputs before classifying it.
 
-`lockup_submission_input_conflict` means an input of the lockup was spent by a
-different Arkade transaction, so that graph can never confirm. It does not pause
-admission: the input may be the sender's own coin, moved or renewed after it
-signed, so pausing would let any quote-taker close the Taxi. The advance keeps
-retrying under backoff until its deadline passes. A conflict on an operator
-funding input is the one worth reading as an inventory alarm.
+`lockup_sender_input_spent` means the sender spent a coin the lockup needed, so
+that lockup can never confirm. The Taxi ends only that advance: it moves to
+`expired`, its reserved operator coins return to inventory, and admission stays
+open, because pausing would let any quote-taker close the Taxi. Nothing needs
+doing.
+
+`lockup_submission_input_conflict` means one of the Taxi's own funding inputs is
+no longer unspent while the advance is `locking`. The advance keeps retrying
+under backoff. When another Arkade transaction spent that reserved coin, the
+reconciler records `reserved_input_conflict` and pauses admission, because only
+the Taxi signs for its own coins; read it as an inventory alarm.
 
 `lockup_submission_pending_unfinalized` means arkd reports the lockup's inputs
 spent by the Taxi's own txid while the output is still absent. One observation

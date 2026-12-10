@@ -1096,6 +1096,39 @@ export class AdvanceRepository {
             .immediate();
     }
 
+    /** Ends one lockup that can never land, without pausing admission. */
+    cancelSubmission(
+        id: string,
+        owner: string,
+        token: string,
+        code: string,
+        detail: string,
+        at: number,
+    ): boolean {
+        assertNativeAccess(this.#db);
+        return this.#db
+            .transaction(() => {
+                const changed =
+                    this.#db
+                        .prepare(
+                            `UPDATE advances SET state = 'expired', submission_phase = 'failed',
+                             submission_attempts = submission_attempts + 1,
+                             submission_last_attempt_at = ?, submission_next_attempt_at = NULL,
+                             submission_lease_owner = NULL, submission_lease_token = NULL,
+                             submission_lease_until = NULL, failure_code = ?, failure_detail = ?,
+                             updated_at = max(updated_at, ?) WHERE id = ? AND state = 'locking'
+                             AND submission_lease_owner = ? AND submission_lease_token = ?`,
+                        )
+                        .run(at, code, detail, at, id, owner, token).changes === 1;
+                if (changed)
+                    this.#db
+                        .prepare("DELETE FROM operator_input_reservations WHERE advance_id = ?")
+                        .run(id);
+                return changed;
+            })
+            .immediate();
+    }
+
     recordLockupSubmission(id: string, arkTxid: string, at: number): void {
         assertNativeAccess(this.#db);
         if (this.#lockupSubmission.run(arkTxid, at, id).changes === 0) {

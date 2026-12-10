@@ -19,6 +19,7 @@ const LEGAL: ReadonlyArray<readonly [AdvanceState, AdvanceState]> = [
     ["quoted", "locking"],
     ["quoted", "expired"],
     ["locking", "locked"],
+    ["locking", "expired"],
     ["locked", "recycled"],
     ["locked", "purchased"],
     ["locked", "refunded"],

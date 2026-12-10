@@ -1157,9 +1157,7 @@ describe("durable submission resumption", () => {
         x.db.close();
     });
 
-    it("does not pause admission when only a sender input was spent elsewhere", async () => {
-        const sender = (await claimedAdvance()).senderKey;
-        expect(sender).toBeDefined();
+    it("ends only this advance when a sender input was spent elsewhere", async () => {
         const x = await observed(
             "sender-conflict-worker",
             () => ({ isSpent: true, arkTxId: "ff".repeat(32) }),
@@ -1167,7 +1165,32 @@ describe("durable submission resumption", () => {
             [0],
         );
         expect(x.validated.senderInputIndexes).toContain(0);
-        expect(x.advances.get(x.id)?.failureCode).toBe("lockup_submission_input_conflict");
+        expect(x.advances.get(x.id)).toMatchObject({
+            state: "expired",
+            failureCode: "lockup_sender_input_spent",
+        });
+        expect(x.policy.get().paused).toBe(false);
+        x.db.close();
+    });
+
+    it("keeps retrying when only an operator input was spent elsewhere", async () => {
+        const claimed = await claimedAdvance();
+        const operator = productionLockupSubmitter(
+            config(),
+            operatorIdentity,
+            provider(),
+            ledger().indexer,
+        ).validate(claimed, claimed.signedLockupEnvelope!).operatorInputIndexes;
+        const x = await observed(
+            "operator-conflict-worker",
+            () => ({ isSpent: true, arkTxId: "ff".repeat(32) }),
+            undefined,
+            operator,
+        );
+        expect(x.advances.get(x.id)).toMatchObject({
+            state: "locking",
+            failureCode: "lockup_submission_input_conflict",
+        });
         expect(x.policy.get().paused).toBe(false);
         x.db.close();
     });
@@ -1204,6 +1227,7 @@ describe("durable submission resumption", () => {
             recordSubmissionAttemptFailure: advances.recordSubmissionAttemptFailure.bind(advances),
             recordPermanentSubmissionFailure:
                 advances.recordPermanentSubmissionFailure.bind(advances),
+            cancelSubmission: advances.cancelSubmission.bind(advances),
         };
         const resumer = createSubmissionResumer({
             advances: store,
@@ -1244,6 +1268,7 @@ describe("durable submission resumption", () => {
             recordSubmissionAttemptFailure: advances.recordSubmissionAttemptFailure.bind(advances),
             recordPermanentSubmissionFailure:
                 advances.recordPermanentSubmissionFailure.bind(advances),
+            cancelSubmission: advances.cancelSubmission.bind(advances),
         };
         const resumer = createSubmissionResumer({
             advances: store,

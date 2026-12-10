@@ -38,7 +38,7 @@ export const isExposed = (a: Pick<Advance, "kind" | "state">): boolean =>
  * rather than silently arriving with no outbound edges. */
 const EDGES: Record<AdvanceState, readonly AdvanceState[]> = {
     quoted: ["locking", "expired"],
-    locking: ["locked"],
+    locking: ["locked", "expired"],
     locked: ["recycled", "purchased", "refunded", "recovering"],
     recovering: ["recovered"],
     recycled: [],

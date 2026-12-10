@@ -88,15 +88,22 @@ export class SubmissionAttemptError extends Error {
 }
 
 /**
- * An observed outcome that is not `finalized`.
- *
- * None of these pause admission. A conflict can be an ordinary sender moving its own coin
- * after signing, so pausing on one would hand every quote-taker a kill switch.
+ * An observed outcome that is not `finalized`; each retries without pausing admission. A
+ * `conflict` here touches an operator input, which the reconciler reads for its pause.
  */
 export class SubmissionOutcomeError extends SubmissionAttemptError {
     constructor(readonly outcome: Exclude<SubmissionOutcome, "finalized">) {
         super("submit", undefined, new Error(`lockup submission observed as ${outcome}`));
         this.name = "SubmissionOutcomeError";
+    }
+}
+
+/** The sender moved a coin it signed over, so only this advance ends; pausing would hand
+ * every quote-taker a kill switch. */
+export class SenderInputSpentError extends SubmissionAttemptError {
+    constructor() {
+        super("submit", undefined, new Error("a sender input was spent by another transaction"));
+        this.name = "SenderInputSpentError";
     }
 }
 
@@ -596,15 +603,28 @@ export function createLockupSubmitter(deps: {
             } catch {
                 // No error decides anything; the ledger does.
             }
-            try {
-                return await observeSubmission(deps.indexer, {
+            const observe = (inputs: ArkOutpoint[]) =>
+                observeSubmission(deps.indexer, {
                     txid: expected,
                     vout: validated.outpoint.vout,
-                    inputs: graphInputs(validated),
+                    inputs,
                 });
+            let outcome: SubmissionOutcome;
+            let senderSpent = false;
+            try {
+                const inputs = graphInputs(validated);
+                outcome = await observe(inputs);
+                // Operator inputs intact means the conflicting input is the sender's.
+                senderSpent =
+                    outcome === "conflict" &&
+                    (await observe(
+                        validated.operatorInputIndexes.map((index) => inputs[index]!),
+                    )) === "absent";
             } catch (cause) {
                 throw new SubmissionAttemptError("submit", undefined, cause);
             }
+            if (senderSpent) throw new SenderInputSpentError();
+            return outcome;
         },
 
         async submit(validated) {
@@ -633,6 +653,7 @@ type SubmissionStore = Pick<
     | "recordSubmissionFinalized"
     | "recordSubmissionAttemptFailure"
     | "recordPermanentSubmissionFailure"
+    | "cancelSubmission"
 >;
 
 class SubmissionLeaseLostError extends Error {}
@@ -770,6 +791,17 @@ export function createSubmissionResumer(deps: {
         } catch (cause) {
             if (stopped || cause instanceof SubmissionLeaseLostError) return false;
             const at = deps.now();
+            if (cause instanceof SenderInputSpentError) {
+                deps.advances.cancelSubmission(
+                    id,
+                    deps.workerId,
+                    leaseToken,
+                    "lockup_sender_input_spent",
+                    sanitizeOperationalError(cause, "sender input spent"),
+                    at,
+                );
+                return false;
+            }
             const phase = advance.submissionPhase ?? "claimed";
             const permanentCode =
                 cause instanceof SubmissionAttemptError
