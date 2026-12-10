@@ -463,7 +463,9 @@ describe("public provider submission", () => {
             config(),
         );
         const prepared = await submitter.prepare(validated);
-        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("finalized");
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toMatchObject({
+            outcome: "finalized",
+        });
         const [arkTx] = external.submitTx.mock.calls[0]!;
         const submittedTx = Transaction.fromPSBT(base64.decode(arkTx));
         expect(getArkPsbtFields(submittedTx, 0, OperatorKeyTweak)).toEqual([tweaks]);
