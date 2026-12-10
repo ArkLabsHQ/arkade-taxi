@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+    ArkError,
     Extension,
+    OperatorKeyTweak,
     P2A,
     PrevArkTxField,
     SingleKey,
@@ -12,7 +14,7 @@ import {
     asset,
     arkade,
     getArkPsbtFields,
-    type EmulatorProvider,
+    type ArkProvider,
     type VirtualCoin,
 } from "@arkade-os/sdk";
 import { base64 } from "@scure/base";
@@ -21,6 +23,7 @@ import { hex } from "@scure/base";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import {
     DustCovenantScript,
+    Leaf,
     lockupSats,
     payoutPkScript,
     type DustCovenantParams,
@@ -34,7 +37,6 @@ import { sealGraph } from "../graphFixtures";
 import {
     advance,
     config,
-    emulatorKey,
     fundingCoin,
     operatorTree,
     NOW,
@@ -99,7 +101,6 @@ const sourceAdvance = (
     });
     const script = new DustCovenantScript({
         serverKey: cfg.serverPubkey,
-        emulatorKey: cfg.emulatorPubkey,
         vtxoMinAmount: cfg.vtxoMinAmount,
         params: {
             receiverKey: base.receiverKey,
@@ -287,14 +288,14 @@ const preparedRecovery = (row = sourceAdvance(), prevTx?: Uint8Array): Advance =
 
 const submittedRecovery = async (row = sourceAdvance(), prevTx?: Uint8Array): Promise<Advance> => {
     const prepared = preparedRecovery(row, prevTx);
-    const response = await signingEmulator().submitTx(
+    const response = await signingOperator().submitTx(
         prepared.recoveryPreparedArkTx!,
         prepared.recoveryPreparedCheckpoints!,
     );
     return {
         ...prepared,
         recoveryPhase: "submitted",
-        recoveryResponseArkTx: response.signedArkTx,
+        recoveryResponseArkTx: response.finalArkTx,
         recoveryResponseCheckpoints: response.signedCheckpointTxs,
         recoveryTxid: prepared.recoveryExpectedTxid,
         recoverySubmittedAt: row.updatedAt,
@@ -339,7 +340,10 @@ const startupError = (row: Advance): string | undefined => {
     }
 };
 
-const noIndexer = { getVirtualTxs: async () => ({ txs: [] as string[] }) };
+const noIndexer = {
+    getVirtualTxs: async () => ({ txs: [] as string[] }),
+    getVtxos: async () => ({ vtxos: [] }),
+};
 
 /** A batch leaf holding the renewed covenant at vout 1, away from the lockup's vout 0. */
 const renewedCoin = (
@@ -348,7 +352,6 @@ const renewedCoin = (
 ) => {
     const covenant = new DustCovenantScript({
         serverKey,
-        emulatorKey,
         vtxoMinAmount: config().vtxoMinAmount,
         params: covenantParamsOf(row),
     });
@@ -415,7 +418,6 @@ describe("recovery graph", () => {
         const arkTx = Transaction.fromPSBT(base64.decode(intent.arkTx));
         const covenant = new DustCovenantScript({
             serverKey,
-            emulatorKey,
             vtxoMinAmount: config().vtxoMinAmount,
             params: covenantParamsOf(row),
         });
@@ -510,7 +512,6 @@ describe("recovery graph", () => {
         const persisted = new AdvanceRepository(open(path)).get(row.id)!;
         const expected = new DustCovenantScript({
             serverKey,
-            emulatorKey,
             vtxoMinAmount: config().vtxoMinAmount,
             params: {
                 receiverKey: persisted.receiverKey,
@@ -583,7 +584,6 @@ describe("recovery graph", () => {
         const cfg = config();
         const rebuilt = new DustCovenantScript({
             serverKey: cfg.serverPubkey,
-            emulatorKey: cfg.emulatorPubkey,
             vtxoMinAmount: cfg.vtxoMinAmount,
             params: covenantParamsOf(stored),
         });
@@ -594,7 +594,6 @@ describe("recovery graph", () => {
         expect(rebuilt.pkScript).toEqual(
             new DustCovenantScript({
                 serverKey: moved.serverPubkey,
-                emulatorKey: moved.emulatorPubkey,
                 vtxoMinAmount: moved.vtxoMinAmount,
                 params: covenantParamsOf(stored),
             }).pkScript,
@@ -710,7 +709,6 @@ describe("renewed covenant recovery", () => {
     ) => {
         const covenant = new DustCovenantScript({
             serverKey,
-            emulatorKey,
             vtxoMinAmount: config().vtxoMinAmount,
             params: covenantParamsOf(advance),
         });
@@ -738,9 +736,9 @@ describe("renewed covenant recovery", () => {
     it("has the watcher classify the signed reclaim of a successor as recovered", async () => {
         const { renewed, prevTx } = renewedCoin(sourceAdvance("time"));
         const intent = buildRecoveryIntent(renewed, config(), prevTx);
-        const signed = await signingEmulator().submitTx(intent.arkTx, intent.checkpoints);
+        const signed = await signingOperator().submitTx(intent.arkTx, intent.checkpoints);
         await expect(
-            classifyReclaim(renewed, signed.signedArkTx, signed.signedCheckpointTxs[0]!),
+            classifyReclaim(renewed, signed.finalArkTx, signed.signedCheckpointTxs[0]!),
         ).resolves.toEqual({ kind: "recovered", txid: intent.expectedTxid });
     });
 
@@ -753,8 +751,8 @@ describe("renewed covenant recovery", () => {
         expect(advances.recordCovenantRenewed(row.id, renewed.outpoint, NOW + 1)).toBe(true);
         await createRecoveryRunner({
             advances,
-            emulator: signingEmulator(),
-            indexer: { getVirtualTxs: async () => ({ txs: [psbt] }) },
+            ark: signingOperator(),
+            indexer: { ...noIndexer, getVirtualTxs: async () => ({ txs: [psbt] }) },
             config: config(),
             workerId: "worker",
             now: () => NOW + 100,
@@ -1247,14 +1245,14 @@ describe("startup recovery invariant", () => {
 
     it("accepts exact prepared, submitted, and failed phase matrices", async () => {
         const prepared = preparedRecovery();
-        const response = await signingEmulator().submitTx(
+        const response = await signingOperator().submitTx(
             prepared.recoveryPreparedArkTx!,
             prepared.recoveryPreparedCheckpoints!,
         );
         const submitted = {
             ...prepared,
             recoveryPhase: "submitted" as const,
-            recoveryResponseArkTx: response.signedArkTx,
+            recoveryResponseArkTx: response.finalArkTx,
             recoveryResponseCheckpoints: response.signedCheckpointTxs,
             recoveryTxid: prepared.recoveryExpectedTxid,
             recoverySubmittedAt: NOW,
@@ -1478,7 +1476,7 @@ describe("joint-fill startup invariants", () => {
 });
 
 describe("durable recovery runner", () => {
-    it("stops heartbeat ownership without waiting for a hung emulator response", async () => {
+    it("stops heartbeat ownership without waiting for a hung arkd response", async () => {
         vi.useFakeTimers();
         try {
             const database = open(":memory:");
@@ -1489,12 +1487,13 @@ describe("durable recovery runner", () => {
             const response = new Promise<never>((_, fail) => {
                 reject = fail;
             });
-            const emulator = {
+            const ark = {
                 submitTx: vi.fn(() => response),
-            } as unknown as Pick<EmulatorProvider, "submitTx">;
+                finalizeTx: vi.fn(),
+            } as unknown as Pick<ArkProvider, "submitTx" | "finalizeTx">;
             const runner = createRecoveryRunner({
                 advances,
-                emulator,
+                ark,
                 indexer: noIndexer,
                 config: config(),
                 workerId: "worker",
@@ -1504,7 +1503,7 @@ describe("durable recovery runner", () => {
             });
             const pending = runner.recover(row);
             await Promise.resolve();
-            expect(emulator.submitTx).toHaveBeenCalledOnce();
+            expect(ark.submitTx).toHaveBeenCalledOnce();
             expect(vi.getTimerCount()).toBeGreaterThan(0);
             runner.stop();
             expect(vi.getTimerCount()).toBe(0);
@@ -1521,12 +1520,15 @@ describe("durable recovery runner", () => {
         const advances = new AdvanceRepository(database);
         const row = { ...sourceAdvance(), unsignedLockupTx: "not-base64" };
         advances.insert(row);
-        const emulator = { submitTx: vi.fn() } as unknown as Pick<EmulatorProvider, "submitTx"> & {
+        const ark = { submitTx: vi.fn() } as unknown as Pick<
+            ArkProvider,
+            "submitTx" | "finalizeTx"
+        > & {
             submitTx: ReturnType<typeof vi.fn>;
         };
         const runner = createRecoveryRunner({
             advances,
-            emulator,
+            ark,
             indexer: noIndexer,
             config: config(),
             workerId: "worker",
@@ -1536,7 +1538,7 @@ describe("durable recovery runner", () => {
         });
 
         await expect(runner.recover(row)).rejects.toThrow(/recovery/);
-        expect(emulator.submitTx).not.toHaveBeenCalled();
+        expect(ark.submitTx).not.toHaveBeenCalled();
         expect(advances.get(row.id)).toMatchObject({
             state: "recovering",
             recoveryPhase: "failed",
@@ -1544,6 +1546,125 @@ describe("durable recovery runner", () => {
             recoveryLastAttemptAt: 100,
         });
         expect(new PolicyRepository(database).get().paused).toBe(true);
+    });
+
+    it("reveals the four other covenant scripts on the reclaim's Ark input", () => {
+        const row = sourceAdvance();
+        const intent = buildRecoveryIntent(row, config());
+        const script = new DustCovenantScript({
+            serverKey: config().serverPubkey,
+            vtxoMinAmount: config().vtxoMinAmount,
+            params: covenantParamsOf(row),
+        });
+        const ark = Transaction.fromPSBT(base64.decode(intent.arkTx));
+        expect(getArkPsbtFields(ark, 0, OperatorKeyTweak)[0]!.map((h) => hex.encode(h))).toEqual(
+            script.operatorKeyTweaks(Leaf.Recovery).map((h) => hex.encode(h)),
+        );
+    });
+
+    it("keeps arkd's signed graph before finalizing, and finalizes it after a restart without resubmitting", async () => {
+        const database = open(":memory:");
+        const advances = new AdvanceRepository(database);
+        const row = sourceAdvance();
+        advances.insert(row);
+        const first = signingOperator();
+        first.finalizeTx.mockRejectedValueOnce(new Error("finalize answer lost"));
+        const runner = (ark: Pick<ArkProvider, "submitTx" | "finalizeTx">, now: number) =>
+            createRecoveryRunner({
+                advances,
+                ark,
+                indexer: noIndexer,
+                config: config(),
+                workerId: randomUUID(),
+                now: () => now,
+                leaseSeconds: 30,
+                backoffSeconds: 1,
+            });
+
+        await expect(runner(first, NOW + 100).recover(row)).rejects.toThrow(/finalize answer lost/);
+        const responded = advances.get(row.id)!;
+        expect(responded).toMatchObject({
+            recoveryPhase: "responded",
+            failureCode: "recovery_submission_ambiguous",
+        });
+        expect(responded.recoveryTxid).toBeUndefined();
+        expect(() => assertRecoveryStartupInvariants([responded], config())).not.toThrow();
+
+        const second = signingOperator();
+        const submitted = await runner(second, NOW + 102).recover(responded);
+        expect(second.submitTx).not.toHaveBeenCalled();
+        expect(second.finalizeTx).toHaveBeenCalledWith(
+            responded.recoveryExpectedTxid,
+            responded.recoveryResponseCheckpoints,
+        );
+        expect(submitted).toMatchObject({
+            txid: responded.recoveryExpectedTxid,
+            alreadyKnown: false,
+        });
+        expect(advances.get(row.id)).toMatchObject({
+            recoveryPhase: "submitted",
+            recoverySubmittedAt: NOW + 102,
+        });
+    });
+
+    it("counts a lost finalize answer as final once arkd serves the reclaim's output", async () => {
+        const database = open(":memory:");
+        const advances = new AdvanceRepository(database);
+        const row = sourceAdvance();
+        advances.insert(row);
+        const ark = signingOperator();
+        ark.finalizeTx.mockRejectedValueOnce(new Error("already finalized"));
+        const getVtxos = vi.fn(async () => ({ vtxos: [{} as VirtualCoin] }));
+        await createRecoveryRunner({
+            advances,
+            ark,
+            indexer: { ...noIndexer, getVtxos },
+            config: config(),
+            workerId: "worker",
+            now: () => NOW + 100,
+            leaseSeconds: 30,
+            backoffSeconds: 1,
+        }).recover(row);
+
+        const txid = buildRecoveryIntent(row, config()).expectedTxid;
+        expect(getVtxos).toHaveBeenCalledWith({ outpoints: [{ txid, vout: 0 }] });
+        expect(advances.get(row.id)).toMatchObject({
+            recoveryPhase: "submitted",
+            recoveryTxid: txid,
+        });
+    });
+
+    it("names a lost submit answer that arkd then refuses as a duplicate, and keeps retrying", async () => {
+        const database = open(":memory:");
+        const advances = new AdvanceRepository(database);
+        const row = sourceAdvance();
+        advances.insert(row);
+        const txid = buildRecoveryIntent(row, config()).expectedTxid;
+        const ark = {
+            submitTx: vi.fn(async () => {
+                throw new ArkError(1, `duplicated offchain tx ${txid}`, "INVALID_ARK_PSBT");
+            }),
+            finalizeTx: vi.fn(),
+        };
+        await expect(
+            createRecoveryRunner({
+                advances,
+                ark,
+                indexer: noIndexer,
+                config: config(),
+                workerId: "worker",
+                now: () => NOW + 100,
+                leaseSeconds: 30,
+                backoffSeconds: 1,
+            }).recover(row),
+        ).rejects.toThrow(/signed checkpoints were lost/);
+        expect(ark.finalizeTx).not.toHaveBeenCalled();
+        expect(advances.get(row.id)).toMatchObject({
+            state: "recovering",
+            recoveryPhase: "prepared",
+            failureCode: "recovery_response_lost",
+            recoveryNextAttemptAt: NOW + 101,
+        });
     });
 
     it("reopens after an ambiguous submit and retries byte-identical persisted artifacts", async () => {
@@ -1558,10 +1679,10 @@ describe("durable recovery runner", () => {
                 calls.push([arkTx, checkpoints]);
                 throw new Error("response lost");
             }),
-        } as unknown as Pick<EmulatorProvider, "submitTx">;
+        } as unknown as Pick<ArkProvider, "submitTx" | "finalizeTx">;
         const first = createRecoveryRunner({
             advances: firstRepo,
-            emulator: ambiguous,
+            ark: ambiguous,
             indexer: noIndexer,
             config: config(),
             workerId: randomUUID(),
@@ -1578,10 +1699,10 @@ describe("durable recovery runner", () => {
 
         const secondDb = open(path);
         const secondRepo = new AdvanceRepository(secondDb);
-        const response = signingEmulator();
+        const response = signingOperator();
         const second = createRecoveryRunner({
             advances: secondRepo,
-            emulator: response,
+            ark: response,
             indexer: noIndexer,
             config: config(),
             workerId: randomUUID(),
@@ -1613,7 +1734,7 @@ describe("durable recovery runner", () => {
         secondDb.close();
     });
 
-    it("allows one emulator effect across concurrent database connections", async () => {
+    it("allows one arkd effect across concurrent database connections", async () => {
         const path = dbFile();
         const dbA = open(path);
         const dbB = open(path);
@@ -1623,11 +1744,11 @@ describe("durable recovery runner", () => {
         repoA.insert(row);
         let release!: () => void;
         const wait = new Promise<void>((resolve) => (release = resolve));
-        const emulator = signingEmulator(wait);
+        const ark = signingOperator(wait);
         const make = (advances: AdvanceRepository, workerId: string) =>
             createRecoveryRunner({
                 advances,
-                emulator,
+                ark,
                 indexer: noIndexer,
                 config: config(),
                 workerId,
@@ -1637,17 +1758,17 @@ describe("durable recovery runner", () => {
             });
 
         const first = make(repoA, "worker-a").recover(row);
-        await vi.waitFor(() => expect(emulator.submitTx).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect(ark.submitTx).toHaveBeenCalledTimes(1));
         const second = await make(repoB, "worker-b").recover(repoB.get(row.id)!);
         expect(second).toBeUndefined();
         release();
         await first;
-        expect(emulator.submitTx).toHaveBeenCalledTimes(1);
+        expect(ark.submitTx).toHaveBeenCalledTimes(1);
         dbA.close();
         dbB.close();
     });
 
-    it("heartbeats an in-flight emulator effect so an expired initial lease is not stolen", async () => {
+    it("heartbeats an in-flight arkd effect so an expired initial lease is not stolen", async () => {
         vi.useFakeTimers();
         try {
             const path = dbFile();
@@ -1660,11 +1781,11 @@ describe("durable recovery runner", () => {
             let now = 100;
             let release!: () => void;
             const wait = new Promise<void>((resolve) => (release = resolve));
-            const emulator = signingEmulator(wait);
+            const ark = signingOperator(wait);
             const make = (advances: AdvanceRepository, workerId: string) =>
                 createRecoveryRunner({
                     advances,
-                    emulator,
+                    ark,
                     indexer: noIndexer,
                     config: config(),
                     workerId,
@@ -1675,7 +1796,7 @@ describe("durable recovery runner", () => {
 
             const first = make(repoA, "worker-a").recover(row);
             await Promise.resolve();
-            expect(emulator.submitTx).toHaveBeenCalledTimes(1);
+            expect(ark.submitTx).toHaveBeenCalledTimes(1);
             for (const current of [100.5, 101, 101.5]) {
                 now = current;
                 await vi.advanceTimersByTimeAsync(400);
@@ -1683,7 +1804,7 @@ describe("durable recovery runner", () => {
             now = 101.6;
 
             expect(await make(repoB, "worker-b").recover(repoB.get(row.id)!)).toBeUndefined();
-            expect(emulator.submitTx).toHaveBeenCalledTimes(1);
+            expect(ark.submitTx).toHaveBeenCalledTimes(1);
             release();
             await first;
         } finally {
@@ -1705,13 +1826,15 @@ describe("durable recovery runner", () => {
             .run("aa".repeat(32), 0, row.id, null, null, 1);
         const malformed = {
             submitTx: vi.fn(async (arkTx: string, checkpoints: string[]) => ({
-                signedArkTx: arkTx,
+                arkTxid: Transaction.fromPSBT(base64.decode(arkTx)).id,
+                finalArkTx: arkTx,
                 signedCheckpointTxs: checkpoints,
             })),
-        } as unknown as Pick<EmulatorProvider, "submitTx">;
+            finalizeTx: vi.fn(),
+        } as unknown as Pick<ArkProvider, "submitTx" | "finalizeTx">;
         const runner = createRecoveryRunner({
             advances,
-            emulator: malformed,
+            ark: malformed,
             indexer: noIndexer,
             config: config(),
             workerId: "worker",
@@ -1720,7 +1843,8 @@ describe("durable recovery runner", () => {
             backoffSeconds: 1,
         });
 
-        await expect(runner.recover(row)).rejects.toThrow(/signer set mismatch/);
+        await expect(runner.recover(row)).rejects.toThrow(/does not verify/);
+        expect(malformed.finalizeTx).not.toHaveBeenCalled();
         expect(advances.get(row.id)).toMatchObject({
             state: "recovering",
             recoveryPhase: "failed",
@@ -1743,7 +1867,7 @@ describe("durable recovery runner", () => {
         advances.insert(row);
         const runner = createRecoveryRunner({
             advances,
-            emulator: signingEmulator(),
+            ark: signingOperator(),
             indexer: noIndexer,
             config: config(),
             workerId: "worker",
@@ -1785,12 +1909,12 @@ describe("durable recovery runner", () => {
         advances.insert(row);
         const { renewed, psbt } = renewedCoin(row);
         expect(advances.recordCovenantRenewed(row.id, renewed.outpoint, NOW + 1)).toBe(true);
-        const indexer = { getVirtualTxs: vi.fn(async () => ({ txs: [psbt] })) };
+        const indexer = { ...noIndexer, getVirtualTxs: vi.fn(async () => ({ txs: [psbt] })) };
         let now = NOW + 100;
-        const runner = (emulator: Pick<EmulatorProvider, "submitTx">) =>
+        const runner = (ark: Pick<ArkProvider, "submitTx" | "finalizeTx">) =>
             createRecoveryRunner({
                 advances,
-                emulator,
+                ark,
                 indexer,
                 config: config(),
                 workerId: randomUUID(),
@@ -1802,19 +1926,19 @@ describe("durable recovery runner", () => {
             submitTx: vi.fn(async () => {
                 throw new Error("response lost");
             }),
-        } as unknown as Pick<EmulatorProvider, "submitTx">;
+        } as unknown as Pick<ArkProvider, "submitTx" | "finalizeTx">;
 
         await expect(runner(lost).recover(advances.get(row.id)!)).rejects.toThrow(/lost/);
         const prepared = advances.get(row.id)!;
         expect(prepared).toMatchObject({ state: "recovering", recoveryPhase: "prepared" });
         expect(startupError(prepared)).toBeUndefined();
         now = NOW + 102;
-        const emulator = signingEmulator();
-        const submitted = await runner(emulator).recover(prepared);
+        const ark = signingOperator();
+        const submitted = await runner(ark).recover(prepared);
 
         expect(indexer.getVirtualTxs).toHaveBeenCalledOnce();
         expect(indexer.getVirtualTxs).toHaveBeenCalledWith([renewed.outpoint.txid]);
-        const [, checkpoints] = emulator.submitTx.mock.calls[0]!;
+        const [, checkpoints] = ark.submitTx.mock.calls[0]!;
         const input = Transaction.fromPSBT(base64.decode(checkpoints[0]!)).getInput(0);
         expect([hex.encode(input.txid!), input.index]).toEqual([renewed.outpoint.txid, 1]);
         const persisted = advances.get(row.id)!;
@@ -1844,11 +1968,11 @@ describe("durable recovery runner", () => {
         advances.recordCovenantRenewed(row.id, renewed.outpoint, NOW + 1);
         const policy = new PolicyRepository(database);
         policy.update({ paused: false }, "setup");
-        const emulator = signingEmulator();
+        const ark = signingOperator();
         const runner = createRecoveryRunner({
             advances,
-            emulator,
-            indexer: { getVirtualTxs },
+            ark,
+            indexer: { ...noIndexer, getVirtualTxs },
             config: config(),
             workerId: "worker",
             now: () => NOW + 100,
@@ -1857,7 +1981,7 @@ describe("durable recovery runner", () => {
         });
 
         await expect(runner.recover(advances.get(row.id)!)).rejects.toThrow(message);
-        expect(emulator.submitTx).not.toHaveBeenCalled();
+        expect(ark.submitTx).not.toHaveBeenCalled();
         expect(advances.get(row.id)).toMatchObject({ state: "locked", outpoint: renewed.outpoint });
         expect(advances.get(row.id)!.failureCode).toBeUndefined();
         expect(policy.get().paused).toBe(false);
@@ -1871,13 +1995,13 @@ describe("durable recovery runner", () => {
         const row = sourceAdvance();
         advances.insert(row);
         advances.recordCovenantRenewed(row.id, renewedCoin(row).renewed.outpoint, NOW + 1);
-        const indexer = { getVirtualTxs: vi.fn(noIndexer.getVirtualTxs) };
+        const indexer = { ...noIndexer, getVirtualTxs: vi.fn(noIndexer.getVirtualTxs) };
         let expiry = 0n;
         const sweeper = createSweeper({
             advances,
             recovery: createRecoveryRunner({
                 advances,
-                emulator: signingEmulator(),
+                ark: signingOperator(),
                 indexer,
                 config: config(),
                 workerId: "worker",
@@ -1932,12 +2056,12 @@ describe("durable recovery runner", () => {
         advances.insert(row);
         const { renewed, psbt } = renewedCoin(row);
         advances.recordCovenantRenewed(row.id, renewed.outpoint, NOW + 1);
-        const indexer = { getVirtualTxs: vi.fn(noIndexer.getVirtualTxs) };
+        const indexer = { ...noIndexer, getVirtualTxs: vi.fn(noIndexer.getVirtualTxs) };
         const sweeper = createSweeper({
             advances,
             recovery: createRecoveryRunner({
                 advances,
-                emulator: signingEmulator(),
+                ark: signingOperator(),
                 indexer,
                 config: config(),
                 workerId: "worker",
@@ -1976,10 +2100,9 @@ describe("durable recovery runner", () => {
 const bytesToNumber = (bytes: Uint8Array): bigint => BigInt(`0x${hex.encode(bytes)}`);
 const numberToBytes = (value: bigint): Uint8Array =>
     hex.decode(value.toString(16).padStart(64, "0"));
-const serverIdentity = SingleKey.fromPrivateKey(new Uint8Array(32).fill(4));
-const emulatorIdentity = (script: Uint8Array): SingleKey => {
+const operatorIdentity = (script: Uint8Array): SingleKey => {
     const curve = secp256k1.Point.CURVE();
-    const original = bytesToNumber(new Uint8Array(32).fill(5));
+    const original = bytesToNumber(new Uint8Array(32).fill(4));
     const point = secp256k1.Point.BASE.multiply(original);
     const normalized = (point.y & 1n) === 0n ? original : curve.n - original;
     return SingleKey.fromPrivateKey(
@@ -1987,30 +2110,31 @@ const emulatorIdentity = (script: Uint8Array): SingleKey => {
     );
 };
 
-function signingEmulator(wait?: Promise<void>) {
+function signingOperator(wait?: Promise<void>) {
     return {
         submitTx: vi.fn(async (arkTx: string, checkpoints: string[]) => {
             await wait;
             const unsignedArk = Transaction.fromPSBT(base64.decode(arkTx));
             const script = Extension.fromTx(unsignedArk).getEmulatorPacket()!.entries[0]!.script;
-            let signedArk = await serverIdentity.sign(unsignedArk, [0]);
-            signedArk = await emulatorIdentity(script).sign(signedArk, [0]);
+            const signedArk = await operatorIdentity(script).sign(unsignedArk, [0]);
             const signedCheckpoints = await Promise.all(
                 checkpoints.map(async (encoded) => {
-                    let checkpoint = await serverIdentity.sign(
+                    const checkpoint = await operatorIdentity(script).sign(
                         Transaction.fromPSBT(base64.decode(encoded)),
                         [0],
                     );
-                    checkpoint = await emulatorIdentity(script).sign(checkpoint, [0]);
                     return base64.encode(checkpoint.toPSBT());
                 }),
             );
             return {
-                signedArkTx: base64.encode(signedArk.toPSBT()),
+                arkTxid: unsignedArk.id,
+                finalArkTx: base64.encode(signedArk.toPSBT()),
                 signedCheckpointTxs: signedCheckpoints,
             };
         }),
-    } as unknown as Pick<EmulatorProvider, "submitTx"> & {
-        submitTx: ReturnType<typeof vi.fn<EmulatorProvider["submitTx"]>>;
+        finalizeTx: vi.fn(async () => {}),
+    } as unknown as Pick<ArkProvider, "submitTx" | "finalizeTx"> & {
+        submitTx: ReturnType<typeof vi.fn<ArkProvider["submitTx"]>>;
+        finalizeTx: ReturnType<typeof vi.fn<ArkProvider["finalizeTx"]>>;
     };
 }

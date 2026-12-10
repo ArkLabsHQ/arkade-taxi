@@ -425,7 +425,6 @@ function deriveCovenant(
     try {
         const script = new DustCovenantScript({
             serverKey: cfg.serverPubkey,
-            emulatorKey: cfg.emulatorPubkey,
             params,
             vtxoMinAmount: cfg.vtxoMinAmount,
         });

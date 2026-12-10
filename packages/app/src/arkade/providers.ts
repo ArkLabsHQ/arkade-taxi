@@ -1,14 +1,11 @@
 import {
     RestArkProvider,
     RestIndexerProvider,
-    RestEmulatorProvider,
     assertValidServerUnrollScript,
-    defaultEmulatorPubkey,
     isVtxoExpiringSoon,
     networks,
     type ExtendedVirtualCoin,
     type ArkProvider,
-    type EmulatorProvider,
     type ArkadeInfo,
     type CSVMultisigTapscript,
     type Network,
@@ -51,15 +48,27 @@ export function createProviders(config: TaxiConfig) {
     return {
         arkProvider: new RestArkProvider(config.arkdUrl),
         indexerProvider: new RestIndexerProvider(config.indexerUrl),
-        emulatorProvider: new RestEmulatorProvider(config.emulatorUrl),
     };
+}
+
+/** arkd's own signer runs Arkade Script from 0.9.27 on. */
+export const MIN_ARKD_VERSION = [0, 9, 27] as const;
+
+/** False only for a version that parses and is older; mutinynet's arkd reports "". */
+export function arkdVersionSupported(version: string | undefined): boolean {
+    const parsed = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version?.trim() ?? "");
+    if (!parsed) return true;
+    for (let i = 0; i < 3; i++) {
+        const part = Number(parsed[i + 1]);
+        if (part !== MIN_ARKD_VERSION[i]) return part > MIN_ARKD_VERSION[i]!;
+    }
+    return true;
 }
 
 interface VerifiedProviders {
     info?: ArkadeInfo;
     network?: Network;
     serverPubkey?: Uint8Array;
-    emulatorPubkey?: Uint8Array;
     serverUnrollScript?: CSVMultisigTapscript.Type;
     providerIdentityOk: boolean;
     blockers: string[];
@@ -73,15 +82,9 @@ export async function verifyProviders(
                 "networkName" | "serverPubkey" | "dust" | "vtxoMinAmount" | "addressHrp"
             >
         >,
-    providers: {
-        arkProvider: Pick<ArkProvider, "getInfo">;
-        emulatorProvider: Pick<EmulatorProvider, "getInfo">;
-    },
+    providers: { arkProvider: Pick<ArkProvider, "getInfo"> },
 ): Promise<VerifiedProviders> {
-    const [ark, emulator] = await Promise.allSettled([
-        providers.arkProvider.getInfo(),
-        providers.emulatorProvider.getInfo(),
-    ]);
+    const [ark] = await Promise.allSettled([providers.arkProvider.getInfo()]);
     const result: VerifiedProviders = { providerIdentityOk: true, blockers: [] };
     try {
         if (ark.status === "rejected") throw new Error();
@@ -99,6 +102,10 @@ export async function verifyProviders(
     }
     if (ark.status === "rejected") return result;
     result.info = ark.value;
+    if (!arkdVersionSupported(ark.value.version)) {
+        result.blockers.push("server_version_unsupported");
+        result.providerIdentityOk = false;
+    }
     const network = Object.hasOwn(networks, ark.value.network)
         ? networks[ark.value.network as NetworkName]
         : undefined;
@@ -110,30 +117,6 @@ export async function verifyProviders(
             (config.addressHrp && network.hrp !== config.addressHrp)
         )
             result.blockers.push("network_mismatch");
-        try {
-            result.emulatorPubkey = hexToBytes(
-                normalizeSigner(defaultEmulatorPubkey(network)),
-                "emulator key",
-            );
-        } catch {
-            result.blockers.push("emulator_key_unavailable");
-            result.providerIdentityOk = false;
-        }
-        if (result.emulatorPubkey) {
-            try {
-                if (emulator.status === "rejected") throw new Error();
-                if (
-                    normalizeSigner(emulator.value.signerPubkey) !==
-                    bytesToHex(result.emulatorPubkey)
-                ) {
-                    result.blockers.push("emulator_identity_mismatch");
-                    result.providerIdentityOk = false;
-                }
-            } catch {
-                result.blockers.push("emulator_unavailable");
-                result.providerIdentityOk = false;
-            }
-        }
     }
     if (config.dust !== undefined && ark.value.dust !== config.dust)
         result.blockers.push("dust_mismatch");

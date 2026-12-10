@@ -152,7 +152,6 @@ export function lockupPlan(req: LockupBuildRequest, config: RuntimeConfig) {
     const covenant = new DustCovenantScript({
         params: req.params,
         serverKey: config.serverPubkey,
-        emulatorKey: config.emulatorPubkey,
         vtxoMinAmount: config.vtxoMinAmount,
     });
     if (covenant.address(config.addressHrp, config.serverPubkey).encode() !== req.covenantAddress)

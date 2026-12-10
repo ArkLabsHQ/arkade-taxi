@@ -20,8 +20,7 @@ import { FakeSponsoredLockupBuilder } from "../src/sponsoredQuotes";
 import { arkInfo } from "./arkade/fixtures";
 import {
     config,
-    emulatorKey,
-    providerEmulatorKey,
+    strangerKey,
     fundingCoin,
     MemoryAdvances,
     NOW,
@@ -61,7 +60,7 @@ function setup() {
     let height = 700000;
     let walletEntered = gate();
     let providerEntered = gate();
-    const checkReads = { provider: 0, emulator: 0, wallet: 0 };
+    const checkReads = { provider: 0, wallet: 0 };
     let coins = [fundingCoin(), fundingCoin({ vout: 1, expiresAtHeight: 900001 })];
     const wallet = {
         settle: async () => "",
@@ -93,12 +92,6 @@ function setup() {
                     await checkGate;
                     if (providerFails) throw new Error("credentials=PRIVATE_PROVIDER_FAILURE");
                     return info;
-                },
-            },
-            emulatorProvider: {
-                getInfo: async () => {
-                    checkReads.emulator += 1;
-                    return { signerPubkey: bytesToHex(providerEmulatorKey) };
                 },
             },
         },
@@ -472,7 +465,7 @@ describe("quote and runtime refresh interleaving", () => {
             h.setNow(NOW * 1_000 + 1_000);
             if (failure === "provider") h.failProvider();
             if (failure === "identity")
-                h.setInfo(arkInfo({ signerPubkey: bytesToHex(emulatorKey) }));
+                h.setInfo(arkInfo({ signerPubkey: bytesToHex(strangerKey) }));
             if (failure === "tip") h.setHeight(NaN);
             if (failure === "sync") h.setOnline(false);
             if (failure === "reserve") h.setCoins([]);
@@ -650,7 +643,7 @@ describe("quote and runtime refresh interleaving", () => {
         async (failure) => {
             const h = setup();
             if (failure === "identity")
-                h.setInfo(arkInfo({ signerPubkey: bytesToHex(emulatorKey) }));
+                h.setInfo(arkInfo({ signerPubkey: bytesToHex(strangerKey) }));
             if (failure === "tip") h.setHeight(NaN);
             if (failure === "sync") h.setOnline(false);
             if (failure === "reserve") h.setCoins([]);

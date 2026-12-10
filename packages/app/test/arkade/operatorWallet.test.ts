@@ -28,10 +28,9 @@ import { base64 } from "@scure/base";
 import { bytesToHex } from "@arkade-taxi/protocol";
 import {
     config,
-    emulatorKey,
+    strangerKey,
     intentProof,
     operatorKey,
-    providerEmulatorKey,
     fundingCoin,
     serverKey,
     policy,
@@ -213,9 +212,6 @@ function setup({
                     providerReads++;
                     return info;
                 },
-            },
-            emulatorProvider: {
-                getInfo: async () => ({ signerPubkey: bytesToHex(providerEmulatorKey) }),
             },
         },
         walletFactory: async (cfg: WalletConfig) => {
@@ -832,7 +828,7 @@ describe("persistent operator runtime safety", () => {
     });
     it("closes admission before reading inventory when the wallet payout differs from configuration", async () => {
         const s = setup();
-        s.setAddress(new ArkAddress(serverKey, emulatorKey, "tark").encode());
+        s.setAddress(new ArkAddress(serverKey, strangerKey, "tark").encode());
         const snapshot = await s.runtime.refresh();
         expect(snapshot.blockers).toContain("operator_payout_mismatch");
         expect(s.ioCounts().inventoryReads).toBe(0);
@@ -848,7 +844,7 @@ describe("persistent operator runtime safety", () => {
                 network: "regtest",
                 identityOk: true,
                 serverPubkey: bytesToHex(serverKey),
-                emulatorPubkey: bytesToHex(emulatorKey),
+                version: "test",
             },
             inventory: {
                 usableSats: 20000n,
@@ -875,9 +871,6 @@ describe("persistent operator runtime safety", () => {
         let coin: ExtendedVirtualCoin;
         const providers = {
             arkProvider: { getInfo: async () => info },
-            emulatorProvider: {
-                getInfo: async () => ({ signerPubkey: bytesToHex(providerEmulatorKey) }),
-            },
         };
         const resolved = await resolveRuntimeConfig(config({ addressHrp: "tark" }), providers);
         const create = Wallet.create;
@@ -1207,7 +1200,7 @@ describe("persistent operator runtime safety", () => {
     it("rejects signer rotation and reopens with a new wallet only after revalidation", async () => {
         const s = setup();
         await s.runtime.refresh();
-        s.setInfo(arkInfo({ signerPubkey: bytesToHex(emulatorKey) }));
+        s.setInfo(arkInfo({ signerPubkey: bytesToHex(strangerKey) }));
         await expect(s.runtime.assertAdmission()).rejects.toThrow();
         s.setInfo(arkInfo());
         await s.runtime.refresh();

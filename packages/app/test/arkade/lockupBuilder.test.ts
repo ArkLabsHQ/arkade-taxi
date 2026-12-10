@@ -31,7 +31,6 @@ describe("joint funded graph", () => {
             req.covenantAddress = new DustCovenantScript({
                 params: req.params,
                 serverKey: cfg.serverPubkey,
-                emulatorKey: cfg.emulatorPubkey,
                 vtxoMinAmount: cfg.vtxoMinAmount,
             })
                 .address(cfg.addressHrp, cfg.serverPubkey)
@@ -66,7 +65,6 @@ describe("joint funded graph", () => {
         req.covenantAddress = new DustCovenantScript({
             params: req.params,
             serverKey: cfg.serverPubkey,
-            emulatorKey: cfg.emulatorPubkey,
             vtxoMinAmount: cfg.vtxoMinAmount,
         })
             .address(cfg.addressHrp, cfg.serverPubkey)
@@ -98,7 +96,6 @@ describe("joint funded graph", () => {
         req.covenantAddress = new DustCovenantScript({
             params: req.params,
             serverKey: config().serverPubkey,
-            emulatorKey: config().emulatorPubkey,
             vtxoMinAmount: config().vtxoMinAmount,
         })
             .address("ark", config().serverPubkey)
@@ -276,7 +273,6 @@ describe("joint funded graph", () => {
         const covenant = new DustCovenantScript({
             params: req.params,
             serverKey: config().serverPubkey,
-            emulatorKey: config().emulatorPubkey,
             vtxoMinAmount: config().vtxoMinAmount,
         });
         req.covenantAddress = covenant.address("ark", config().serverPubkey).encode();
@@ -360,7 +356,6 @@ describe("covenant outputs", () => {
         req.covenantAddress = new DustCovenantScript({
             params: req.params,
             serverKey: cfg.serverPubkey,
-            emulatorKey: cfg.emulatorPubkey,
             vtxoMinAmount: cfg.vtxoMinAmount,
         })
             .address(cfg.addressHrp, cfg.serverPubkey)
@@ -379,7 +374,6 @@ describe("covenant outputs", () => {
         req.covenantAddress = new DustCovenantScript({
             params: req.params,
             serverKey: cfg.serverPubkey,
-            emulatorKey: cfg.emulatorPubkey,
             vtxoMinAmount: cfg.vtxoMinAmount,
         })
             .address(cfg.addressHrp, cfg.serverPubkey)
@@ -419,7 +413,6 @@ describe("covenant outputs", () => {
         req.covenantAddress = new DustCovenantScript({
             params: req.params,
             serverKey: oneWallet.serverPubkey,
-            emulatorKey: oneWallet.emulatorPubkey,
             vtxoMinAmount: oneWallet.vtxoMinAmount,
         })
             .address(oneWallet.addressHrp, oneWallet.serverPubkey)
@@ -505,7 +498,6 @@ describe("sender-paid sats fare", () => {
         req.covenantAddress = new DustCovenantScript({
             params: req.params,
             serverKey: cfg.serverPubkey,
-            emulatorKey: cfg.emulatorPubkey,
             vtxoMinAmount: cfg.vtxoMinAmount,
         })
             .address(cfg.addressHrp, cfg.serverPubkey)

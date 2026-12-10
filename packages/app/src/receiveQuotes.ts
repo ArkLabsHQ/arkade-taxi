@@ -186,7 +186,6 @@ function deriveCovenant(config: RuntimeConfig, params: DustCovenantParams): stri
     try {
         return new DustCovenantScript({
             serverKey: config.serverPubkey,
-            emulatorKey: config.emulatorPubkey,
             params,
             vtxoMinAmount: config.vtxoMinAmount,
         })

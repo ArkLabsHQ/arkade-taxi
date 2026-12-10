@@ -199,15 +199,9 @@ const schemas: Record<string, Schema> = {
         serverKey: {
             ...key32,
             description:
-                "Arkade Service key present in every leaf but the emergency exit. Check it against the arkd you already trust.",
-        },
-        emulatorKey: {
-            ...key32,
-            description:
-                "Emulator key the covenant leaves are tweaked from. Check it the same way.",
+                "Arkade operator key. Every leaf but the emergency exit names it, tweaked by that leaf's Arkade Script. Check it against the arkd you already trust.",
         },
         arkdUrl: str,
-        emulatorUrl: str,
         dust: decimal,
         vtxoMinAmount: decimal,
         assetRules: { type: "array", items: ref("AssetRule") },
@@ -423,7 +417,7 @@ const schemas: Record<string, Schema> = {
                     ...text,
                     maxLength: 4000000,
                     description:
-                        "base64 PSBT. Each non-Taxi input is signed by every key its spend leaf names but the server's and a gated input's tweaked emulator key; the Taxi's are unsigned.",
+                        "base64 PSBT. Each non-Taxi input is signed by every key its spend leaf names but the operator's plain key and a gated input's script-tweaked operator key; the Taxi's are unsigned.",
                 },
                 checkpoints: {
                     type: "array",
@@ -472,7 +466,7 @@ const schemas: Record<string, Schema> = {
     },
     ExtraPacket: {
         description:
-            "Extension packet the transaction must carry after the asset groups, e.g. an offer's packet when funding it. Types 0 and 1 are reserved for the asset and emulator packets. A sponsored quote echoes it in `params`; a lockup carries it in the graph the sender rebuilds.",
+            "Extension packet the transaction must carry after the asset groups, e.g. an offer's packet when funding it. Types 0 and 1 are reserved for the asset packet and the Arkade Script packet. A sponsored quote echoes it in `params`; a lockup carries it in the graph the sender rebuilds.",
         ...object({
             type: { type: "integer", minimum: 2, maximum: 255 },
             payload: { ...hex, maxLength: 2048 },
@@ -660,7 +654,7 @@ const schemas: Record<string, Schema> = {
                         network: nullable(str),
                         identityOk: bool,
                         serverPubkey: str,
-                        emulatorPubkey: str,
+                        version: nullable(str),
                     }),
                     inventory: object({
                         usableSats: decimal,
@@ -678,12 +672,10 @@ const schemas: Record<string, Schema> = {
 // Real responses captured from the route test harness.
 const examples = {
     info: {
-        protocolVersion: 1,
+        protocolVersion: 2,
         operatorKey: "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
         serverKey: "462779ad4aad39514614751a71085f2f10e1c7a593e4e030efb5b8721ce55b0b",
-        emulatorKey: "62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7",
         arkdUrl: "https://arkd.example",
-        emulatorUrl: "https://emulator.example",
         dust: "330",
         vtxoMinAmount: "10",
         assetRules: [
@@ -1017,7 +1009,7 @@ const examples = {
                 network: "regtest",
                 identityOk: true,
                 serverPubkey: "462779ad4aad39514614751a71085f2f10e1c7a593e4e030efb5b8721ce55b0b",
-                emulatorPubkey: "62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7",
+                version: "v0.9.27",
             },
             blockers: [],
             inventory: {

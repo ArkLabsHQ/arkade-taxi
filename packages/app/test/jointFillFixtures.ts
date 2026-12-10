@@ -147,7 +147,6 @@ export function insertReceiveQuote(opts: {
     };
     const covenant = new DustCovenantScript({
         serverKey: cfg.serverPubkey,
-        emulatorKey: cfg.emulatorPubkey,
         vtxoMinAmount: cfg.vtxoMinAmount,
         params,
     });

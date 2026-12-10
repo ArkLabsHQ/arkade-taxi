@@ -35,7 +35,6 @@ import {
     sealFillGraph,
     signFillForTaxi,
     submitFillGraph,
-    type GraphSubmitter,
     type JointGraph,
     type JointSignerBinding,
     type PreparedJointSubmission,
@@ -72,7 +71,6 @@ export interface FillGraphArgs {
     dust: bigint;
     vtxoMinAmount: bigint;
     serverKey: Uint8Array;
-    emulatorKey: Uint8Array;
     clock: { height: number; timestamp: Date };
 }
 
@@ -237,7 +235,6 @@ export function assertFillGraph(args: FillGraphArgs): void {
     const covenant = outputs.find((output) => output.vout === args.covenantOutputIndex);
     const covenantScript = new DustCovenantScript({
         serverKey: args.serverKey,
-        emulatorKey: args.emulatorKey,
         vtxoMinAmount: args.vtxoMinAmount,
         params: quote.params,
     }).pkScript;
@@ -437,7 +434,7 @@ export function assertFillGraph(args: FillGraphArgs): void {
     try {
         cosigners = fillCosignerKeys({
             expected: sealFillGraph({ ...graph, taxiInputIndexes: args.taxiInputIndexes }),
-            emulatorXOnly: hex.encode(args.emulatorKey),
+            serverXOnly: hex.encode(args.serverKey),
         });
     } catch (cause) {
         throw new ServiceError(
@@ -456,7 +453,7 @@ export function assertFillGraph(args: FillGraphArgs): void {
             coin: observed.get(point(input))!,
             serverKey: args.serverKey,
             serverUnroll: args.serverUnroll,
-            emulatorCosigner: cosigners.get(index),
+            gateKey: cosigners.get(index),
         });
     }
 }
@@ -490,7 +487,6 @@ export interface FillDeps {
     nowMs: () => number;
     randomId: () => string;
     taxiIdentity: () => Identity;
-    emulator: GraphSubmitter;
     arkProvider: Pick<ArkProvider, "submitTx" | "finalizeTx">;
     providerLimits: () => Promise<{ vtxoMaxAmount: bigint }>;
     getServerUnroll: () => CSVMultisigTapscript.Type;
@@ -693,7 +689,6 @@ async function createFill(deps: FillDeps, req: FillRequestBody): Promise<FillSta
         dust: config.dust,
         vtxoMinAmount: config.vtxoMinAmount,
         serverKey: config.serverPubkey,
-        emulatorKey: config.emulatorPubkey,
         clock: {
             height: Number(safety.chainHeight),
             timestamp: new Date(Number(safety.chainTime) * 1000),
@@ -954,10 +949,7 @@ async function signAndSubmit(
             409,
             `fill ${row.id} lease lost before submission (not submitted)`,
         );
-    const emulatorXOnly = hex.encode(config.emulatorPubkey).toLowerCase();
     const serverXOnly = hex.encode(config.serverPubkey).toLowerCase();
-    // Emulator when any input is provider-gated, arkd when none is (OD-5).
-    const gated = fillCosignerKeys({ expected: sealed, emulatorXOnly });
     // Nothing is awaited between this read and the first provider call, and
     // refusing here records no invocation: the fill is known not to be submitted.
     const atSubmit = deps.now();
@@ -978,14 +970,12 @@ async function signAndSubmit(
             409,
             `fill ${row.id} lease lost before submission (not submitted)`,
         );
-    const provider: GraphSubmitter =
-        gated.size > 0 ? deps.emulator : createOperatorSubmitter(deps.arkProvider);
     try {
         const submitted = await submitFillGraph({
             expected: sealed,
             prepared: prepared!,
-            provider,
-            pins: { emulatorXOnly, serverXOnly },
+            provider: createOperatorSubmitter(deps.arkProvider),
+            pins: { serverXOnly },
             ownerKeys,
         });
         // Recorded before answering, so a status read or a reconciler can

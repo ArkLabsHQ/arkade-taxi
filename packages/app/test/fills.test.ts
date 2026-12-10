@@ -26,7 +26,7 @@ import { openDatabase, ReceiveQuoteRepository, type ReceiveQuote } from "@arkade
 import { assertFillGraph, type FillGraphArgs } from "../src/fills";
 import { assertForeignInput } from "../src/arkade/fillForeignInputs";
 import type { ServiceError } from "../src/errors";
-import { emulatorKey, runtimeSafety, serverUnroll } from "./fixtures";
+import { strangerKey, runtimeSafety, serverUnroll } from "./fixtures";
 import { WANTED_ASSET } from "./jointFillFixtures";
 import { asIndexed } from "./graphFixtures";
 import { receiverPaidFill } from "./realFillFixtures";
@@ -224,7 +224,6 @@ beforeAll(async () => {
                 dust: fill.cfg.dust,
                 vtxoMinAmount: fill.cfg.vtxoMinAmount,
                 serverKey: fill.cfg.serverPubkey,
-                emulatorKey: fill.cfg.emulatorPubkey,
                 clock: {
                     height: Number(safety.chainHeight),
                     timestamp: new Date(Number(safety.chainTime) * 1000),
@@ -561,7 +560,6 @@ describe("assertFillGraph against the graph today's builder emits", () => {
         expect(fixture.foreignIndex).toBeGreaterThanOrEqual(0);
         const covenant = new DustCovenantScript({
             serverKey: fixture.args.serverKey,
-            emulatorKey: fixture.args.emulatorKey,
             vtxoMinAmount: fixture.args.vtxoMinAmount,
             params: fixture.quote.params,
         });
@@ -667,7 +665,6 @@ describe("assertFillGraph against the graph today's builder emits", () => {
         };
         const covenant = new DustCovenantScript({
             serverKey: fixture.args.serverKey,
-            emulatorKey: fixture.args.emulatorKey,
             vtxoMinAmount: fixture.args.vtxoMinAmount,
             params: quote.params,
         });
@@ -818,7 +815,7 @@ const SERVER = keyOf(4);
 const [takerKey, gateKey, userKey, serverXOnly] = await Promise.all(
     [TAKER, GATE, keyOf(42), SERVER].map((key) => key.xOnlyPublicKey()),
 );
-const FULFILL = MultisigTapscript.encode({ pubkeys: [takerKey, serverXOnly, gateKey] }).script;
+const FULFILL = MultisigTapscript.encode({ pubkeys: [takerKey, gateKey] }).script;
 const CANCEL = MultisigTapscript.encode({ pubkeys: [userKey, serverXOnly] }).script;
 
 /** A deposit spent through `leaf`, posted with its checkpoint and Ark edge. */
@@ -847,7 +844,7 @@ const depositSpend = (leaf: Uint8Array, source: VtxoScript = new VtxoScript([lea
         tapLeafScript: [next.findLeaf(hex.encode(leaf))],
     });
     arkTx.addOutput({ amount: 1000n, script: source.pkScript });
-    const emulatorCosigner = hex.encode(gateKey);
+    const gate = hex.encode(gateKey);
     return {
         arkTx,
         checkpoint,
@@ -855,7 +852,7 @@ const depositSpend = (leaf: Uint8Array, source: VtxoScript = new VtxoScript([lea
         coin,
         serverKey: serverXOnly,
         serverUnroll,
-        emulatorCosigner,
+        gateKey: gate,
     };
 };
 
@@ -926,19 +923,28 @@ describe("a gated input whose spend leaf also names the caller", () => {
     });
 
     it.each(["arkTx", "checkpoint"] as const)(
-        "refuses an emulator or server signature pre-attached to the %s",
+        "refuses a gate or server signature pre-attached to the %s",
         async (side) => {
+            const withServer = MultisigTapscript.encode({
+                pubkeys: [takerKey, serverXOnly, gateKey],
+            }).script;
             for (const cosigner of [GATE, SERVER]) {
-                const spend = await takerSigned();
+                const spend = await takerSigned(withServer);
                 spend[side] = await cosigner.sign(spend[side], [0]);
                 expect(refusal(spend)).toMatch(/unexpected key/);
             }
         },
     );
 
+    it("accepts the plain server key beside the gate, and never as the caller", async () => {
+        const leaf = MultisigTapscript.encode({ pubkeys: [takerKey, serverXOnly, gateKey] }).script;
+        const spend = await takerSigned(leaf);
+        expect(() => assertForeignInput(spend)).not.toThrow();
+    });
+
     it.each([
-        ["lacks the emulator key", [takerKey, serverXOnly]],
-        ["lacks the server key", [takerKey, gateKey]],
+        ["lacks the gate key", [takerKey, serverXOnly]],
+        ["names the gate twice", [takerKey, gateKey, gateKey]],
         ["repeats a key", [takerKey, takerKey, serverXOnly, gateKey]],
     ])("refuses a gated leaf that %s, even taker-signed", async (_, pubkeys) => {
         const spend = await takerSigned(MultisigTapscript.encode({ pubkeys }).script);
@@ -954,7 +960,7 @@ describe("a gated input whose spend leaf also names the caller", () => {
         expect(refusal(posted)).toMatch(/provider-only input arrives signed/);
     });
 
-    it("admits the deposit ts-sdk c8dd9368's asset-swap-directed compiles, taker-signed", async () => {
+    it("refuses ts-sdk c8dd9368's three-key asset-swap-directed: its gate is not arkd's key tweaked", async () => {
         const artifact = JSON.parse(
             readFileSync(resolve(import.meta.dirname, "fixtures/asset-swap-directed.json"), "utf8"),
         );
@@ -969,17 +975,22 @@ describe("a gated input whose spend leaf also names the caller", () => {
                 taker: takerKey,
                 server: serverXOnly,
             },
-            { serverKey: serverXOnly, emulatorKey },
+            { serverKey: serverXOnly, emulatorKey: strangerKey },
         );
         const fulfill = deposit.functionByName("fulfill")!;
-        const tweaked = arkade.computeArkadeScriptPublicKey(emulatorKey, fulfill.arkadeScript!);
+        const tweaked = arkade.computeArkadeScriptPublicKey(strangerKey, fulfill.arkadeScript!);
         expect(MultisigTapscript.decode(fulfill.leafScript).params.pubkeys.map(hex.encode)).toEqual(
             [takerKey, serverXOnly, tweaked].map(hex.encode),
         );
         const spend = depositSpend(fulfill.leafScript, deposit);
         const arkTx = await TAKER.sign(spend.arkTx, [0]);
         const checkpoint = await TAKER.sign(spend.checkpoint, [0]);
-        const posted = { ...spend, arkTx, checkpoint, emulatorCosigner: hex.encode(tweaked) };
-        expect(() => assertForeignInput(posted)).not.toThrow();
+        const gate = arkade.computeArkadeScriptPublicKey(serverXOnly, fulfill.arkadeScript!);
+        expect(() =>
+            assertForeignInput({ ...spend, arkTx, checkpoint, gateKey: hex.encode(tweaked) }),
+        ).not.toThrow();
+        expect(refusal({ ...spend, arkTx, checkpoint, gateKey: hex.encode(gate) })).toMatch(
+            /gated leaf/,
+        );
     });
 });

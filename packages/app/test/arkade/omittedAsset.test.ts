@@ -55,7 +55,6 @@ it.each([false, true])(
         req.covenantAddress = new DustCovenantScript({
             params: req.params,
             serverKey: config().serverPubkey,
-            emulatorKey: config().emulatorPubkey,
             vtxoMinAmount: config().vtxoMinAmount,
         })
             .address("ark", config().serverPubkey)
@@ -170,13 +169,17 @@ it.each([false, true])(
             assertRecoveryStartupInvariants([locked], config());
             const runner = createRecoveryRunner({
                 advances,
-                indexer: { getVirtualTxs: async () => ({ txs: [] }) },
+                indexer: {
+                    getVirtualTxs: async () => ({ txs: [] }),
+                    getVtxos: async () => ({ vtxos: [] }),
+                },
                 config: config(),
                 workerId: "restarted",
                 now: () => NOW + 3,
                 leaseSeconds: 30,
                 backoffSeconds: 1,
-                emulator: {
+                ark: {
+                    finalizeTx: async () => {},
                     submitTx: async (arkTx, checkpoints) => {
                         const tx = Transaction.fromPSBT(base64.decode(arkTx));
                         const group = Extension.fromTx(tx).getAssetPacket()!.groups[0]!;
@@ -185,11 +188,11 @@ it.each([false, true])(
                         );
                         const script = Extension.fromTx(tx).getEmulatorPacket()!.entries[0]!.script;
                         const number = (bytes: Uint8Array) => BigInt(`0x${hex.encode(bytes)}`);
-                        const secret = number(new Uint8Array(32).fill(5));
+                        const secret = number(new Uint8Array(32).fill(4));
                         const n = secp256k1.Point.CURVE().n;
                         const normalized =
                             secp256k1.Point.BASE.multiply(secret).y & 1n ? n - secret : secret;
-                        const emulator = SingleKey.fromPrivateKey(
+                        const operator = SingleKey.fromPrivateKey(
                             hex.decode(
                                 ((normalized + number(arkade.arkadeScriptHash(script))) % n)
                                     .toString(16)
@@ -199,16 +202,15 @@ it.each([false, true])(
                         const sign = async (encoded: string) =>
                             base64.encode(
                                 (
-                                    await emulator.sign(
-                                        Transaction.fromPSBT(
-                                            base64.decode(await signServer(encoded)),
-                                        ),
+                                    await operator.sign(
+                                        Transaction.fromPSBT(base64.decode(encoded)),
                                         [0],
                                     )
                                 ).toPSBT(),
                             );
                         return {
-                            signedArkTx: await sign(arkTx),
+                            arkTxid: tx.id,
+                            finalArkTx: await sign(arkTx),
                             signedCheckpointTxs: await Promise.all(checkpoints.map(sign)),
                         };
                     },

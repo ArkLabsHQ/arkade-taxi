@@ -28,7 +28,6 @@ import {
     fundingCoin,
     intentProof,
     operatorTree,
-    providerEmulatorKey,
     receiverKey,
     runtimeSafety,
     senderKey,
@@ -133,9 +132,6 @@ function setup(
         assertRecovery: async () => {},
         providers: {
             arkProvider: wallet.arkProvider,
-            emulatorProvider: {
-                getInfo: async () => ({ signerPubkey: bytesToHex(providerEmulatorKey) }),
-            },
             indexerProvider: { getVtxos: async () => ({ vtxos: coins }) },
         },
         storage: {

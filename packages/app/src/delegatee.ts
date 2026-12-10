@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import { arkade } from "@arkade-os/sdk";
 import { bytesToHex } from "@arkade-taxi/protocol";
-import { DUST_COVENANT_ARTIFACT, DustCovenantScript } from "@arkade-taxi/covenant";
+import {
+    DUST_COVENANT_ARTIFACT,
+    DustCovenantScript,
+    dustCovenantArgs,
+} from "@arkade-taxi/covenant";
 import { covenantParamsOf, renewable, type Advance } from "@arkade-taxi/core";
 import { canonicalJson } from "./arkade/psbt";
 import type { RuntimeConfig } from "./config";
@@ -59,26 +63,27 @@ export class TemplateMismatchError extends DelegateeError {
     }
 }
 
-/** One template for every covenant. The full artifact cannot be delegated: a claim mode
- * swaps one claim leaf out of the tree, and the Executor refuses a declared leaf the
- * given tree lacks. The renew leaf names no constructor field, so it alone is declared. */
+const snake = (name: string): string => name.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+
+/** One template for every covenant: the whole artifact, each constructor input a variable, so
+ * the Executor builds the covenant's own tree and knows every script a renewal must reveal. */
 export function renewalTemplate(): string {
-    const { contractName, functions } = DUST_COVENANT_ARTIFACT;
+    const { contractName, constructorInputs, functions } = DUST_COVENANT_ARTIFACT;
     return JSON.stringify({
         format: "template/v1",
         type: "proof",
-        variables: { renewal_window: "int", tree: "bytes" },
+        variables: {
+            renewal_window: "int",
+            ...Object.fromEntries(constructorInputs.map(({ name, type }) => [snake(name), type])),
+        },
         inputs: [
             {
                 name: "covenant",
                 contract: {
-                    definition: {
-                        contractName,
-                        constructorInputs: [],
-                        structs: [],
-                        functions: functions.filter((f) => f.name === "renew"),
-                    },
-                    taptree: "<tree>",
+                    definition: { contractName, constructorInputs, structs: [], functions },
+                    arguments: Object.fromEntries(
+                        constructorInputs.map(({ name }) => [name, `<${snake(name)}>`]),
+                    ),
                 },
                 spend: { function: "renew", leaf: "renew" },
             },
@@ -92,7 +97,6 @@ export function renewalTemplate(): string {
                 assets: [{ from: "covenant" }],
             },
         ],
-        packets: { unmatched: "drop" },
         delegation: { schedule: { covenant: { before_expiry_seconds: "<renewal_window>" } } },
     });
 }
@@ -103,14 +107,28 @@ export const renewalTemplateId = (): string =>
         .update(canonicalJson(JSON.parse(renewalTemplate())))
         .digest("hex");
 
-/** Lower-case hex, an int as a minimal script number. */
+const variable = (type: string, value: unknown): string => {
+    if (type === "int") return bytesToHex(arkade.BigNum.encode(value as bigint));
+    if (type === "pubkey") return `02${bytesToHex(value as Uint8Array)}`;
+    return bytesToHex(value as Uint8Array);
+};
+
+/** Lower-case hex: an int as a minimal script number, a pubkey as 33 bytes with an even y. */
 export const renewalVariables = (
     covenant: DustCovenantScript,
     renewalBeforeExpirySeconds: bigint,
-): Record<string, string> => ({
-    renewal_window: bytesToHex(arkade.BigNum.encode(renewalBeforeExpirySeconds)),
-    tree: bytesToHex(covenant.encode()),
-});
+): Record<string, string> => {
+    const args = dustCovenantArgs(covenant.options.params);
+    return {
+        renewal_window: variable("int", renewalBeforeExpirySeconds),
+        ...Object.fromEntries(
+            DUST_COVENANT_ARTIFACT.constructorInputs.map(({ name, type }) => [
+                snake(name),
+                variable(type, args[name]),
+            ]),
+        ),
+    };
+};
 
 /** protojson writes an int64 as a decimal string; 0 means "never" in this API. */
 const int64 = (value: unknown): number | undefined => {
@@ -245,11 +263,7 @@ export function delegationRenewal(deps: {
     registration: DelegateeRegistration;
     config: Pick<
         RuntimeConfig,
-        | "serverPubkey"
-        | "emulatorPubkey"
-        | "vtxoMinAmount"
-        | "renewalBeforeExpirySeconds"
-        | "recoveryBroadcastSeconds"
+        "serverPubkey" | "vtxoMinAmount" | "renewalBeforeExpirySeconds" | "recoveryBroadcastSeconds"
     >;
     now(): number;
 }): (advance: Advance) => Promise<void> | undefined {
@@ -261,7 +275,6 @@ export function delegationRenewal(deps: {
         return (async () => {
             const covenant = new DustCovenantScript({
                 serverKey: deps.config.serverPubkey,
-                emulatorKey: deps.config.emulatorPubkey,
                 vtxoMinAmount: deps.config.vtxoMinAmount,
                 params: covenantParamsOf(advance),
             });

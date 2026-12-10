@@ -48,7 +48,6 @@ import { createSpendWatcher } from "../src/watcher";
 import {
     advance,
     config,
-    emulatorKey,
     EXPIRY_HEIGHT,
     fundingCoin,
     MemoryAdvances,
@@ -850,9 +849,7 @@ describe("GET /v1/info", () => {
             protocolVersion: PROTOCOL_VERSION,
             operatorKey: bytesToHex(operatorKey),
             serverKey: bytesToHex(serverKey),
-            emulatorKey: bytesToHex(emulatorKey),
             arkdUrl: "https://arkd.example",
-            emulatorUrl: "https://emulator.example",
             dust: "330",
             vtxoMinAmount: "10",
             assetRules: [
@@ -875,15 +872,14 @@ describe("GET /v1/info", () => {
             config: {
                 ...config(),
                 publicArkdUrl: "http://localhost:7070",
-                publicEmulatorUrl: "http://localhost:7073",
             },
         });
         const advertised = await (await publicEndpoints.request("/v1/info")).json();
         expect(advertised).toEqual({
             ...body,
             arkdUrl: "http://localhost:7070",
-            emulatorUrl: "http://localhost:7073",
         });
+        expect(Object.keys(body).filter((key) => /emulator/i.test(key))).toEqual([]);
     });
 
     it("advertises no rules when the operator has stated none", async () => {
@@ -1053,7 +1049,6 @@ describe("financial request body limits", () => {
         async (mode) => {
             const dependency = deps();
             const indexer = vi.spyOn(dependency.fill.senderInventory, "getVtxos");
-            const emulator = vi.spyOn(dependency.fill.emulator, "submitTx");
             const provider = vi.spyOn(dependency.fill.arkProvider, "submitTx");
             const json = vi.spyOn(JSON, "parse");
             const cancelled = vi.fn();
@@ -1083,7 +1078,6 @@ describe("financial request body limits", () => {
                 expect(res.status).toBe(413);
                 expect(json).not.toHaveBeenCalled();
                 expect(indexer).not.toHaveBeenCalled();
-                expect(emulator).not.toHaveBeenCalled();
                 expect(provider).not.toHaveBeenCalled();
                 expect(reads).toBe(2);
                 expect(cancelled).toHaveBeenCalledOnce();
@@ -1820,11 +1814,11 @@ describe("GET /ready", () => {
     });
 
     it("stays 200 but surfaces the last recovery failure", async () => {
-        sweeperStatus = { ...okSweeper(), failedTotal: 2, lastError: "emulator unreachable" };
+        sweeperStatus = { ...okSweeper(), failedTotal: 2, lastError: "arkd unreachable" };
         const res = await app().request("/health");
         expect(res.status).toBe(200);
         expect(await res.json()).toMatchObject({
-            sweeper: { lastError: "emulator unreachable", failedTotal: 2 },
+            sweeper: { lastError: "arkd unreachable", failedTotal: 2 },
         });
     });
 
@@ -1847,7 +1841,7 @@ describe("GET /ready", () => {
                         network: `seed phrase=${secret}`,
                         identityOk: true,
                         serverPubkey: "aa".repeat(32),
-                        emulatorPubkey: "bb".repeat(32),
+                        version: "v0.9.27",
                     },
                 }),
             },

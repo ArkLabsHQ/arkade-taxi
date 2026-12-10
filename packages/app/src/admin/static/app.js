@@ -52,11 +52,9 @@ const BLOCKER_GROUPS = [
     ["The Arkade server's key changed since the Taxi started.", "server_identity_mismatch"],
     ["The Arkade server reports a network the Taxi does not know.", "network_unknown"],
     ["The Arkade server's network changed since the Taxi started.", "network_mismatch"],
-    ["The Taxi knows no emulator key for this network.", "emulator_key_unavailable"],
-    ["The Taxi cannot reach the emulator.", "emulator_unavailable"],
     [
-        "The emulator's key does not match the one this network expects.",
-        "emulator_identity_mismatch",
+        "The Arkade server is older than 0.9.27, whose signer runs the covenants' Arkade Script.",
+        "server_version_unsupported",
     ],
     ["The Arkade server's dust amount changed since the Taxi started.", "dust_mismatch"],
     [
@@ -233,8 +231,13 @@ const BLOCKER_GROUPS = [
         "recovery_quarantined recovery_artifact_invalid",
     ],
     [
-        "The emulator did not confirm a recovery; the Taxi retries it.",
+        "The Arkade server did not confirm a recovery; the Taxi retries it.",
         "recovery_submission_ambiguous",
+    ],
+    [
+        "The Arkade server accepted a recovery but its answer was lost, so the Taxi cannot finalize it; it retries in case the server drops it." +
+            ATTENTION,
+        "recovery_response_lost",
     ],
     [
         "The Taxi cannot fetch the transaction that created a renewed payment's coin from the indexer at TAXI_ARKD_URL, so it cannot build that payment's recovery; it retries every sweep.",
@@ -1126,7 +1129,8 @@ function renderAdvances(rows) {
         const retry =
             a.state === "locking"
                 ? "retry-submission"
-                : a.state === "recovering" && a.recoveryPhase === "prepared"
+                : a.state === "recovering" &&
+                    (a.recoveryPhase === "prepared" || a.recoveryPhase === "responded")
                   ? "retry-recovery"
                   : null;
         if (retry) {
@@ -1682,11 +1686,8 @@ const CONFIG_MEANINGS = {
     dbPath: "The SQLite file holding the ledger; it must survive restarts.",
     arkdUrl: "The Arkade server the Taxi works with.",
     indexerUrl: "Where the Taxi reads coins: the same Arkade server's indexer.",
-    emulatorUrl: "The emulator that co-signs every claim, refund and recovery.",
     publicArkdUrl:
         "The Arkade endpoint clients connect to; defaults to the Taxi's internal endpoint.",
-    publicEmulatorUrl:
-        "The emulator endpoint clients connect to; defaults to the Taxi's internal endpoint.",
     operatorMinReserveSats: "Sats the Taxi always keeps; it lends only what is above them.",
     minExpiryHeadroomBlocks:
         "The Taxi lends only coins with at least this many blocks left before they expire.",
@@ -1718,13 +1719,15 @@ const CONFIG_MEANINGS = {
         "The Executor that renews covenants before they expire. Unset, the Taxi renews them itself.",
     renewalBeforeExpirySeconds:
         "How long, in seconds, before a coin expires it is renewed. Without an Executor, at most half the coin's own life.",
+    executorReserveSeconds:
+        "The Executor's EXECUTOR_RESERVE, in seconds: it renews this long before a coin expires. The Taxi neither renews nor alarms until a third of it has passed.",
     logLevel: "How much the Taxi writes to its logs.",
     operatorKey: "Where repayments and fares are paid: the Taxi wallet's output key.",
     operatorSignerKey: "The public key of TAXI_OPERATOR_PRIVKEY, which signs the Taxi's own coins.",
     networkName: "The network the Arkade server reports.",
     esploraUrl: "The configured chain explorer, or the Arkade SDK default for this network.",
-    serverPubkey: "The Arkade server's signing key, pinned at startup.",
-    emulatorPubkey: "The emulator key the Arkade SDK pins for this network.",
+    serverPubkey:
+        "The Arkade server's signing key, pinned at startup. Every covenant leaf is tweaked from it.",
     dust: "The network dust: the most one payment can borrow.",
     vtxoMinAmount: "The smallest coin the Arkade server accepts, and the least a payment borrows.",
     addressHrp: "The prefix of Arkade addresses on this network.",

@@ -39,7 +39,6 @@ function persisted(
         request.covenantAddress = new DustCovenantScript({
             params: request.params,
             serverKey,
-            emulatorKey: cfg.emulatorPubkey,
             vtxoMinAmount: cfg.vtxoMinAmount,
         })
             .address("ark", serverKey)

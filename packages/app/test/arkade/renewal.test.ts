@@ -1,17 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
-import { Transaction, networks, type Proof } from "@arkade-os/sdk";
-import { DustCovenantScript } from "@arkade-taxi/covenant";
-import { covenantParamsOf } from "@arkade-taxi/core";
+import { arkade, networks, type IndexerProvider } from "@arkade-os/sdk";
+import { DustCovenantScript, dustCovenantArgs, dustCovenantProgram } from "@arkade-taxi/covenant";
+import { covenantParamsOf, renewalWindows } from "@arkade-taxi/core";
 import { bytesToHex } from "@arkade-taxi/protocol";
-import { covenantKeeper, renewCovenant, type RenewalProviders } from "../../src/arkade/renewal";
+import { covenantKeeper, renewCovenant } from "../../src/arkade/renewal";
 import { advance, config, fundingCoin, NOW } from "../fixtures";
+import { arkInfo } from "./fixtures";
 
 const outpoint = { txid: "cc".repeat(32), vout: 0 };
-// A claim-mode tree: the SDK's helper refuses it, since the artifact derives another script.
 const covenantAdvance = advance({ outpoint, claimMode: "recycle" });
 const covenant = new DustCovenantScript({
     serverKey: config().serverPubkey,
-    emulatorKey: config().emulatorPubkey,
     vtxoMinAmount: config().vtxoMinAmount,
     params: covenantParamsOf(covenantAdvance),
 });
@@ -23,31 +22,56 @@ const observed = (createdAgo: bigint, life: bigint) => ({
     expiry: { kind: "time" as const, value: BigInt(NOW) - createdAgo + life },
 });
 const expiringIn = (seconds: bigint) => observed(2_592_000n, 2_592_000n + seconds);
+const BATCH = [
+    "registerIntent",
+    "deleteIntent",
+    "getEventStream",
+    "confirmRegistration",
+    "submitTreeNonces",
+    "submitTreeSignatures",
+    "submitSignedForfeitTxs",
+];
+const connect = (intentFee: Record<string, string> = {}) =>
+    arkade.Arkade.connect({
+        arkade: {
+            getInfo: async () => arkInfo({ fees: { intentFee, txFeeRate: "0" } }),
+            ...Object.fromEntries(BATCH.map((method) => [method, vi.fn()])),
+        },
+        indexer: { getVtxos: vi.fn(), getVirtualTxs: vi.fn() },
+        network: networks.regtest,
+    });
 
-const keeper = (coin: object, intentFee: Record<string, string> = {}) => {
-    const providers = {
-        arkProvider: { getInfo: vi.fn(async () => ({ fees: { intentFee } })) },
-        emulator: { submitIntent: vi.fn() },
-        indexer: { getVtxos: vi.fn(async () => ({ vtxos: [coin] })) },
-        network: {},
-    };
+const keeper = (coin: object, executor?: { reserveSeconds: bigint }) => {
+    const client = vi.fn(() => connect());
+    const indexer = {
+        getVtxos: vi.fn(async () => ({ vtxos: [coin] })),
+    } as unknown as Pick<IndexerProvider, "getVtxos"> & { getVtxos: ReturnType<typeof vi.fn> };
     const renew = covenantKeeper({
-        providers: providers as unknown as RenewalProviders,
+        client,
+        indexer,
         config: config(),
+        windows: renewalWindows(
+            {
+                dueSeconds: config().renewalBeforeExpirySeconds,
+                warningSeconds: config().recoveryBroadcastSeconds,
+                criticalSeconds: config().recoveryCriticalSeconds,
+            },
+            executor,
+        ),
         now: () => NOW,
         signal: new AbortController().signal,
         onRenewed: vi.fn(),
     });
-    return { providers, renew };
+    return { client, indexer, renew };
 };
 
 describe("covenant keeper", () => {
     it("waits until the coin's expiry is inside the renewal window", () => {
-        const { providers, renew } = keeper(fundingCoin({ ...outpoint, script }));
+        const { indexer, renew } = keeper(fundingCoin({ ...outpoint, script }));
         const window = config().renewalBeforeExpirySeconds;
         expect(renew(covenantAdvance, expiringIn(window + 1n))).toBeUndefined();
         expect(renew(covenantAdvance, undefined)).toBeUndefined();
-        expect(providers.indexer.getVtxos).not.toHaveBeenCalled();
+        expect(indexer.getVtxos).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -56,73 +80,61 @@ describe("covenant keeper", () => {
         ["a coin of unknown age", { swept: false, expiry: expiringIn(3_600n).expiry }],
         ["a coin of unknown expiry", { swept: false, createdAt: BigInt(NOW) }],
     ])("does not renew %s under the 3-day default window", (_, seen) => {
-        const { providers, renew } = keeper(fundingCoin({ ...outpoint, script }));
+        const { indexer, renew } = keeper(fundingCoin({ ...outpoint, script }));
         expect(config().renewalBeforeExpirySeconds).toBe(259_200n);
         expect(renew(covenantAdvance, seen)).toBeUndefined();
-        expect(providers.indexer.getVtxos).not.toHaveBeenCalled();
+        expect(indexer.getVtxos).not.toHaveBeenCalled();
     });
 
     it("renews a coin once it is inside half its own life", async () => {
-        const { providers, renew } = keeper(fundingCoin({ ...outpoint, script, value: 330 }));
+        const { client, indexer, renew } = keeper(fundingCoin({ ...outpoint, script, value: 330 }));
         // Due, so it renews, here up to the prevout lookup this fixture leaves unanswered.
         await expect(renew(covenantAdvance, observed(TREE / 2n, TREE))).rejects.toThrow();
-        expect(providers.indexer.getVtxos).toHaveBeenCalledOnce();
+        expect(indexer.getVtxos).toHaveBeenCalledOnce();
+        expect(client).toHaveBeenCalledOnce();
     });
 
     it("leaves a coin a batch already consumed to the watcher", async () => {
-        const { providers, renew } = keeper(fundingCoin({ ...outpoint, script, isSpent: true }));
+        const { client, renew } = keeper(fundingCoin({ ...outpoint, script, isSpent: true }));
         await expect(renew(covenantAdvance, expiringIn(3_600n))).resolves.toBeUndefined();
-        expect(providers.arkProvider.getInfo).not.toHaveBeenCalled();
+        expect(client).not.toHaveBeenCalled();
     });
 
-    it("refuses a claim-mode coin's renewal when the server charges an intent fee", async () => {
-        const { providers, renew } = keeper(fundingCoin({ ...outpoint, script, value: 330 }), {
-            offchainInput: "1.0",
+    it("leaves the renewal to the Executor until a third of its reserve has passed", async () => {
+        const { indexer, renew } = keeper(fundingCoin({ ...outpoint, script, isSpent: true }), {
+            reserveSeconds: 900n,
         });
-        await expect(renew(covenantAdvance, expiringIn(3_600n))).rejects.toThrow(/charges 1 sats/);
-        expect(providers.emulator.submitIntent).not.toHaveBeenCalled();
+        for (const remaining of [3_600n, 900n, 601n])
+            expect(renew(covenantAdvance, expiringIn(remaining))).toBeUndefined();
+        expect(indexer.getVtxos).not.toHaveBeenCalled();
+        await expect(renew(covenantAdvance, expiringIn(600n))).resolves.toBeUndefined();
+        expect(indexer.getVtxos).toHaveBeenCalledOnce();
+    });
+});
+
+describe("renewCovenant", () => {
+    const coin = fundingCoin({ ...outpoint, script, value: 330 });
+
+    it("renews the covenant's own tree: the SDK derives every claim mode's address", async () => {
+        const client = await connect();
+        for (const claimMode of [undefined, "recycle", "purchase"] as const) {
+            const params = { ...covenantParamsOf(covenantAdvance), claimMode };
+            const own = new DustCovenantScript({ ...covenant.options, params });
+            expect(
+                client.contract(dustCovenantProgram(), dustCovenantArgs(params)).pkScript,
+            ).toEqual(own.pkScript);
+        }
     });
 
-    it("registers with the register proof alone, the only message renew() admits", async () => {
-        const funding = new Transaction();
-        funding.addInput({ txid: "00".repeat(32), index: 0 });
-        funding.addOutput({ script: covenant.pkScript, amount: 330n });
-        const coin = {
-            ...fundingCoin({ txid: funding.id, vout: 0, script, value: 330 }),
-            prevTx: funding.toBytes(),
-        };
-        const stop = new AbortController();
-        const submitIntent = vi.fn(async (intent: { proof: string; message: Proof.Message }) => {
-            if (intent.message.type !== "register") throw new Error("renew refuses the message");
-            return intent.proof;
-        });
-        const registerIntent = vi.fn(async () => {
-            stop.abort();
-            return "intent-1";
-        });
-        const providers = {
-            arkProvider: {
-                getInfo: async () => ({ fees: { intentFee: {} } }),
-                registerIntent,
-                getEventStream: () => (async function* () {})(),
-            },
-            emulator: { submitIntent },
-            indexer: {},
-            network: networks.regtest,
-        };
-
+    it("refuses a coin its covenant does not lock", async () => {
         await expect(
-            renewCovenant(
-                providers as unknown as RenewalProviders,
-                covenant,
-                coin,
-                covenant.address("ark", config().serverPubkey).encode(),
-                { signal: stop.signal },
-            ),
-        ).rejects.toThrow(/aborted/);
-        expect(submitIntent.mock.calls.map(([intent]) => intent.message.type)).toEqual([
-            "register",
-        ]);
-        expect(registerIntent).toHaveBeenCalledOnce();
+            renewCovenant(await connect(), covenant, { ...coin, script: "51" + "00".repeat(33) }),
+        ).rejects.toThrow(/not locked by its covenant/);
+    });
+
+    it("names arkd's intent fee, which a covenant renewal cannot pay", async () => {
+        await expect(
+            renewCovenant(await connect({ offchainInput: "1.0" }), covenant, coin),
+        ).rejects.toThrow(/arkd charges 1 sats per renewal.*intent fees to zero/);
     });
 });
