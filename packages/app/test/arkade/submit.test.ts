@@ -17,7 +17,6 @@ import {
 } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import type { Advance } from "@arkade-taxi/core";
-import type { SubmissionOutcome } from "@arkade-taxi/client";
 import { DustCovenantScript } from "@arkade-taxi/covenant";
 import { AdvanceRepository, PolicyRepository, ReservationRepository } from "@arkade-taxi/db";
 import { openTestStore } from "@arkade-taxi/db/testing";
@@ -28,6 +27,7 @@ import {
     productionLockupSubmitter,
     validateLockupSubmission,
     validatePersistedLockupGraph,
+    type ObservedSubmission,
     type ValidatedLockupSubmission,
 } from "../../src/arkade/submit";
 import { decodeLockupEnvelope, encodeLockupEnvelope } from "../../src/arkade/psbt";
@@ -430,7 +430,9 @@ describe("public provider submission", () => {
         const validated = validateLockupSubmission(advance(), await signedEnvelope(), config());
         const prepared = await submitter.prepare(validated);
 
-        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("finalized");
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toMatchObject({
+            outcome: "finalized",
+        });
         expect(external.submitTx).toHaveBeenCalledTimes(1);
         const [arkTx, checkpoints] = external.submitTx.mock.calls[0]!;
         expect(arkTx).toBe(prepared.arkTx);
@@ -468,7 +470,9 @@ describe("public provider submission", () => {
         const prepared = await submitter.prepare(validated);
         led.put(validated.outpoint);
 
-        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("finalized");
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toMatchObject({
+            outcome: "finalized",
+        });
         expect(external.submitTx).toHaveBeenCalledTimes(1);
     });
 
@@ -481,8 +485,12 @@ describe("public provider submission", () => {
         const prepared = await submitter.prepare(validated);
         for (const input of graphInputs(validated)) led.put(input);
 
-        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("absent");
-        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("absent");
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toMatchObject({
+            outcome: "absent",
+        });
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toMatchObject({
+            outcome: "absent",
+        });
         expect(external.submitTx.mock.calls[0]).toEqual(external.submitTx.mock.calls[1]);
     });
 
@@ -496,7 +504,9 @@ describe("public provider submission", () => {
         for (const input of graphInputs(validated))
             led.put(input, { isSpent: true, arkTxId: validated.outpoint.txid });
 
-        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("pending");
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toMatchObject({
+            outcome: "pending",
+        });
     });
 
     it("reads an input spent by another txid as a conflict", async () => {
@@ -510,7 +520,9 @@ describe("public provider submission", () => {
         led.put(inputs[0]!, { isSpent: true, arkTxId: validated.outpoint.txid });
         led.put(inputs[1]!, { isSpent: true, arkTxId: "ff".repeat(32) });
 
-        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("conflict");
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toMatchObject({
+            outcome: "conflict",
+        });
         await expect(submitter.submit(validated)).rejects.toMatchObject({
             outcome: "conflict",
             permanentCode: undefined,
@@ -530,7 +542,9 @@ describe("public provider submission", () => {
         const prepared = await submitter.prepare(validated);
         for (const input of graphInputs(validated)) led.put(input);
 
-        await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("absent");
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toMatchObject({
+            outcome: "absent",
+        });
     });
 
     it("turns a failing observation into an ambiguous attempt with no permanent code", async () => {
@@ -1085,10 +1099,11 @@ describe("durable submission resumption", () => {
         facts: (validated: ValidatedLockupSubmission) => Partial<VirtualCoin>,
         reply?: Awaited<ReturnType<ArkProvider["submitTx"]>>,
         only?: number[],
+        refusal = new Error("timeout"),
     ) => {
         const external = provider();
         if (reply) external.submitTx.mockResolvedValue(reply);
-        else external.submitTx.mockRejectedValue(new Error("timeout"));
+        else external.submitTx.mockRejectedValue(refusal);
         const db = openDatabase(":memory:");
         const advances = new AdvanceRepository(db);
         const policy = new PolicyRepository(db);
@@ -1130,6 +1145,25 @@ describe("durable submission resumption", () => {
             failureCode: "lockup_submission_prepared_ambiguous",
         });
         expect(x.policy.get().paused).toBe(false);
+        x.db.close();
+    });
+
+    it("keeps arkd's refusal as the detail of an absent attempt it did not decide", async () => {
+        const x = await observed("refused-worker", () => ({}));
+        expect(x.advances.get(x.id)).toMatchObject({
+            submissionPhase: "prepared",
+            failureCode: "lockup_submission_prepared_ambiguous",
+            failureDetail: "lockup submission observed as absent; arkd answered Error: timeout",
+        });
+        x.db.close();
+    });
+
+    it("redacts credentials from arkd's refusal before persisting it", async () => {
+        const refusal = new Error("Authorization: Bearer ghp_PRIVATE_TOKEN");
+        const x = await observed("redacting-worker", () => ({}), undefined, undefined, refusal);
+        expect(x.advances.get(x.id)?.failureDetail).toBe(
+            "lockup submission observed as absent; arkd answered Error: Authorization=[redacted]",
+        );
         x.db.close();
     });
 
@@ -1445,7 +1479,9 @@ describe("prompt submission work", () => {
         const submitter = {
             validate: vi.fn(() => validated),
             prepare: vi.fn(async () => ({ arkTx: "prepared", ownerCheckpoints: [] })),
-            submitPrepared: vi.fn(async (): Promise<SubmissionOutcome> => "finalized"),
+            submitPrepared: vi.fn(async (): Promise<ObservedSubmission> => ({
+                outcome: "finalized",
+            })),
             submit: vi.fn(),
         };
         let now = NOW + 1;
@@ -1476,8 +1512,8 @@ describe("prompt submission work", () => {
     it("starts promptly, coalesces duplicates with a periodic resume, and drains observation", async () => {
         const x = await setup();
         let release!: () => void;
-        const gate = new Promise<SubmissionOutcome>((resolve) => {
-            release = () => resolve("finalized");
+        const gate = new Promise<ObservedSubmission>((resolve) => {
+            release = () => resolve({ outcome: "finalized" });
         });
         x.submitter.submitPrepared.mockImplementation(() => gate);
         x.resumer.prompt(x.ids[0]!);
@@ -1503,8 +1539,8 @@ describe("prompt submission work", () => {
         const releases: Array<() => void> = [];
         x.submitter.submitPrepared.mockImplementation(
             () =>
-                new Promise<SubmissionOutcome>((resolve) => {
-                    releases.push(() => resolve("finalized"));
+                new Promise<ObservedSubmission>((resolve) => {
+                    releases.push(() => resolve({ outcome: "finalized" }));
                 }),
         );
         for (const id of x.ids) {
@@ -1584,8 +1620,8 @@ describe("prompt submission work", () => {
     it("stops queued claims and drains in-flight work before database disposal", async () => {
         const x = await setup(6);
         let release!: () => void;
-        const gate = new Promise<SubmissionOutcome>((resolve) => {
-            release = () => resolve("finalized");
+        const gate = new Promise<ObservedSubmission>((resolve) => {
+            release = () => resolve({ outcome: "finalized" });
         });
         x.submitter.submitPrepared.mockImplementation(() => gate);
         for (const id of x.ids) x.resumer.prompt(id);
