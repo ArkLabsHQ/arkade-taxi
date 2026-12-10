@@ -14,7 +14,6 @@ const HANDLE_NAMES = [
     "Database",
     "assertNativeAccess",
     "withSdkAccess",
-    "initializeSchema",
     "migrate",
     "openDatabase",
 ];
