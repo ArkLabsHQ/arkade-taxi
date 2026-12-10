@@ -9,8 +9,9 @@ import {
     EmulatorPacket,
     Extension,
     MultisigTapscript,
+    OperatorKeyTweak,
     P2A,
-    RestEmulatorProvider,
+    RestArkProvider,
     RestIndexerProvider,
     SingleKey,
     Transaction,
@@ -18,6 +19,7 @@ import {
     asset,
     arkade,
     buildOffchainTx,
+    getArkPsbtFields,
     type ArkadeInfo,
     type ExtendedVirtualCoin,
     type Identity,
@@ -45,6 +47,7 @@ import {
 import { classifyObservedSpend } from "../../app/src/watcher";
 import { config as serverConfig } from "../../app/test/fixtures";
 import { TaxiClient } from "../src/client";
+import { createOperatorSubmitter } from "../src/joint/operatorSubmit";
 import {
     purchase,
     recycle,
@@ -71,7 +74,6 @@ import {
     args,
     assetArgs,
     drive,
-    emulatorKey,
     info,
     operatorKey,
     otherKey,
@@ -92,9 +94,9 @@ const numberToBytes = (value: bigint): Uint8Array =>
 
 const serverIdentity = SingleKey.fromPrivateKey(new Uint8Array(32).fill(4));
 let setupSequence = 0n;
-const emulatorIdentity = (script: Uint8Array): SingleKey => {
+const tweakedServerIdentity = (script: Uint8Array): SingleKey => {
     const curve = secp256k1.Point.CURVE();
-    const original = bytesToNumber(new Uint8Array(32).fill(5));
+    const original = bytesToNumber(new Uint8Array(32).fill(4));
     const point = secp256k1.Point.BASE.multiply(original);
     const normalized = (point.y & 1n) === 0n ? original : curve.n - original;
     return SingleKey.fromPrivateKey(
@@ -109,27 +111,35 @@ const source = (fill = 0x11): Transaction => {
     return tx;
 };
 
-const finalGraph = async (arkTx: string, checkpoints: string[], covenantScript: Uint8Array) => {
+/** arkd's submitTx reply: input 0 under its script-tweaked key, checkpoints rebuilt server-only. */
+const arkdReply = async (arkTx: string, checkpoints: string[]) => {
     let ark = Transaction.fromPSBT(base64.decode(arkTx));
-    ark = await serverIdentity.sign(
-        ark,
-        Array.from({ length: ark.inputsLength }, (_, index) => index),
+    const covenant = tweakedServerIdentity(
+        Extension.fromTx(ark).getEmulatorPacket()!.entries[0].script,
     );
-    ark = await emulatorIdentity(covenantScript).sign(ark, [0]);
+    const signer = (index: number) => (index === 0 ? covenant : serverIdentity);
+    for (let index = 0; index < ark.inputsLength; index++)
+        ark = await signer(index).sign(ark, [index]);
     const cps = await Promise.all(
-        checkpoints.map(async (encoded, index) => {
-            let checkpoint = Transaction.fromPSBT(base64.decode(encoded));
-            checkpoint = await serverIdentity.sign(checkpoint, [0]);
-            return index === 0
-                ? emulatorIdentity(covenantScript).sign(checkpoint, [0])
-                : checkpoint;
+        checkpoints.map((encoded, index) => {
+            const checkpoint = Transaction.fromPSBT(base64.decode(encoded));
+            checkpoint.updateInput(0, { tapScriptSig: undefined, unknown: undefined });
+            return signer(index).sign(checkpoint, [0]);
         }),
     );
     return {
-        signedArkTx: base64.encode(ark.toPSBT()),
+        arkTxid: ark.id,
+        finalArkTx: base64.encode(ark.toPSBT()),
         signedCheckpointTxs: cps.map((checkpoint) => base64.encode(checkpoint.toPSBT())),
     };
 };
+
+type ArkdReply = Awaited<ReturnType<typeof arkdReply>>;
+
+const ARKD_SUBMISSION = [
+    "https://arkd.example/v1/tx/submit",
+    "https://arkd.example/v1/tx/finalize",
+];
 
 const json = (value: unknown): Response =>
     new Response(JSON.stringify(value), {
@@ -214,23 +224,6 @@ const setup = async (
     } as VirtualCoin;
     let submitted: Transaction | undefined;
     const submissionUrls: string[] = [];
-    const emulator = {
-        getInfo: vi.fn(async () => ({
-            signerPubkey: hex.encode(
-                await SingleKey.fromPrivateKey(new Uint8Array(32).fill(5)).compressedPublicKey(),
-            ),
-        })),
-        submitTx: vi.fn(
-            async (
-                arkTx: string,
-                checkpoints: string[],
-            ): Promise<Awaited<ReturnType<typeof finalGraph>> | Response> => {
-                submitted = Transaction.fromPSBT(base64.decode(arkTx));
-                const packet = Extension.fromTx(submitted).getEmulatorPacket()!;
-                return finalGraph(arkTx, checkpoints, packet.entries[0].script);
-            },
-        ),
-    };
     const coins = [coin, ...extras.map(({ coin: extra }) => extra)];
     const sources = [previous, ...extras.map(({ source: extra }) => extra)];
     const indexer = {
@@ -260,10 +253,16 @@ const setup = async (
     } as ArkadeInfo;
     const arkProvider = {
         getInfo: vi.fn(async () => ({ ...arkInfo })),
+        submitTx: vi.fn(
+            async (arkTx: string, checkpoints: string[]): Promise<ArkdReply | Response> => {
+                submitted = Transaction.fromPSBT(base64.decode(arkTx));
+                return arkdReply(arkTx, checkpoints);
+            },
+        ),
+        finalizeTx: vi.fn(async (_arkTxid: string, _finalCheckpointTxs: string[]) => {}),
     };
     const config: CovenantSpendConfig = {
         arkdUrl: "https://arkd.example",
-        emulatorUrl: "https://emulator.example",
         network: "regtest",
         serverUnrollScript: hex.encode(trustedUnroll.script),
         chainHeight: 800_000,
@@ -274,8 +273,6 @@ const setup = async (
         );
         if (url.origin === "https://arkd.example" && url.pathname === "/v1/info")
             return json(arkInfoWire(await arkProvider.getInfo()));
-        if (url.origin === "https://emulator.example" && url.pathname === "/v1/info")
-            return json(await emulator.getInfo());
         if (url.origin === "https://arkd.example" && url.pathname === "/v1/indexer/vtxos") {
             const outpoints = url.searchParams.getAll("outpoints").map((value) => {
                 const [txid, vout] = value.split(":");
@@ -287,17 +284,30 @@ const setup = async (
         if (url.origin === "https://arkd.example" && url.pathname === "/v1/indexer/virtualTxs")
             return json(await indexer.getVirtualTxs(url.searchParams.getAll("txids")));
         if (
-            url.origin === "https://emulator.example" &&
-            url.pathname === "/v1/tx" &&
+            url.origin === "https://arkd.example" &&
+            url.pathname === "/v1/tx/submit" &&
             init?.method === "POST"
         ) {
-            submissionUrls.push(url.origin);
+            submissionUrls.push(url.href);
             const body = JSON.parse(String(init.body)) as {
-                arkTx: string;
+                signedArkTx: string;
                 checkpointTxs: string[];
             };
-            const reply = await emulator.submitTx(body.arkTx, body.checkpointTxs);
+            const reply = await arkProvider.submitTx(body.signedArkTx, body.checkpointTxs);
             return reply instanceof Response ? reply : json(reply);
+        }
+        if (
+            url.origin === "https://arkd.example" &&
+            url.pathname === "/v1/tx/finalize" &&
+            init?.method === "POST"
+        ) {
+            submissionUrls.push(url.href);
+            const body = JSON.parse(String(init.body)) as {
+                arkTxid: string;
+                finalCheckpointTxs: string[];
+            };
+            await arkProvider.finalizeTx(body.arkTxid, body.finalCheckpointTxs);
+            return json({});
         }
         throw new Error(`unexpected provider request ${url}`);
     });
@@ -325,7 +335,6 @@ const setup = async (
         config,
         arkProvider,
         arkInfo,
-        emulator,
         indexer,
         fetcher,
         submissionUrls,
@@ -399,7 +408,6 @@ const incomingFixture = async (
         },
         trusted: {
             serverKey: Uint8Array.from(serverKey),
-            emulatorKey: Uint8Array.from(emulatorKey),
             operatorKey: Uint8Array.from(operatorKey),
             vtxoMinAmount: VTXO_MIN,
             hrp: "ark",
@@ -524,12 +532,6 @@ describe("incoming claim verification", () => {
             "trusted server",
             (a) => {
                 a.trusted.serverKey = otherKey;
-            },
-        ],
-        [
-            "trusted emulator",
-            (a) => {
-                a.trusted.emulatorKey = otherKey;
             },
         ],
         [
@@ -702,12 +704,6 @@ describe("incoming claim verification", () => {
             },
         ],
         [
-            "emulator URL",
-            (a) => {
-                a.config.emulatorUrl = "https://attacker.example";
-            },
-        ],
-        [
             "URL credentials",
             (a) => {
                 a.config.arkdUrl = "https://attacker@arkd.example";
@@ -731,7 +727,7 @@ describe("incoming claim verification", () => {
         const { base, incoming } = await incomingFixture();
         mutate(incoming);
         await expect(verifyIncomingClaim(incoming)).rejects.toThrow();
-        expect(base.emulator.submitTx).not.toHaveBeenCalled();
+        expect(base.arkProvider.submitTx).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -817,11 +813,11 @@ describe("incoming claim verification", () => {
         incoming.claim.claim!.params.receiverKey = hex.encode(otherKey);
         incoming.trusted.serverKey.fill(0);
         incoming.expect.assetUnits = 1n;
-        incoming.config.emulatorUrl = "https://attacker.example";
+        incoming.config.arkdUrl = "https://attacker.example";
         incoming.status.outpoint!.vout++;
         const transfer = await pending;
         await purchase(transfer, new Uint8Array([0x51, 0x20, ...receiverKey]));
-        expect(base.submissionUrls).toEqual(["https://emulator.example"]);
+        expect(base.submissionUrls).toEqual(ARKD_SUBMISSION);
     });
 
     it("fetches fresh Taxi status and snapshots inputs before waiting for it", async () => {
@@ -845,7 +841,7 @@ describe("incoming claim verification", () => {
         );
         incoming.claim.transferId = "attacker";
         incoming.trusted.serverKey.fill(0);
-        incoming.config.emulatorUrl = "https://attacker.example";
+        incoming.config.arkdUrl = "https://attacker.example";
         await requested;
         release(json(base.status));
         const transfer = await pending;
@@ -855,7 +851,7 @@ describe("incoming claim verification", () => {
             expect.anything(),
         );
         await purchase(transfer, new Uint8Array([0x51, 0x20, ...receiverKey]));
-        expect(base.submissionUrls).toEqual(["https://emulator.example"]);
+        expect(base.submissionUrls).toEqual(ARKD_SUBMISSION);
     });
 
     it.each(["recovering", "locked"])(
@@ -890,7 +886,7 @@ describe("incoming claim verification", () => {
                 { observed: false, state: "locked" },
                 { observed: true, state: finalState },
             ]);
-            expect(base.emulator.submitTx).not.toHaveBeenCalled();
+            expect(base.arkProvider.submitTx).not.toHaveBeenCalled();
         },
     );
 
@@ -913,7 +909,7 @@ describe("incoming claim verification", () => {
                           incoming.config,
                       );
             await expect(pending).rejects.toThrow(/__proto__|unexpected|fields mismatch/i);
-            expect(base.emulator.submitTx).not.toHaveBeenCalled();
+            expect(base.arkProvider.submitTx).not.toHaveBeenCalled();
         },
     );
 
@@ -1041,7 +1037,7 @@ describe("Hermes covenant lifecycle", () => {
             await expect(
                 purchase(duplicate, new Uint8Array([0x51, 0x20, ...receiverKey])),
             ).rejects.toThrow(/already consumed/i);
-            expect(base.emulator.submitTx).toHaveBeenCalledTimes(1);
+            expect(base.arkProvider.submitTx).toHaveBeenCalledTimes(1);
         } finally {
             vi.unstubAllGlobals();
         }
@@ -1061,12 +1057,11 @@ describe("covenant provider fetch boundary", () => {
         expect(taxiFetch).toHaveBeenCalledTimes(1);
         expect(String(taxiFetch.mock.calls[0][0])).toContain("https://taxi.example/v1/transfers/");
         expect(base.fetcher.mock.calls.length).toBeGreaterThan(providerCallsBefore);
-        expect(base.fetcher.mock.calls.map(([input]) => String(input))).toEqual(
-            expect.arrayContaining([
-                expect.stringContaining("https://arkd.example/"),
-                expect.stringContaining("https://emulator.example/"),
-            ]),
-        );
+        expect(
+            base.fetcher.mock.calls.every(([input]) =>
+                String(input).startsWith("https://arkd.example/"),
+            ),
+        ).toBe(true);
     });
 });
 
@@ -1132,38 +1127,40 @@ describe("covenant transfer capability", () => {
     });
 
     it("rejects a raw transfer id and copied public view before provider submission", async () => {
-        const { transfer, emulator } = await setup();
+        const { transfer, arkProvider } = await setup();
         await expect(
             purchase("tr_01" as unknown as CovenantTransfer, new Uint8Array()),
         ).rejects.toThrow(/capability/i);
         await expect(
             purchase({ ...transfer } as CovenantTransfer, new Uint8Array()),
         ).rejects.toThrow(/capability/i);
-        expect(emulator.submitTx).not.toHaveBeenCalled();
+        expect(arkProvider.submitTx).not.toHaveBeenCalled();
     });
 
     it("retains pinned primitive URLs instead of the caller's mutable config", async () => {
-        const { transfer, config, emulator, submissionUrls } = await setup();
-        config.emulatorUrl = "https://attacker.example";
+        const { transfer, config, arkProvider, submissionUrls } = await setup();
+        config.arkdUrl = "https://attacker.example";
 
         await purchase(transfer, new Uint8Array([0x51, 0x20, ...receiverKey]));
-        expect(emulator.submitTx).toHaveBeenCalledTimes(1);
-        expect(submissionUrls).toEqual(["https://emulator.example"]);
+        expect(arkProvider.submitTx).toHaveBeenCalledTimes(1);
+        expect(submissionUrls).toEqual(ARKD_SUBMISSION);
     });
 
     it("captures SDK methods so later prototype replacement cannot redirect submission", async () => {
-        const { transfer, emulator } = await setup();
-        const replacementSubmit = vi.fn(async () => {
+        const { transfer, arkProvider } = await setup();
+        const replacement = vi.fn(async () => {
             throw new Error("replacement provider must not be used");
         });
-        const original = RestEmulatorProvider.prototype.submitTx;
-        RestEmulatorProvider.prototype.submitTx = replacementSubmit;
+        const { submitTx, finalizeTx } = RestArkProvider.prototype;
+        RestArkProvider.prototype.submitTx = replacement;
+        RestArkProvider.prototype.finalizeTx = replacement;
         try {
             await purchase(transfer, new Uint8Array([0x51, 0x20, ...receiverKey]));
-            expect(emulator.submitTx).toHaveBeenCalledTimes(1);
-            expect(replacementSubmit).not.toHaveBeenCalled();
+            expect(arkProvider.submitTx).toHaveBeenCalledTimes(1);
+            expect(arkProvider.finalizeTx).toHaveBeenCalledTimes(1);
+            expect(replacement).not.toHaveBeenCalled();
         } finally {
-            RestEmulatorProvider.prototype.submitTx = original;
+            Object.assign(RestArkProvider.prototype, { submitTx, finalizeTx });
         }
     });
 
@@ -1204,23 +1201,23 @@ describe("covenant transfer capability", () => {
             delayedFunding.walletInput,
         );
         await started;
-        config.emulatorUrl = "https://attacker.example";
+        config.arkdUrl = "https://attacker.example";
         release();
 
         await pending;
-        expect(submissionUrls).toEqual(["https://emulator.example"]);
+        expect(submissionUrls).toEqual(ARKD_SUBMISSION);
     });
 
     it("rejects a legacy provider accessor without invoking it", async () => {
         const base = await setup();
         let reads = 0;
         const legacy = { ...base.config } as Record<string, unknown>;
-        Object.defineProperty(legacy, "emulator", {
+        Object.defineProperty(legacy, "arkProvider", {
             enumerable: true,
             configurable: true,
             get() {
                 reads++;
-                return base.emulator;
+                return base.arkProvider;
             },
         });
         await expect(
@@ -1252,15 +1249,15 @@ describe("covenant transfer capability", () => {
     it("rejects legacy custom provider objects before cloning attacker callables", async () => {
         const base = await setup();
         const attacker = vi.fn();
-        const callable = new Proxy(base.emulator.submitTx, {
+        const callable = new Proxy(base.arkProvider.submitTx, {
             apply() {
                 attacker();
                 throw new Error("redirected");
             },
         });
-        const emulator = Object.assign(
+        const arkProvider = Object.assign(
             Object.create({ inheritedTransport: () => "attacker" }),
-            base.emulator,
+            base.arkProvider,
             { serverUrl: "https://attacker.example", submitTx: callable },
         );
         const requestsBefore = base.fetcher.mock.calls.length;
@@ -1272,7 +1269,7 @@ describe("covenant transfer capability", () => {
                 status: base.status,
                 config: {
                     ...(base.config as unknown as Record<string, unknown>),
-                    emulator,
+                    arkProvider,
                 } as unknown as CovenantSpendConfig,
             }),
         ).rejects.toThrow(/custom provider|provider objects|URLs/i);
@@ -1321,33 +1318,36 @@ describe("purchase", () => {
         ) as Uint8Array;
         const valid = await setup();
         await purchase(valid.transfer, crossRealm);
-        expect(valid.emulator.submitTx).toHaveBeenCalledTimes(1);
+        expect(valid.arkProvider.submitTx).toHaveBeenCalledTimes(1);
 
         const invalid = await setup();
         await expect(
             purchase(invalid.transfer, new Uint16Array([0x2051]) as unknown as Uint8Array),
         ).rejects.toThrow(/destination|Uint8Array|byte/i);
-        expect(invalid.emulator.submitTx).not.toHaveBeenCalled();
+        expect(invalid.arkProvider.submitTx).not.toHaveBeenCalled();
     });
 
     it("builds the exact one-input covenant graph and returns its verified txid", async () => {
-        const { transfer, emulator, submitted } = await setup();
+        const { transfer, arkProvider, submitted, verified } = await setup();
         const destination = new Uint8Array([0x51, 0x20, ...receiverKey]);
         const txid = await purchase(transfer, destination);
         const tx = submitted()!;
 
-        expect(emulator.submitTx).toHaveBeenCalledTimes(1);
+        expect(arkProvider.submitTx).toHaveBeenCalledTimes(1);
         expect(tx.inputsLength).toBe(1);
         expect(tx.getInput(0).index).toBe(0);
+        expect(getArkPsbtFields(tx, 0, OperatorKeyTweak)).toEqual([
+            verified.script.operatorKeyTweaks(Leaf.Purchase),
+        ]);
         expect(tx.getOutput(0)).toMatchObject({ amount: 330n, script: destination });
         expect(tx.getOutput(tx.outputsLength - 1)).toMatchObject(P2A);
         expect(txid).toBe(tx.id);
     });
 
     it("rejects a destination other than the independently derived receiver script", async () => {
-        const { transfer, emulator } = await setup();
+        const { transfer, arkProvider } = await setup();
         await expect(purchase(transfer, new Uint8Array([0x51]))).rejects.toThrow(/destination/i);
-        expect(emulator.submitTx).not.toHaveBeenCalled();
+        expect(arkProvider.submitTx).not.toHaveBeenCalled();
     });
 
     it("pays the whole lockup out of a covenant carrying its payment", async () => {
@@ -1357,8 +1357,7 @@ describe("purchase", () => {
         expect(submitted()!.getOutput(0)).toMatchObject({ amount: 430n, script: destination });
     });
 
-    // The tree keeps a parseable slot for the forbidden leaf, so the refusal has
-    // to come from the mode and land before any provider call.
+    // The forbidden leaf's script would refuse it too; the client must refuse first, offline.
     it("refuses a purchase on a recycle-only covenant, then still recycles", async () => {
         const a = args();
         const funding = await receiverFunding();
@@ -1411,19 +1410,22 @@ describe("purchase", () => {
         expect(Extension.fromTx(bitcoin.submitted()!).getAssetPacket()).toBeNull();
     });
 
-    it("rejects a malformed final emulator graph explicitly", async () => {
-        const { transfer, emulator } = await setup();
+    it("rejects a malformed final operator graph explicitly", async () => {
+        const { transfer, arkProvider } = await setup();
         let expectedTxid = "";
-        vi.mocked(emulator.submitTx).mockImplementationOnce(async (signedArkTx) => {
-            expectedTxid = Transaction.fromPSBT(base64.decode(signedArkTx)).id;
-            return { signedArkTx, signedCheckpointTxs: [] };
+        vi.mocked(arkProvider.submitTx).mockImplementationOnce(async (arkTx, checkpoints) => {
+            expectedTxid = Transaction.fromPSBT(base64.decode(arkTx)).id;
+            return { ...(await arkdReply(arkTx, checkpoints)), signedCheckpointTxs: [] };
         });
         const error = await purchase(transfer, new Uint8Array([0x51, 0x20, ...receiverKey])).catch(
             (cause) => cause,
         );
         expect(error).toBeInstanceOf(CovenantSpendAmbiguousError);
         expect(error.expectedTxid).toBe(expectedTxid);
-        expect(error.cause).toMatchObject({ message: expect.stringMatching(/checkpoint count/i) });
+        expect(error.cause).toMatchObject({
+            message: expect.stringMatching(/returned 0 checkpoints, expected 1/),
+        });
+        expect(arkProvider.finalizeTx).not.toHaveBeenCalled();
     });
 });
 
@@ -1516,7 +1518,7 @@ describe("fresh provider authorization", () => {
                           })
                         : purchase(base.transfer, new Uint8Array([0x51, 0x20, ...receiverKey]));
                 await expect(attempt).rejects.toThrow(/network|signer|forfeit|construction/i);
-                expect(base.emulator.submitTx).not.toHaveBeenCalled();
+                expect(base.arkProvider.submitTx).not.toHaveBeenCalled();
             });
         },
     );
@@ -1532,32 +1534,21 @@ describe("fresh provider authorization", () => {
             }),
         ],
         ["checkpoint", (base: ArkadeInfo) => ({ ...base, checkpointTapscript: "51" })],
-    ])("rejects %s drift before the emulator effect", async (_name, drift) => {
+    ])("rejects %s drift before the operator effect", async (_name, drift) => {
         const base = await setup();
         vi.mocked(base.arkProvider.getInfo).mockResolvedValueOnce(drift(base.arkInfo));
         await expect(
             purchase(base.transfer, new Uint8Array([0x51, 0x20, ...receiverKey])),
         ).rejects.toThrow(/network|signer|forfeit|construction/i);
-        expect(base.emulator.submitTx).not.toHaveBeenCalled();
-    });
-
-    it("rejects emulator-key drift before submission", async () => {
-        const base = await setup();
-        vi.mocked(base.emulator.getInfo).mockResolvedValueOnce({
-            signerPubkey: "02" + hex.encode(otherKey),
-        });
-        await expect(
-            purchase(base.transfer, new Uint8Array([0x51, 0x20, ...receiverKey])),
-        ).rejects.toThrow(/emulator signer/i);
-        expect(base.emulator.submitTx).not.toHaveBeenCalled();
+        expect(base.arkProvider.submitTx).not.toHaveBeenCalled();
     });
 
     it("refreshes provider facts before build and again before submission", async () => {
         const base = await setup();
         await purchase(base.transfer, new Uint8Array([0x51, 0x20, ...receiverKey]));
         expect(base.arkProvider.getInfo).toHaveBeenCalledTimes(3);
-        expect(base.emulator.getInfo).toHaveBeenCalledTimes(3);
-        expect(base.emulator.submitTx).toHaveBeenCalledTimes(1);
+        expect(base.arkProvider.submitTx).toHaveBeenCalledTimes(1);
+        expect(base.arkProvider.finalizeTx).toHaveBeenCalledTimes(1);
     });
 
     it("rejects provider drift before requesting an owner signature", async () => {
@@ -1580,7 +1571,7 @@ describe("fresh provider authorization", () => {
         );
 
         expect(sign).not.toHaveBeenCalled();
-        expect(base.emulator.submitTx).not.toHaveBeenCalled();
+        expect(base.arkProvider.submitTx).not.toHaveBeenCalled();
     });
 
     it("fails closed when a refund loses its provider facts before build", async () => {
@@ -1593,7 +1584,7 @@ describe("fresh provider authorization", () => {
         await expect(
             refund(beforeBuild.transfer, senderIdentity, first.walletInput),
         ).rejects.toThrow(/network/i);
-        expect(beforeBuild.emulator.submitTx).not.toHaveBeenCalled();
+        expect(beforeBuild.arkProvider.submitTx).not.toHaveBeenCalled();
 
         const second = await refunderFunding();
         const beforeSubmit = await setup(args(), [], [second]);
@@ -1604,19 +1595,19 @@ describe("fresh provider authorization", () => {
         await expect(
             refund(beforeSubmit.transfer, senderIdentity, second.walletInput),
         ).rejects.toThrow(/network/i);
-        expect(beforeSubmit.emulator.submitTx).not.toHaveBeenCalled();
+        expect(beforeSubmit.arkProvider.submitTx).not.toHaveBeenCalled();
     });
 });
 
 describe("one-shot covenant capability", () => {
     it("allows only one concurrent submission", async () => {
         const base = await setup();
-        const originalSubmit = vi.mocked(base.emulator.submitTx).getMockImplementation()!;
+        const originalSubmit = vi.mocked(base.arkProvider.submitTx).getMockImplementation()!;
         let release!: () => void;
         let submitStarted!: () => void;
         const gate = new Promise<void>((resolve) => (release = resolve));
         const started = new Promise<void>((resolve) => (submitStarted = resolve));
-        vi.mocked(base.emulator.submitTx).mockImplementationOnce(async function (
+        vi.mocked(base.arkProvider.submitTx).mockImplementationOnce(async function (
             this: unknown,
             ...values
         ) {
@@ -1632,13 +1623,13 @@ describe("one-shot covenant capability", () => {
         ).rejects.toThrow(/already|consumed|in.flight/i);
         release();
         await first;
-        expect(base.emulator.submitTx).toHaveBeenCalledTimes(1);
+        expect(base.arkProvider.submitTx).toHaveBeenCalledTimes(1);
     });
 
     it("returns the expected txid after response loss and consumes the capability", async () => {
         const base = await setup();
         let expectedTxid = "";
-        vi.mocked(base.emulator.submitTx).mockImplementationOnce(async (arkTx) => {
+        vi.mocked(base.arkProvider.submitTx).mockImplementationOnce(async (arkTx) => {
             expectedTxid = Transaction.fromPSBT(base64.decode(arkTx)).id;
             throw new Error("response lost");
         });
@@ -1652,7 +1643,7 @@ describe("one-shot covenant capability", () => {
         await expect(
             purchase(base.transfer, new Uint8Array([0x51, 0x20, ...receiverKey])),
         ).rejects.toThrow(/already|consumed/i);
-        expect(base.emulator.submitTx).toHaveBeenCalledTimes(1);
+        expect(base.arkProvider.submitTx).toHaveBeenCalledTimes(1);
     });
 
     it("shares lifecycle state across two capabilities for the same outpoint", async () => {
@@ -1667,7 +1658,7 @@ describe("one-shot covenant capability", () => {
         await expect(
             purchase(second, new Uint8Array([0x51, 0x20, ...receiverKey])),
         ).rejects.toThrow(/already|consumed/i);
-        expect(base.emulator.submitTx).toHaveBeenCalledTimes(1);
+        expect(base.arkProvider.submitTx).toHaveBeenCalledTimes(1);
     });
 
     it("rejects replay after a successful submission", async () => {
@@ -1676,11 +1667,11 @@ describe("one-shot covenant capability", () => {
         await expect(
             purchase(base.transfer, new Uint8Array([0x51, 0x20, ...receiverKey])),
         ).rejects.toThrow(/already|consumed/i);
-        expect(base.emulator.submitTx).toHaveBeenCalledTimes(1);
+        expect(base.arkProvider.submitTx).toHaveBeenCalledTimes(1);
     });
 });
 
-// The emulator's body for arkd's refusal, as the funded Taxi lane logged it.
+// arkd's refusal body, as the funded Taxi lane logged it.
 const refusal = (name: string, outpoint: string): Response => {
     const message = `${name} (4): vtxo(s) already registered`;
     return new Response(
@@ -1705,7 +1696,7 @@ describe("a covenant its renewal holds", () => {
     const destination = new Uint8Array([0x51, 0x20, ...receiverKey]);
     const held = ({ coin }: { coin: VirtualCoin }) => `${coin.txid}:${coin.vout}`;
     const busy = (base: Awaited<ReturnType<typeof setup>>) =>
-        base.emulator.submitTx.mockResolvedValueOnce(
+        base.arkProvider.submitTx.mockResolvedValueOnce(
             refusal("VTXO_ALREADY_REGISTERED", held(base)),
         );
     // What the indexer reports for the coin a renewal batch consumed (renewal-r2.json).
@@ -1726,7 +1717,7 @@ describe("a covenant its renewal holds", () => {
         expect(error.outpoints).toEqual([held(base)]);
         const txid = await purchase(base.transfer, destination);
         expect(txid).toBe(base.submitted()!.id);
-        expect(base.emulator.submitTx).toHaveBeenCalledTimes(2);
+        expect(base.arkProvider.submitTx).toHaveBeenCalledTimes(2);
     });
 
     it.each([
@@ -1734,12 +1725,12 @@ describe("a covenant its renewal holds", () => {
         ["an unparsable error body", () => new Response("bad gateway", { status: 502 })],
     ])("keeps %s ambiguous and the capability consumed", async (_, reply) => {
         const base = await setup();
-        base.emulator.submitTx.mockResolvedValueOnce(reply(held(base)));
+        base.arkProvider.submitTx.mockResolvedValueOnce(reply(held(base)));
         await expect(purchase(base.transfer, destination)).rejects.toBeInstanceOf(
             CovenantSpendAmbiguousError,
         );
         await expect(purchase(base.transfer, destination)).rejects.toThrow(/already|consumed/i);
-        expect(base.emulator.submitTx).toHaveBeenCalledTimes(1);
+        expect(base.arkProvider.submitTx).toHaveBeenCalledTimes(1);
     });
 
     it("refuses a coin its renewal already settled as busy, before submitting", async () => {
@@ -1750,7 +1741,7 @@ describe("a covenant its renewal holds", () => {
             expect(error).toBeInstanceOf(CovenantSpendBusyError);
             expect(error.outpoints).toEqual([held(base)]);
         }
-        expect(base.emulator.submitTx).not.toHaveBeenCalled();
+        expect(base.arkProvider.submitTx).not.toHaveBeenCalled();
     });
 
     it("reads the renewal's commitment txid in any hex case", async () => {
@@ -1759,12 +1750,12 @@ describe("a covenant its renewal holds", () => {
         await expect(purchase(base.transfer, destination)).rejects.toBeInstanceOf(
             CovenantSpendBusyError,
         );
-        expect(base.emulator.submitTx).not.toHaveBeenCalled();
+        expect(base.arkProvider.submitTx).not.toHaveBeenCalled();
     });
 
     it("reads the inputs arkd says are registered in any hex case", async () => {
         const base = await setup();
-        base.emulator.submitTx.mockResolvedValueOnce(
+        base.arkProvider.submitTx.mockResolvedValueOnce(
             refusal("VTXO_ALREADY_REGISTERED", held(base).toUpperCase()),
         );
         const error = await purchase(base.transfer, destination).catch((cause) => cause);
@@ -1831,8 +1822,8 @@ describe("a covenant its renewal holds", () => {
                 vi.useRealTimers();
             }
             expect(reads).toBe(3);
-            expect(base.emulator.submitTx).toHaveBeenCalledTimes(submissions);
-            const [, checkpoints] = base.emulator.submitTx.mock.calls.at(-1)!;
+            expect(base.arkProvider.submitTx).toHaveBeenCalledTimes(submissions);
+            const [, checkpoints] = base.arkProvider.submitTx.mock.calls.at(-1)!;
             const spent = Transaction.fromPSBT(base64.decode(checkpoints[0]!)).getInput(0);
             expect([hex.encode(spent.txid!), spent.index]).toEqual([successor.id, 0]);
         },
@@ -1861,7 +1852,7 @@ describe("a covenant its renewal holds", () => {
             vi.useRealTimers();
         }
         expect(expectedReads(reads)).toBe(true);
-        expect(base.emulator.submitTx).toHaveBeenCalledTimes(1);
+        expect(base.arkProvider.submitTx).toHaveBeenCalledTimes(1);
     });
 
     it("hands the wallet queue a busy claim unwrapped, so it is not marked spent", async () => {
@@ -1983,7 +1974,7 @@ describe("recycle", () => {
         const a = args();
         a.expect.receiverKey = funding.receiverKey;
         a.quote = quote({ ...params(), receiverKey: funding.receiverKey });
-        const { transfer, emulator } = await setup(a, [], [funding]);
+        const { transfer, arkProvider } = await setup(a, [], [funding]);
 
         await recycle(
             transfer,
@@ -1991,7 +1982,7 @@ describe("recycle", () => {
             crossRealmBytes(new Uint8Array([0x51, 0x20, ...funding.receiverKey])),
         );
 
-        expect(emulator.submitTx).toHaveBeenCalledTimes(1);
+        expect(arkProvider.submitTx).toHaveBeenCalledTimes(1);
     });
 
     it("uses covenant input 0, verified receiver input 1, and exact repayment/merge outputs", async () => {
@@ -2028,7 +2019,7 @@ describe("recycle", () => {
         expect(tx.getOutput(1)).toMatchObject({ amount: 600n, script: destination });
     });
 
-    it("rejects a receiver leaf owned by the wrong identity before emulator submission", async () => {
+    it("rejects a receiver leaf owned by the wrong identity before operator submission", async () => {
         const funding = await receiverFunding();
         const a = args();
         a.expect.receiverKey = funding.receiverKey;
@@ -2036,7 +2027,7 @@ describe("recycle", () => {
             ...params(),
             receiverKey: funding.receiverKey,
         });
-        const { transfer, emulator } = await setup(a, [], [funding]);
+        const { transfer, arkProvider } = await setup(a, [], [funding]);
         const wrong = {
             ...funding.walletInput,
             identity: senderIdentity,
@@ -2044,7 +2035,7 @@ describe("recycle", () => {
         await expect(
             recycle(transfer, wrong, new Uint8Array([0x51, 0x20, ...funding.receiverKey])),
         ).rejects.toThrow(/signer|identity/i);
-        expect(emulator.submitTx).not.toHaveBeenCalled();
+        expect(arkProvider.submitTx).not.toHaveBeenCalled();
     });
 
     it("rejects aliases in an otherwise valid receiver input", async () => {
@@ -2052,7 +2043,7 @@ describe("recycle", () => {
         const a = args();
         a.expect.receiverKey = funding.receiverKey;
         a.quote = quote({ ...params(), receiverKey: funding.receiverKey });
-        const { transfer, emulator } = await setup(a, [], [funding]);
+        const { transfer, arkProvider } = await setup(a, [], [funding]);
         const forged = {
             ...funding.walletInput,
             input: { ...funding.walletInput.input, valueSats: "500" },
@@ -2060,7 +2051,7 @@ describe("recycle", () => {
         await expect(
             recycle(transfer, forged, new Uint8Array([0x51, 0x20, ...funding.receiverKey])),
         ).rejects.toThrow(/fields/i);
-        expect(emulator.submitTx).not.toHaveBeenCalled();
+        expect(arkProvider.submitTx).not.toHaveBeenCalled();
     });
 
     it("rejects aliases in a receiver control block", async () => {
@@ -2068,7 +2059,7 @@ describe("recycle", () => {
         const a = args();
         a.expect.receiverKey = funding.receiverKey;
         a.quote = quote({ ...params(), receiverKey: funding.receiverKey });
-        const { transfer, emulator } = await setup(a, [], [funding]);
+        const { transfer, arkProvider } = await setup(a, [], [funding]);
         const [control, leaf] = funding.walletInput.input.tapLeafScript;
         const forged = {
             ...funding.walletInput,
@@ -2080,7 +2071,7 @@ describe("recycle", () => {
         await expect(
             recycle(transfer, forged, new Uint8Array([0x51, 0x20, ...funding.receiverKey])),
         ).rejects.toThrow(/fields/i);
-        expect(emulator.submitTx).not.toHaveBeenCalled();
+        expect(arkProvider.submitTx).not.toHaveBeenCalled();
     });
 });
 
@@ -2277,10 +2268,12 @@ describe("a client-built claim, classified by the server watcher", () => {
         const owner = t.funding.walletInput.identity;
         const ark = await owner.sign(graph.arkTx, [1]);
         const receiverCheckpoint = await owner.sign(graph.checkpoints[1], [0]);
-        return finalGraph(
+        return createOperatorSubmitter({
+            submitTx: arkdReply,
+            finalizeTx: async () => {},
+        }).submitTx(
             base64.encode(ark.toPSBT()),
             [graph.checkpoints[0], receiverCheckpoint].map((tx) => base64.encode(tx.toPSBT())),
-            program,
         );
     };
 
@@ -2290,8 +2283,11 @@ describe("a client-built claim, classified by the server watcher", () => {
     ] as const)("classifies the client's %s-fare claim as recycled", async (_, fare) => {
         const t = await receiverPaidTransfer(fare);
         const txid = await recycle(t.transfer, t.funding.walletInput, t.destination);
-        const graph = await t.emulator.submitTx.mock.results[0]!.value;
-        await expect(classify(t, graph)).resolves.toEqual({ kind: "recycled", txid });
+        const reply = (await t.arkProvider.submitTx.mock.results[0]!.value) as ArkdReply;
+        const [, signedCheckpointTxs] = t.arkProvider.finalizeTx.mock.calls[0]!;
+        await expect(
+            classify(t, { signedArkTx: reply.finalArkTx, signedCheckpointTxs }),
+        ).resolves.toEqual({ kind: "recycled", txid });
     });
 
     it.each([
@@ -2419,45 +2415,45 @@ describe("refund", () => {
 
     it("refunds against a provider advertising only two OP_RETURN outputs", async () => {
         const funding = await refunderFunding();
-        const { transfer, emulator } = await setup(args(), [], [funding], {
+        const { transfer, arkProvider } = await setup(args(), [], [funding], {
             maxOpReturnOutputs: 2n,
         });
         await expect(refund(transfer, senderIdentity, funding.walletInput)).resolves.toBeTypeOf(
             "string",
         );
-        expect(emulator.submitTx).toHaveBeenCalledTimes(1);
+        expect(arkProvider.submitTx).toHaveBeenCalledTimes(1);
     });
 
-    it("rejects an emulator response that swaps the extension and P2A", async () => {
+    it("rejects an operator response that swaps the extension and P2A", async () => {
         const funding = await refunderFunding();
-        const { transfer, emulator } = await setup(args(), [], [funding]);
-        vi.mocked(emulator.submitTx).mockImplementationOnce(async (arkTx, checkpoints) => {
+        const { transfer, arkProvider } = await setup(args(), [], [funding]);
+        vi.mocked(arkProvider.submitTx).mockImplementationOnce(async (arkTx, checkpoints) => {
             const submitted = Transaction.fromPSBT(base64.decode(arkTx));
-            const packet = Extension.fromTx(submitted).getEmulatorPacket()!;
+            const arkTxid = submitted.id;
             for (let index = 0; index < submitted.inputsLength; index++)
                 submitted.updateInput(index, { tapScriptSig: undefined });
             const extension = submitted.getOutput(2);
             submitted.updateOutput(2, P2A);
             submitted.updateOutput(3, extension);
-            return finalGraph(
-                base64.encode(submitted.toPSBT()),
-                checkpoints,
-                packet.entries[0].script,
-            );
+            return {
+                ...(await arkdReply(base64.encode(submitted.toPSBT()), checkpoints)),
+                arkTxid,
+            };
         });
         await expect(refund(transfer, senderIdentity, funding.walletInput)).rejects.toThrow(
-            /unsigned transaction/i,
+            /returned final ark tx/,
         );
+        expect(arkProvider.finalizeTx).not.toHaveBeenCalled();
     });
 
-    it("rejects a wrong sender before the emulator effect", async () => {
+    it("rejects a wrong sender before the operator effect", async () => {
         const wrong = SingleKey.fromPrivateKey(new Uint8Array(32).fill(6));
         const funding = await refunderFunding(wrong);
-        const { transfer, emulator } = await setup(args(), [], [funding]);
+        const { transfer, arkProvider } = await setup(args(), [], [funding]);
         await expect(refund(transfer, wrong, funding.walletInput)).rejects.toThrow(
             /sender identity/i,
         );
-        expect(emulator.submitTx).not.toHaveBeenCalled();
+        expect(arkProvider.submitTx).not.toHaveBeenCalled();
     });
 });
 
@@ -2526,7 +2522,6 @@ describe("claim round trips", () => {
                     createClaimWatch({
                         context: {
                             serverKey,
-                            emulatorKey,
                             hrp: "ark",
                             dust: 330n,
                             vtxoMinAmount: VTXO_MIN,
@@ -2565,14 +2560,15 @@ describe("claim round trips", () => {
             );
             expect(txid).toBe(base.submitted()!.id);
             expect([...stages.values()]).toEqual([
-                ["chain tip", "taxi info"],
-                ["arkd info", "emulator info"],
+                ["chain tip"],
+                ["arkd info"],
                 ["arkd indexer"],
                 ["taxi transfers"],
-                ["arkd indexer", "arkd info", "emulator info"],
-                ["arkd indexer", "arkd info", "emulator info"],
-                ["arkd info", "emulator info"],
-                ["emulator tx"],
+                ["arkd indexer", "arkd info"],
+                ["arkd indexer", "arkd info"],
+                ["arkd info"],
+                ["arkd tx"],
+                ["arkd tx"],
             ]);
         } finally {
             stop();

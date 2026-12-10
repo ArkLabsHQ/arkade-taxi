@@ -28,7 +28,6 @@ import {
     NOW,
     VTXO_MIN,
     drive,
-    emulatorKey,
     info as baseInfo,
     jsonResponse,
     params,
@@ -50,7 +49,6 @@ const ASSET = asset.AssetId.create("12".repeat(32), 7).toString();
 const FARE_UNITS = 1_000_000n;
 const ctx: ArkadeContext = {
     serverKey,
-    emulatorKey,
     hrp: HRP,
     dust: 330n,
     vtxoMinAmount: VTXO_MIN,

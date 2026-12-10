@@ -43,16 +43,20 @@ const spendLeafKeys = (script: Uint8Array, context: string): string[] => {
     return keys;
 };
 
+const spendLeaf = (tx: Transaction, i: number) => {
+    const leaves = tapLeavesOfInput(tx, i);
+    if (leaves.length !== 1) throw new Error(`Ark fill input ${i} has no unique spend leaf`);
+    const leaf = leaves[0]!;
+    if (leaf.version !== 0xc0)
+        throw new Error(`Ark fill input ${i} has no canonical multisig spend leaf`);
+    return { leaf, keys: spendLeafKeys(leaf.script, `Ark fill input ${i}`) };
+};
+
 const mergeSignatures = (original: Transaction, response: Transaction): Transaction => {
     // arkd rebuilds checkpoint maps, so retain the authenticated request metadata.
     const merged = original.clone();
     for (let i = 0; i < original.inputsLength; i++) {
-        const leaves = tapLeavesOfInput(original, i);
-        if (leaves.length !== 1) throw new Error(`Ark fill input ${i} has no unique spend leaf`);
-        const leaf = leaves[0]!;
-        if (leaf.version !== 0xc0)
-            throw new Error(`Ark fill input ${i} has no canonical multisig spend leaf`);
-        const keys = spendLeafKeys(leaf.script, `Ark fill input ${i}`);
+        const { leaf, keys } = spendLeaf(original, i);
         const entries = new Map<
             string,
             { pubKey: Uint8Array; leafHash: Uint8Array; signature: Uint8Array }
@@ -85,37 +89,50 @@ const mergeSignatures = (original: Transaction, response: Transaction): Transact
     return merged;
 };
 
+/** arkd's `submitTx`, its signatures merged onto the request's own PSBTs. Not yet finalized. */
+export async function submitToOperator(
+    ark: Pick<ArkProvider, "submitTx">,
+    arkTx: string,
+    checkpointTxs: string[],
+): Promise<SubmittedGraph & { arkTxid: string }> {
+    const originalArk = Transaction.fromPSBT(base64.decode(arkTx));
+    const originalCheckpoints = checkpointTxs.map((psbt) =>
+        Transaction.fromPSBT(base64.decode(psbt)),
+    );
+    if (new Set(originalCheckpoints.map((cp) => cp.id)).size !== originalCheckpoints.length)
+        throw new Error("Ark fill repeats a checkpoint");
+    // Before arkd sees it: a graph refused after submitTx stays pending there, unfinalized.
+    for (const tx of [originalArk, ...originalCheckpoints])
+        for (let i = 0; i < tx.inputsLength; i++) spendLeaf(tx, i);
+    const response = await ark.submitTx(arkTx, checkpointTxs);
+    assertSubmittedArkTxid(response, originalArk, "Ark fill submitTx");
+    const signedArk = mergeSignatures(
+        originalArk,
+        Transaction.fromPSBT(base64.decode(response.finalArkTx)),
+    );
+    const checkpoints = new Map(
+        matchServerCheckpoints(
+            [...response.signedCheckpointTxs],
+            originalCheckpoints,
+            "Ark fill submitTx",
+        ).map(({ local, server }) => [local.id, mergeSignatures(local, server)]),
+    );
+    return {
+        arkTxid: response.arkTxid,
+        signedArkTx: base64.encode(signedArk.toPSBT()),
+        signedCheckpointTxs: originalCheckpoints.map((cp) =>
+            base64.encode(checkpoints.get(cp.id)!.toPSBT()),
+        ),
+    };
+}
+
 /** arkd's `submitTx` then `finalizeTx`, refusing a response it cannot verify before finalizing. */
 export const createOperatorSubmitter = (
     ark: Pick<ArkProvider, "submitTx" | "finalizeTx">,
 ): GraphSubmitter => ({
     submitTx: async (arkTx: string, checkpointTxs: string[]) => {
-        const originalArk = Transaction.fromPSBT(base64.decode(arkTx));
-        const originalCheckpoints = checkpointTxs.map((psbt) =>
-            Transaction.fromPSBT(base64.decode(psbt)),
-        );
-        if (new Set(originalCheckpoints.map((cp) => cp.id)).size !== originalCheckpoints.length)
-            throw new Error("Ark fill repeats a checkpoint");
-        const response = await ark.submitTx(arkTx, checkpointTxs);
-        assertSubmittedArkTxid(response, originalArk, "Ark fill submitTx");
-        const signedArk = mergeSignatures(
-            originalArk,
-            Transaction.fromPSBT(base64.decode(response.finalArkTx)),
-        );
-        const checkpoints = new Map(
-            matchServerCheckpoints(
-                [...response.signedCheckpointTxs],
-                originalCheckpoints,
-                "Ark fill submitTx",
-            ).map(({ local, server }) => [local.id, mergeSignatures(local, server)]),
-        );
-        const signedCheckpointTxs = originalCheckpoints.map((cp) =>
-            base64.encode(checkpoints.get(cp.id)!.toPSBT()),
-        );
-        await ark.finalizeTx(response.arkTxid, signedCheckpointTxs);
-        return {
-            signedArkTx: base64.encode(signedArk.toPSBT()),
-            signedCheckpointTxs,
-        };
+        const { arkTxid, ...signed } = await submitToOperator(ark, arkTx, checkpointTxs);
+        await ark.finalizeTx(arkTxid, signed.signedCheckpointTxs);
+        return signed;
     },
 });

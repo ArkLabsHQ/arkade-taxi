@@ -73,7 +73,6 @@ type StoredTaxiAttempt = {
     signed: string;
     senderInputs: FundingInputWire[];
     serverKey: string;
-    emulatorKey: string;
     serverUnrollScript: string;
     hrp: string;
     vtxoMinAmount: string;
@@ -437,11 +436,8 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
         const info = await client.info();
         if (info.operatorKey !== record.operatorKey) throw new Error("Taxi operator key changed");
         const attempt = record.attempt;
-        if (
-            attempt &&
-            (info.serverKey !== attempt.serverKey || info.emulatorKey !== attempt.emulatorKey)
-        )
-            throw new Error("Taxi uses a different Arkade server or co-signer");
+        if (attempt && info.serverKey !== attempt.serverKey)
+            throw new Error("Taxi uses a different Arkade server");
         if (!wallet || !deps.reserveInputs)
             throw new Error("Wallet input reservation is required to resume Taxi sends");
         const reservation = attempt
@@ -514,7 +510,6 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                     const verified = verifyQuote({
                         ...common,
                         quote: attempt.quote,
-                        trustedEmulatorKey: hex.decode(attempt.emulatorKey),
                         expect: {
                             receiverKey: receiver.vtxoTaprootKey,
                             senderKey: hex.decode(record.senderKey),
@@ -709,11 +704,8 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
         const ctx = await deps.getContext();
         const client = (deps.client ?? taxiClient)(taxi.url, boundedFetch);
         const info = await client.info();
-        if (
-            info.serverKey !== hex.encode(ctx.serverKey) ||
-            info.emulatorKey !== hex.encode(ctx.emulatorKey)
-        )
-            throw new Error("Taxi uses a different Arkade server or co-signer");
+        if (info.serverKey !== hex.encode(ctx.serverKey))
+            throw new Error("Taxi uses a different Arkade server");
         if (taxi.operatorKey && info.operatorKey !== taxi.operatorKey)
             throw new Error("Taxi operator key changed");
         if (BigInt(info.dust) !== ctx.dust || BigInt(info.vtxoMinAmount) !== ctx.vtxoMinAmount)
@@ -754,7 +746,6 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                           client.requestVerifiedQuote({
                               ...request,
                               claimMode: mode,
-                              trustedEmulatorKey: ctx.emulatorKey,
                               expect: {
                                   maxTopupSats: plan.carrierCeiling,
                                   maxFare,
@@ -823,7 +814,6 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 signed,
                 senderInputs: quoted.senderInputs.map(fundingInputToWire),
                 serverKey: hex.encode(ctx.serverKey),
-                emulatorKey: hex.encode(ctx.emulatorKey),
                 serverUnrollScript: hex.encode(request.trustedServerUnrollScript),
                 hrp: ctx.hrp,
                 vtxoMinAmount: ctx.vtxoMinAmount.toString(),

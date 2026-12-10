@@ -44,8 +44,8 @@ describe("hexToBytes", () => {
     });
 
     it("rejects non-hex characters, naming the label", () => {
-        expect(() => hexToBytes("zz", "emulatorKey")).toThrow(/emulatorKey/);
-        expect(() => hexToBytes("00 11", "emulatorKey")).toThrow(/emulatorKey/);
+        expect(() => hexToBytes("zz", "serverKey")).toThrow(/serverKey/);
+        expect(() => hexToBytes("00 11", "serverKey")).toThrow(/serverKey/);
     });
 
     it("rejects uppercase hex, naming the label", () => {

@@ -1,20 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { ArkAddress } from "@arkade-os/sdk";
 import { hex } from "@scure/base";
+import { PROTOCOL_VERSION } from "@arkade-taxi/protocol";
 import { vetBitcoinTaxi, type TaxiInfo } from "../src/wallet/context";
 
 const serverKey = new Uint8Array(32).fill(1);
-const emulatorKey = new Uint8Array(32).fill(2);
 const receiverAddress = new ArkAddress(serverKey, new Uint8Array(32).fill(3), "tark").encode();
-const ctx = { serverKey, emulatorKey, hrp: "tark", dust: 330n, vtxoMinAmount: 1n };
+const ctx = { serverKey, hrp: "tark", dust: 330n, vtxoMinAmount: 1n };
 const info = (cap = "330") =>
     ({
-        protocolVersion: 1,
+        protocolVersion: PROTOCOL_VERSION,
         operatorKey: "44".repeat(32),
         serverKey: hex.encode(serverKey),
-        emulatorKey: hex.encode(emulatorKey),
         arkdUrl: "https://arkd.example",
-        emulatorUrl: "https://emulator.example",
         dust: "330",
         vtxoMinAmount: "1",
         maxPerPaymentTopupSats: cap,

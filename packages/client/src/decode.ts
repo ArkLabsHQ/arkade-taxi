@@ -42,9 +42,7 @@ export interface DecodedInfo {
     protocolVersion: number;
     operatorKey: Uint8Array;
     serverKey: Uint8Array;
-    emulatorKey: Uint8Array;
     arkdUrl: string;
-    emulatorUrl: string;
     dust: bigint;
     vtxoMinAmount: bigint;
     /** Left in wire form: a client accepts a fare by id and re-derives nothing
@@ -409,9 +407,7 @@ export function decodeInfo(info: InfoResponse): DecodedInfo {
             protocolVersion: uint(info.protocolVersion, "info.protocolVersion"),
             operatorKey: bytes32(info.operatorKey, "info.operatorKey"),
             serverKey: bytes32(info.serverKey, "info.serverKey"),
-            emulatorKey: bytes32(info.emulatorKey, "info.emulatorKey"),
             arkdUrl: str(info.arkdUrl, "info.arkdUrl"),
-            emulatorUrl: str(info.emulatorUrl, "info.emulatorUrl"),
             dust: satsFromWire(info.dust, "info.dust"),
             vtxoMinAmount: satsFromWire(info.vtxoMinAmount, "info.vtxoMinAmount"),
             // Kept in wire form: a client picks a fare by id and re-derives

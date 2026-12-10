@@ -33,7 +33,6 @@ export interface JointSignerBinding {
 }
 
 export interface JointPins {
-    readonly emulatorXOnly: string;
     readonly serverXOnly: string;
 }
 
@@ -149,7 +148,7 @@ interface TrustedGraphs {
     ark: Transaction;
     checkpoints: Transaction[];
     owners: readonly (string | null)[];
-    /** Unowned inputs the emulator packet gates. The rest are unowned because
+    /** Unowned inputs the script packet gates. The rest are unowned because
      * they are someone else's ordinary coin, and that holder signs them. */
     gated: ReadonlySet<number>;
 }
@@ -160,7 +159,7 @@ const gatedInputs = (ark: Transaction, owners: readonly (string | null)[]): Set<
         entries = Extension.fromTx(ark).getEmulatorPacket()?.entries ?? [];
     } catch (error) {
         if (error instanceof ExtensionNotFoundError) entries = [];
-        else return fail("graph carries no emulator packet", error);
+        else return fail("graph carries no script packet", error);
     }
     return new Set(entries.filter((e) => owners[e.vin] === null).map((e) => e.vin));
 };
@@ -214,7 +213,7 @@ const loadTrustedForSigning = async (
         }
     }
     try {
-        // Only where a signature would be ours to add or the emulator's: an
+        // Only where a signature would be ours to add or the operator's: an
         // ungated foreign input arrives signed, and that is the point of it. A
         // gated one may carry its caller's script-path signatures, verified below.
         for (let i = 0; i < trusted.ark.inputsLength; i++) {
@@ -403,7 +402,7 @@ const assertAccumulatedSigs = (
     for (let i = 0; i < trusted.ark.inputsLength; i++) {
         if (trusted.owners[i] === null) {
             // A gated input carries exactly the trusted graph's signatures (its
-            // caller's, if any) until the emulator signs it at submission. An
+            // caller's, if any) until the operator signs it at submission. An
             // ungated one is someone else's ordinary coin, which arrives signed
             // by its holder under a key we were never told, so it is left alone.
             if (!trusted.gated.has(i)) continue;
@@ -671,20 +670,20 @@ const assertPinnedComplete = (
 };
 
 /**
- * The tweaked emulator cosigner for every provider-gated input, keyed by vin.
+ * The script-tweaked operator cosigner for every provider-gated input, keyed by vin.
  *
- * The gating signal is the emulator packet, not the owner label: an unowned
+ * The gating signal is the script packet, not the owner label: an unowned
  * input is simply "not ours", and a generic fill carries unowned inputs that
  * are ordinary VTXOs their own holder signed. Each gated input is tweaked by
  * its OWN script, so one key cannot stand in for all of them — a chained rail
  * (an LN covenant and a FixedFloat covenant in one transaction) carries two.
  *
  * Empty means no input is gated, which is the arkd route and not an error. An
- * entry naming an input we own is a refusal: our coins are never emulator-gated.
+ * entry naming an input we own is a refusal: our coins are never script-gated.
  */
 export function providerCosignerKeys(args: {
     expected: JointGraph;
-    emulatorXOnly: string;
+    serverXOnly: string;
     template: string;
 }): Map<number, string> {
     checkIntegrity(args.expected, args.template);
@@ -694,13 +693,13 @@ export function providerCosignerKeys(args: {
             return Extension.fromTx(ark).getEmulatorPacket()?.entries ?? [];
         } catch (error) {
             if (error instanceof ExtensionNotFoundError) return [];
-            return fail("trusted graph carries no emulator packet", error);
+            return fail("trusted graph carries no script packet", error);
         }
     };
     const entries = read();
     const keys = new Map<number, string>();
     if (entries.length === 0) return keys;
-    const base = pinHex(args.emulatorXOnly, "emulator pin");
+    const base = pinHex(args.serverXOnly, "server pin");
     for (const entry of entries) {
         if (args.expected.inputOwners[entry.vin] !== null)
             return fail(`trusted graph gates input ${entry.vin}, which it owns`);
@@ -717,7 +716,7 @@ export function providerCosignerKeys(args: {
 /** The first gated input's cosigner; use the map for multiple gated inputs. */
 export function providerCosignerKey(args: {
     expected: JointGraph;
-    emulatorXOnly: string;
+    serverXOnly: string;
     template: string;
 }): string {
     const keys = providerCosignerKeys(args);
@@ -757,21 +756,20 @@ export async function submitJointFill(args: {
     }
     if (staged.txid !== prepared.txid) fail("prepared txid does not match its bytes");
     const ownerPins = normalizeOwnerKeys(args.ownerKeys, expected.inputOwners);
-    const emulatorPin = pinHex(pins.emulatorXOnly, "emulator pin");
     const serverPin = pinHex(pins.serverXOnly, "server pin");
     const providerPins = providerCosignerKeys({
         expected,
-        emulatorXOnly: pins.emulatorXOnly,
+        serverXOnly: pins.serverXOnly,
         template,
     });
     let response: { signedArkTx: string; signedCheckpointTxs: string[] };
     try {
         response = await provider.submitTx(staged.arkTx, [...staged.checkpointTxs]);
     } catch (error) {
-        throw new JointSubmissionAmbiguousError("emulator submitTx failed", { cause: error });
+        throw new JointSubmissionAmbiguousError("operator submitTx failed", { cause: error });
     }
     const invalid = (message: string, cause?: unknown): never => {
-        throw new JointSubmissionAmbiguousError(`emulator response ${message}`, { cause });
+        throw new JointSubmissionAmbiguousError(`operator response ${message}`, { cause });
     };
     if (
         !response ||
@@ -792,7 +790,7 @@ export async function submitJointFill(args: {
     const preparedCps = staged.checkpointTxs.map((c) => Transaction.fromPSBT(base64.decode(c)));
     if (signedArk.id !== staged.txid) invalid(`ark txid ${signedArk.id} is not ${staged.txid}`);
     try {
-        assertSameUnsignedTx(signedArk, trustedArk, "emulator arkTx");
+        assertSameUnsignedTx(signedArk, trustedArk, "operator arkTx");
         assertAllowedSighashTypes(signedArk, [SigHash.DEFAULT]);
     } catch (error) {
         invalid("arkTx alters the trusted graph", error);
@@ -802,19 +800,19 @@ export async function submitJointFill(args: {
         matched = matchServerCheckpoints(
             response.signedCheckpointTxs,
             preparedCps,
-            "emulator submitTx",
+            "operator submitTx",
         );
     } catch (error) {
         matched = invalid("checkpoints do not match", error);
     }
     try {
         for (const { server, local } of matched) {
-            assertSameUnsignedTx(server, local, "emulator checkpoint");
+            assertSameUnsignedTx(server, local, "operator checkpoint");
             assertAllowedSighashTypes(server, [SigHash.DEFAULT]);
         }
-        assertSigsPreserved(preparedArk, signedArk, "emulator arkTx");
+        assertSigsPreserved(preparedArk, signedArk, "operator arkTx");
         matched.forEach(({ server, local }, i) =>
-            assertSigsPreserved(local, server, `emulator checkpoint ${i}`),
+            assertSigsPreserved(local, server, `operator checkpoint ${i}`),
         );
         assertResponseSigs({
             signedArk,
@@ -824,7 +822,6 @@ export async function submitJointFill(args: {
             preparedCps,
             owners: [...expected.inputOwners],
             ownerPins,
-            emulatorPin,
             serverPin,
             providerPins,
         });
@@ -859,7 +856,6 @@ const assertResponseSigs = (args: {
     preparedCps: Transaction[];
     owners: readonly (string | null)[];
     ownerPins: Map<string, Set<string>>;
-    emulatorPin: string;
     serverPin: string;
     providerPins: ReadonlyMap<number, string>;
 }): void => {
@@ -871,25 +867,23 @@ const assertResponseSigs = (args: {
         preparedCps,
         owners,
         ownerPins,
-        emulatorPin,
         serverPin,
         providerPins,
     } = args;
     for (let i = 0; i < signedArk.inputsLength; i++) {
         if (owners[i] === null) continue;
         const pins = ownerPins.get(owners[i] as string);
-        if (!pins) throw new Error(`emulator arkTx input ${i} has no pinned owner`);
+        if (!pins) throw new Error(`operator arkTx input ${i} has no pinned owner`);
         const entries = tapScriptSigEntries(signedArk, i);
         for (const entry of entries) {
-            const cosigned = entry.pubKeyHex === emulatorPin || entry.pubKeyHex === serverPin;
-            if (!pins.has(entry.pubKeyHex) && !cosigned) {
+            if (!pins.has(entry.pubKeyHex) && entry.pubKeyHex !== serverPin) {
                 throw new Error(
-                    `emulator arkTx input ${i} carries a signature from unpinned key ${entry.pubKeyHex}`,
+                    `operator arkTx input ${i} carries a signature from unpinned key ${entry.pubKeyHex}`,
                 );
             }
         }
         for (const entry of entries) {
-            assertEntryValid(signedArk, trustedArk, i, entry, "emulator arkTx");
+            assertEntryValid(signedArk, trustedArk, i, entry, "operator arkTx");
         }
     }
     for (const [i, owner] of owners.entries()) {
@@ -902,7 +896,7 @@ const assertResponseSigs = (args: {
             // against a pin — an under-signed one only fails submission, and it
             // fails atomically, so the loan is never half-made.
             for (const entry of entries) {
-                assertEntryValid(signedArk, trustedArk, i, entry, `emulator arkTx foreign ${i}`);
+                assertEntryValid(signedArk, trustedArk, i, entry, `operator arkTx foreign ${i}`);
             }
             continue;
         }
@@ -920,53 +914,48 @@ const assertResponseSigs = (args: {
             }
         }
         for (const entry of entries) {
-            assertEntryValid(signedArk, trustedArk, i, entry, `emulator arkTx provider ${i}`);
+            assertEntryValid(signedArk, trustedArk, i, entry, `operator arkTx provider ${i}`);
         }
     }
     const serverByTxid = new Map(matched.map((m) => [m.local.id, m.server] as const));
     preparedCps.forEach((local, i) => {
         const server = serverByTxid.get(local.id);
-        if (!server) throw new Error(`emulator checkpoint ${i} is missing from the response`);
+        if (!server) throw new Error(`operator checkpoint ${i} is missing from the response`);
         if (owners[i] === null) {
             const cpEntries = tapScriptSigEntries(server, 0);
             const providerPin = providerPins.get(i);
             if (providerPin === undefined) {
                 for (const entry of cpEntries)
-                    assertEntryValid(server, local, 0, entry, `emulator checkpoint ${i}`);
+                    assertEntryValid(server, local, 0, entry, `operator checkpoint ${i}`);
                 return;
             }
             const pinned = (key: string) => key === providerPin || key === serverPin;
             if (!cpEntries.some((entry) => pinned(entry.pubKeyHex))) {
-                throw new Error(`emulator checkpoint ${i} carries no server or emulator signature`);
+                throw new Error(`operator checkpoint ${i} carries no server or provider signature`);
             }
             const prepared = signerKeys(local, 0);
             for (const entry of cpEntries) {
-                const cosigned =
-                    entry.pubKeyHex === emulatorPin ||
-                    pinned(entry.pubKeyHex) ||
-                    prepared.has(entry.pubKeyHex);
-                if (!cosigned) {
+                if (!pinned(entry.pubKeyHex) && !prepared.has(entry.pubKeyHex)) {
                     throw new Error(
-                        `emulator checkpoint ${i} carries a signature from unpinned key ${entry.pubKeyHex}`,
+                        `operator checkpoint ${i} carries a signature from unpinned key ${entry.pubKeyHex}`,
                     );
                 }
-                assertEntryValid(server, local, 0, entry, `emulator checkpoint ${i}`);
+                assertEntryValid(server, local, 0, entry, `operator checkpoint ${i}`);
             }
             return;
         }
         const pins = ownerPins.get(owners[i] as string);
-        if (!pins) throw new Error(`emulator checkpoint ${i} has no pinned owner`);
+        if (!pins) throw new Error(`operator checkpoint ${i} has no pinned owner`);
         const cpEntries = tapScriptSigEntries(server, 0);
         for (const entry of cpEntries) {
-            const cosigned = entry.pubKeyHex === emulatorPin || entry.pubKeyHex === serverPin;
-            if (!pins.has(entry.pubKeyHex) && !cosigned) {
+            if (!pins.has(entry.pubKeyHex) && entry.pubKeyHex !== serverPin) {
                 throw new Error(
-                    `emulator checkpoint ${i} carries a signature from unpinned key ${entry.pubKeyHex}`,
+                    `operator checkpoint ${i} carries a signature from unpinned key ${entry.pubKeyHex}`,
                 );
             }
         }
         for (const entry of cpEntries) {
-            assertEntryValid(server, local, 0, entry, `emulator checkpoint ${i}`);
+            assertEntryValid(server, local, 0, entry, `operator checkpoint ${i}`);
         }
     });
 };

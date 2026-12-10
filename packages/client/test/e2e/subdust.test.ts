@@ -6,11 +6,9 @@ import {
     InMemoryContractRepository,
     InMemoryWalletRepository,
     ArkAddress,
-    REGTEST_EMULATOR_PUBKEY,
     RestIndexerProvider,
     RestArkProvider,
     SingleKey,
-    toXOnlySignerHex,
     Wallet,
 } from "@arkade-os/sdk";
 import {
@@ -71,14 +69,8 @@ describe("Taxi exact sub-dust payment on arkade-regtest", () => {
     let network: string;
     let context: Awaited<ReturnType<typeof getContext>>;
 
-    const getContext = async () => {
-        const info = await sender.arkProvider.getInfo();
-        return arkadeContextOf(
-            info,
-            async () => 0,
-            hex.decode(toXOnlySignerHex(REGTEST_EMULATOR_PUBKEY)),
-        );
-    };
+    const getContext = async () =>
+        arkadeContextOf(await sender.arkProvider.getInfo(), async () => 0);
 
     beforeAll(async () => {
         [sender, receiver] = await Promise.all([wallet(), wallet()]);

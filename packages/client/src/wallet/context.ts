@@ -19,7 +19,6 @@ export type ProbeRefusal =
     | "unreachable"
     | "operator-key-mismatch"
     | "server-key-mismatch"
-    | "emulator-key-mismatch"
     | "network-mismatch"
     | "paused"
     | "asset-not-served"
@@ -40,7 +39,6 @@ export type LocktimeDomain = "height" | "time";
 /** What the running wallet already trusts. */
 export interface ArkadeContext {
     serverKey: Uint8Array;
-    emulatorKey: Uint8Array;
     hrp: string;
     dust: bigint;
     vtxoMinAmount: bigint;
@@ -77,7 +75,6 @@ export const arkadeContextOf = (
         "network" | "signerPubkey" | "dust" | "vtxoMinAmount" | "vtxoTreeExpiry"
     >,
     tipHeight: () => Promise<number>,
-    emulatorKey: Uint8Array,
 ): ArkadeContext => {
     const network = info.network as NetworkName;
     // A coin's expiry follows the batch expiry, which arkd counts in blocks below 512.
@@ -85,7 +82,6 @@ export const arkadeContextOf = (
         info.vtxoTreeExpiry !== undefined && info.vtxoTreeExpiry < 512n ? "height" : "time";
     return {
         serverKey: hex.decode(toXOnlySignerHex(info.signerPubkey)),
-        emulatorKey,
         hrp: getNetwork(network).hrp,
         dust: info.dust,
         vtxoMinAmount: info.vtxoMinAmount,
@@ -205,7 +201,6 @@ const vetInfo = (
     if (taxi.operatorKey !== undefined && info.operatorKey !== taxi.operatorKey)
         return refuse("operator-key-mismatch");
     if (info.serverKey !== hex.encode(ctx.serverKey)) return refuse("server-key-mismatch");
-    if (info.emulatorKey !== hex.encode(ctx.emulatorKey)) return refuse("emulator-key-mismatch");
     if (hrpOf(ctx.receiverAddress) !== ctx.hrp) return refuse("network-mismatch");
     if (info.paused) return refuse("paused");
     const rule = ruleFor(info, ctx.assetId);
@@ -247,10 +242,7 @@ export const probeOwnTaxi = async (url: string, ctx: TaxiProbeContext): Promise<
         : { ok: false, reason: "unreachable" };
 };
 
-type BitcoinTaxiContext = Pick<
-    ArkadeContext,
-    "serverKey" | "emulatorKey" | "hrp" | "dust" | "vtxoMinAmount"
->;
+type BitcoinTaxiContext = Pick<ArkadeContext, "serverKey" | "hrp" | "dust" | "vtxoMinAmount">;
 
 export type BitcoinTaxiOffer =
     | {
@@ -274,7 +266,6 @@ export const vetBitcoinTaxi = (
     if (ask.operatorKey && info.operatorKey !== ask.operatorKey)
         return refuse("operator-key-mismatch");
     if (info.serverKey !== hex.encode(ctx.serverKey)) return refuse("server-key-mismatch");
-    if (info.emulatorKey !== hex.encode(ctx.emulatorKey)) return refuse("emulator-key-mismatch");
     if (hrpOf(ask.receiverAddress) !== ctx.hrp) return refuse("network-mismatch");
     if (wireUnits(info.dust) !== ctx.dust || wireUnits(info.vtxoMinAmount) !== ctx.vtxoMinAmount)
         return refuse("carrier-limits-mismatch");

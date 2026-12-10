@@ -7,7 +7,7 @@
  * of bug that only shows up on a large payment.
  */
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 export {
     assetIdFromWire,
@@ -51,15 +51,12 @@ export interface InfoResponse {
     protocolVersion: number;
     /** Payout destination for every covenant repayment. Never a signer. */
     operatorKey: string;
-    /** Arkade Service key, present in every leaf but the emergency exit. The
-     * client MUST check this against the arkd it already trusts; otherwise an
-     * operator could name a service it controls and the address check would be
-     * self-consistent and worthless. */
+    /** Arkade operator key: every leaf but the emergency exit names it, tweaked
+     * by that leaf's Arkade Script. The client MUST check this against the arkd it
+     * already trusts; otherwise an operator could name a service it controls and
+     * the address check would be self-consistent and worthless. */
     serverKey: string;
-    /** Emulator key the covenant leaves are tweaked from. Same warning. */
-    emulatorKey: string;
     arkdUrl: string;
-    emulatorUrl: string;
     dust: string;
     vtxoMinAmount: string;
     /** What this operator serves and on what terms, per asset. */

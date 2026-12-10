@@ -31,7 +31,6 @@ export const ClientErrorCode = {
 export const VerificationErrorCode = {
     ProtocolVersion: "PROTOCOL_VERSION_MISMATCH",
     ServerKey: "UNTRUSTED_SERVER_KEY",
-    EmulatorKey: "UNTRUSTED_EMULATOR_KEY",
     OperatorKey: "OPERATOR_KEY_MISMATCH",
     ReceiverKey: "RECEIVER_KEY_MISMATCH",
     SenderKey: "SENDER_KEY_MISMATCH",

@@ -18,7 +18,7 @@ export interface JointGraph {
 //   u32be(count) || for each checkpoint: u32be(len) || unsignedPsbtBytes(cp_i)
 //   u32be(count) || for each owner: 0x00, or 0x01 || u32be(len) || utf8(owner)
 // Unsigned PSBT bytes (not consensus bytes) keep tap leaves, the declared
-// sighash and the emulator/asset packets inside the commitment, and strip
+// sighash and the script/asset packets inside the commitment, and strip
 // only signatures — so the id verifies at every signing round.
 export function digestJointGraph(plan: Omit<JointGraph, "graphId">, template: string): string {
     const parts: Uint8Array[] = [];

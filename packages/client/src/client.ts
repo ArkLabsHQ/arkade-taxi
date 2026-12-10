@@ -368,7 +368,6 @@ export class TaxiClient {
                         quote,
                         info,
                         trustedServerKey: request.trustedServerKey,
-                        trustedEmulatorKey: request.trustedEmulatorKey,
                         dust: request.dust,
                         vtxoMinAmount: request.vtxoMinAmount,
                         hrp: request.hrp,
@@ -845,8 +844,6 @@ async function preflightReceiveRequest(request: RequestVerifiedReceiveQuoteArgs)
                 request.fareId.length > 128)) ||
         !(request.trustedServerKey instanceof Uint8Array) ||
         request.trustedServerKey.length !== 32 ||
-        !(request.trustedEmulatorKey instanceof Uint8Array) ||
-        request.trustedEmulatorKey.length !== 32 ||
         typeof request.hrp !== "string" ||
         !request.hrp.length ||
         typeof request.dust !== "bigint" ||
@@ -867,11 +864,10 @@ async function preflightReceiveRequest(request: RequestVerifiedReceiveQuoteArgs)
         );
     try {
         validatePubkey(request.trustedServerKey, PubT.schnorr);
-        validatePubkey(request.trustedEmulatorKey, PubT.schnorr);
     } catch (cause) {
         throw new TaxiError(
             ClientErrorCode.InvalidResponse,
-            "taxi: trusted server or emulator key is not a curve point",
+            "taxi: trusted server key is not a curve point",
             { cause },
         );
     }

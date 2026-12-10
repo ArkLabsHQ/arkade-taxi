@@ -33,7 +33,7 @@ type FareSpec =
           assetId: { txid: Uint8Array; groupIndex: number };
       };
 
-// Real curve points: computeArkadeScriptPublicKey lifts the emulator key to do
+// Real curve points: computeArkadeScriptPublicKey lifts the server key to do
 // point addition, so 32 arbitrary bytes fail with "cannot find square root".
 const xonly = (fill: number) =>
     SingleKey.fromPrivateKey(new Uint8Array(32).fill(fill)).xOnlyPublicKey();
@@ -42,7 +42,6 @@ export const receiverKey = await xonly(1);
 export const senderKey = await xonly(2);
 export const operatorKey = operatorTree.tweakedPublicKey;
 export const serverKey = await xonly(4);
-export const emulatorKey = await xonly(5);
 export const otherKey = await xonly(6);
 export const operatorSignerKey = await xonly(7);
 
@@ -84,7 +83,7 @@ export const params = (): CovenantParamsValue => ({
 
 export const addressFor = (
     p: DustCovenantParams,
-    keys: { serverKey: Uint8Array; emulatorKey: Uint8Array } = { serverKey, emulatorKey },
+    keys: { serverKey: Uint8Array } = { serverKey },
 ): string =>
     new DustCovenantScript({ ...keys, params: p, vtxoMinAmount: VTXO_MIN })
         .address(HRP, keys.serverKey)
@@ -94,9 +93,7 @@ export const info = (): InfoResponse => ({
     protocolVersion: PROTOCOL_VERSION,
     operatorKey: bytesToHex(operatorKey),
     serverKey: bytesToHex(serverKey),
-    emulatorKey: bytesToHex(emulatorKey),
     arkdUrl: "https://arkd.example",
-    emulatorUrl: "https://emulator.example",
     dust: "330",
     vtxoMinAmount: "10",
     assetRules: [],
@@ -187,7 +184,6 @@ export const args = (): VerifyQuoteArgs => ({
         minLocktime: BigInt(NOW),
     },
     trustedServerKey: serverKey,
-    trustedEmulatorKey: emulatorKey,
     vtxoMinAmount: VTXO_MIN,
     hrp: HRP,
     now: NOW,
