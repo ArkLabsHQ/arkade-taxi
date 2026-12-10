@@ -322,15 +322,31 @@ state. Repeated lockup POSTs must carry the identical signed envelope. A
 successful rescan/retry response means the operation was accepted, not that
 financial recovery is complete.
 
-For `locking`, the worker resumes `claimed`, `prepared` or `responded` facts.
-A lost submit response can be reconciled by authenticated lookup of the exact
-pending signed graph. `failed` phases require diagnosis; the
+For `locking`, the worker resumes `claimed` or `prepared` facts. A lost submit
+reply needs no lookup: arkd finalizes the lockup inside `submitTx`, so an
+indexed output at the expected outpoint is the whole proof, and the worker reads
+it rather than the error. `failed` phases require diagnosis; the
 service will not manufacture missing signed facts. For `recovering`, a
 `prepared` graph survives a timeout and restart; a `responded` one, which arkd
 has signed, is finished by `finalizeTx` alone; a `submitted` graph waits for
 canonical observation. Do not edit leases, phases or signed artifacts by hand.
 For a spent covenant still shown active, rescan and inspect the actual spending
 transaction. The watcher verifies its leaf and outputs before classifying it.
+
+`lockup_submission_input_conflict` means an input of the lockup was spent by a
+different Arkade transaction, so that graph can never confirm. The phase goes to
+`failed` and admission pauses.
+
+`lockup_submission_pending_unfinalized` means arkd reports the lockup's inputs
+spent by the Taxi's own txid while the output is still absent. One observation
+cannot separate projection lag from a transaction arkd accepted and never
+finalized, so the Taxi keeps observing and resending the identical payload with
+backoff, and admission stays open. Lag clears within an attempt or two. A code
+that survives many attempts is the residual case: only arkd can reach that
+state and only arkd can leave it, because the Taxi never received the signed
+checkpoints that would finalize it. Read a persistent one as an alarm on arkd
+rather than a Taxi fault; there is no Taxi-side step that resolves it, and the
+retries continue on their own.
 
 `recovery_response_lost` means arkd accepted a reclaim whose submit answer was
 lost before the Taxi recorded it. arkd refuses the same graph as `duplicated
