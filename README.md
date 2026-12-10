@@ -5,8 +5,8 @@ Dust-free transfers on Arkade. An operator fronts the dust unit; a covenant guar
 Taxi provides joint-funded lockups, wallet-side claims and refunds, durable
 submission, canonical spend observation, and automatic recovery. It runs as one
 Docker service with SQLite on persistent `/data`. See the [runbook](docs/runbook.md)
-for deployment and recovery operations and [release verification](#release-verification)
-for the production gate.
+for deployment and recovery operations and [verification](#verification) for the
+acceptance gate.
 
 ## The problem
 
@@ -159,9 +159,9 @@ install with `pnpm install --frozen-lockfile`. The E2E harness builds and packs 
 client, covenant and protocol packages, then installs those exact tarballs in a
 fresh consumer and verifies their identity and resolution before testing.
 
-Taxi's client, covenant, protocol and service packages share version `2.0.0`.
-It speaks wire protocol version 2 and derives new covenant addresses, so a 1.x
-client and a 2.0 service refuse each other; see the [changelog](CHANGELOG.md).
+Taxi is unreleased: every package is version `0.0.0`. Use client, covenant and
+protocol packages built from the same commit as the service; the client refuses a
+service that speaks a different wire `protocolVersion`.
 Worker wallets require the same SDK version in the page and worker. Reload
 existing tabs after updating the worker so both sides use the scoped requests.
 
@@ -178,14 +178,14 @@ The engine run executes the leaves in the pinned Arkade Script engine, the one
 arkd's signer runs, rather than comparing bytes, so it fails when a leaf's
 semantics change while its bytes still match a stale fixture.
 
-## Release verification
+## Verification
 
 The covenant is compiled from `contracts/dust_covenant.ark` and its committed
 artifact is diffed on every CI run; `test/vectors.json` pins the leaf bytes
 and addresses for every shape the covenant takes. The mutation guards were each
 observed to fail before being reverted.
 
-The production release gate additionally runs real joint lockups, all claim and
+The acceptance gate additionally runs real joint lockups, all claim and
 refund paths, premature and eligible recovery, lost responses, duplicate POSTs,
 restarts, provider outages and pre-expiry warning/critical recovery against a
 fresh, unpinned `ArkLabsHQ/arkade-regtest` `master` checkout, with arkd,

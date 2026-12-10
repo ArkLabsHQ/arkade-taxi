@@ -6,12 +6,12 @@ import { distMismatch } from "../lib/package-checks.mjs";
 const at = (...parts: string[]) => resolve(import.meta.dirname, "../..", ...parts);
 
 describe("what a package packs", () => {
-    it("keeps every Taxi package on one release version", () => {
+    it("keeps every Taxi package on one version", () => {
         const read = (path: string) => JSON.parse(readFileSync(path, "utf8"));
-        const release = read(at("package.json")).version;
+        const version = read(at("package.json")).version;
         for (const entry of readdirSync(at("packages"), { withFileTypes: true }))
             if (entry.isDirectory())
-                expect(read(at("packages", entry.name, "package.json")).version).toBe(release);
+                expect(read(at("packages", entry.name, "package.json")).version).toBe(version);
     });
 
     const fixture = (sources: string[], mapped: string[]) => {

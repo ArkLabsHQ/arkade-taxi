@@ -24,6 +24,6 @@ ambiguous response requires reconciliation; do not build a replacement spend
 from the same inputs. The Taxi returns status rather than signed PSBTs. The
 receiver verifies the incoming covenant before claiming.
 
-Use the Taxi `2.0.0` client with a 2.0 service. The claim and send helpers,
+Use a client built from the same Taxi commit as the service. The claim and send helpers,
 transfer builder and sponsored-transfer builder share this protocol.
 See [the wire protocol](protocol.md#post-v1fills) for the request and validation rules.

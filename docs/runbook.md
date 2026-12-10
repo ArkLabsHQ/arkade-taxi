@@ -71,19 +71,19 @@ raw claims, receiver keys, proofs and exception payloads are not logged.
 
 ## Deployment
 
-### First 2.0 deployment
+### First deployment
 
-Taxi has one initial schema. Start 2.0.0 with a new database path and the matching
-`2.0.0` client, covenant and protocol packages. Existing development or unsupported
-databases, and any database created before the [schema runner](#schema-migrations),
-which includes every 1.x database, are refused without schema or data conversion.
+Taxi has one initial schema. Start with a new database path and client, covenant
+and protocol packages built from the service's commit. Existing development
+databases, including any created before the [schema runner](#schema-migrations),
+are refused without schema or data conversion.
 Preserve any development records needed for investigation; the service does not
 erase them automatically.
 
 Verify the tested image, package hashes, policy, startup reconciliation and
 readiness before admitting payments. Keep the database on its persistent volume.
 
-Build and verify the release before admitting funds:
+Build and verify the image before admitting funds:
 
 ```bash
 pnpm -r build
@@ -92,7 +92,7 @@ pnpm test
 pnpm format:check
 pnpm e2e:stack
 node e2e/assert-ran.mjs e2e-results.json
-docker build -t arkade-taxi:release-candidate .
+docker build -t arkade-taxi:local .
 ```
 
 The complete E2E uses the production image and packed client. Retain
@@ -118,10 +118,10 @@ docker run --name taxi --restart unless-stopped \
   --env TAXI_ADMIN_PORT=8081 \
   -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:8081:8081 \
-  arkade-taxi:release-candidate
+  arkade-taxi:local
 ```
 
-Use an immutable image digest for deployed releases. The image runs as
+Deploy by immutable image digest, not by tag. The image runs as
 `10001:10001`, defaults to `/data/taxi.db`, and starts `dist/cli.js serve`.
 Graceful termination drains owned work and preserves durable intents. Do not
 start another writer against the same database during shutdown or restore.
@@ -212,8 +212,8 @@ To change the schema, add `packages/db/src/migrations/0002_<name>.ts` exporting
 `migrations/index.ts`, and pin its checksum in `packages/db/test/migrate.test.ts`.
 Never edit a migration that has shipped: every start checks its checksum. There
 is no down path, so [back up](#backup-and-restore) the database before deploying
-a build that adds one. `0001` is frozen from the first tagged release that ships the
-runner; until then 2.0.0 edits it in place, and every later change adds `0002`.
+a build that adds one. `0001` is edited in place until the first production
+deployment; from then on it is frozen, and every change adds `0002`.
 
 ## Liveness, readiness and first admission
 

@@ -123,14 +123,12 @@ owned child processes before cleanup. Linux uses each command's exact process
 group; Windows uses its exact PID tree. If termination cannot be confirmed
 within the bound, cleanup fails closed, records the retained run root in the
 redacted failure artifact and skips resource deletion. A normal full run is the
-release gate; do not induce cancellation in a funded acceptance run.
+merge gate; do not induce cancellation in a funded acceptance run.
 
-## Required CI and release gate
+## Required CI gate
 
 Pull requests and pushes to `main` call the reusable E2E workflow from
-`ci.yml`. Release tags call the same workflow from `release.yml`; both the image
-and package publication jobs depend on that E2E job. Manual dispatch remains
-available for the complete suite.
+`ci.yml`. Manual dispatch remains available for the complete suite.
 
 CI checks out `ArkLabsHQ/arkade-regtest` at unpinned `master` with depth one and
 prints the resolved commit. The isolated harness records its actual resolved
@@ -248,7 +246,7 @@ deployed Arkade Service's special covenant settlement is an external
 assumption; this suite exercises that deployment behavior and does not imply
 that Taxi implements upstream settlement or a dedicated forfeit mechanism.
 
-Before release, record `pnpm view @arkade-os/sdk version dist-tags --json`.
+Before deploying, record `pnpm view @arkade-os/sdk version dist-tags --json`.
 The harness always clones master afresh; read the tested SHA from the current
 `stack.json` and retain it with all 34 passing assertions. Capture the existing
 default project's container, volume and network inventory before and after, and

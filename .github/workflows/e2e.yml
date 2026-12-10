@@ -65,7 +65,7 @@ jobs:
                   done
                   exit 1
 
-            - name: Build packages for the release tarballs
+            - name: Build packages for the packed tarballs
               run: pnpm -r build
 
             - name: Run the complete production-artifact E2E suite
