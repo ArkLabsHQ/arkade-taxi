@@ -2025,6 +2025,11 @@ const BLOCKER_GROUPS = [
         "covenant_terminal_evidence_unavailable",
     ],
     [
+        "A payment's coin was spent by a transaction the Arkade server has not finalized. Nothing is paused; the Taxi keeps checking." +
+            ATTENTION,
+        "covenant_spend_unfinalized",
+    ],
+    [
         "A fill has an unresolved submission. Its coins stay reserved until reconciled.",
         "fill_liability_unresolved",
     ],

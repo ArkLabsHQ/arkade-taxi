@@ -2190,6 +2190,7 @@ describe("a client-built claim, classified by the server watcher", () => {
                 arkTxId: ark.id,
                 status: { confirmed: false, isLeaf: false },
             },
+            { ...t.coin, txid: ark.id, vout: 0 },
         ];
         const indexer: Deps["indexer"] = {
             getVtxos: async (options) => ({

@@ -750,7 +750,7 @@ describe("renewed covenant recovery", () => {
             assets,
         } as unknown as VirtualCoin;
         const indexer = {
-            getVtxos: async () => ({ vtxos: [] }),
+            getVtxos: async () => ({ vtxos: [{ txid: coin.arkTxId, vout: 0 } as VirtualCoin] }),
             getVirtualTxs: async () => ({ txs: [arkTx, checkpoint] }),
         };
         return classifyObservedSpend(
