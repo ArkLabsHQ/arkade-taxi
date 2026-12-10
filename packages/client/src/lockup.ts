@@ -16,6 +16,7 @@ import {
     UnknownPacket,
     VtxoScript,
     VtxoTaprootTree,
+    OperatorKeyTweak,
     asset,
     assertAllowedSighashTypes,
     isBatchSignable,
@@ -262,7 +263,7 @@ export function jointTxChecks(reject: (detail: string) => never) {
         exactKeys(
             wire,
             ["txid", "vout", "value", "tapTree", "spendLeaf", "expiry"],
-            ["assetPacket"],
+            ["assetPacket", "operatorKeyTweaks"],
             label,
         );
         const expiry = record(wire.expiry, `${label}.expiry`);
@@ -326,6 +327,7 @@ export function jointTxChecks(reject: (detail: string) => never) {
         operatorKey: Uint8Array,
     ): VtxoScript => {
         if (input.assetPacket) reject("operator funding cannot carry assets");
+        if (input.operatorKeyTweaks) reject("operator funding cannot carry key tweaks");
         const closure = attempt("operator funding multisig", () =>
             MultisigTapscript.decode(input.spendLeaf),
         );
@@ -375,6 +377,10 @@ export function jointTxChecks(reject: (detail: string) => never) {
                 tapLeafScript: [checkpointTree.findLeaf(hex.encode(input.spendLeaf))],
             });
             setArkPsbtField(expectedArk, index, VtxoTaprootTree, checkpointTree.encode());
+            // Byte-exact against `buildOffchainTx`: it reveals the hashes on the
+            // ark-tx input spending checkpoint `index`, not on the checkpoint.
+            if (input.operatorKeyTweaks)
+                setArkPsbtField(expectedArk, index, OperatorKeyTweak, input.operatorKeyTweaks);
         }
         for (const output of outputs) expectedArk.addOutput(output);
         expectedArk.addOutput(P2A);

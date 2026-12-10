@@ -323,9 +323,20 @@ const receiverInputSnapshot = (value: ReceiverWalletInput): ReceiverWalletInput 
     exactObjectKeys(
         snapshot.input as unknown as Record<string, unknown>,
         ["txid", "vout", "value", "tapTree", "tapLeafScript"],
-        ["assetPacket"],
+        ["assetPacket", "operatorKeyTweaks"],
         "receiver covenant-spend input",
     );
+    const tweaks = snapshot.input.operatorKeyTweaks;
+    // The SDK's own bounds, restated: `MAX_OPERATOR_KEY_TWEAKS` is not public.
+    if (
+        tweaks !== undefined &&
+        (!Array.isArray(tweaks) ||
+            Object.getPrototypeOf(tweaks) !== Array.prototype ||
+            !tweaks.length ||
+            tweaks.length > 16 ||
+            tweaks.some((hash) => !(hash instanceof Uint8Array) || hash.length !== 32))
+    )
+        reject("receiver input key tweaks must be 1 to 16 32-byte hashes");
     const selectedLeaf = snapshot.input.tapLeafScript;
     if (
         !Array.isArray(selectedLeaf) ||

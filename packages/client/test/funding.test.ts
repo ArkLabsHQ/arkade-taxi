@@ -99,6 +99,22 @@ describe("fundingInputsFromVtxos", () => {
         expect(() => client.fundingInputsFromVtxos([coin(), coin()])).toThrow(/duplicate/i);
     });
 
+    it("carries a contract coin's Arkade Script hashes and omits an empty set", () => {
+        const tweaks = [new Uint8Array(32).fill(7), new Uint8Array(32).fill(8)];
+        const [tweaked] = client.fundingInputsFromVtxos([{ ...coin(), operatorKeyTweaks: tweaks }]);
+        expect(tweaked.operatorKeyTweaks).toEqual(tweaks);
+        expect(
+            client.fundingInputsFromVtxos([{ ...coin(), operatorKeyTweaks: [] }])[0]
+                .operatorKeyTweaks,
+        ).toBeUndefined();
+    });
+
+    it("rejects a selected coin whose tweaks are not canonical hashes", () => {
+        expect(() =>
+            client.fundingInputsFromVtxos([{ ...coin(), operatorKeyTweaks: [new Uint8Array(31)] }]),
+        ).toThrow(/operatorKeyTweaks/);
+    });
+
     it("canonicalizes unordered asset balances without modifying the wallet", () => {
         const selected = coin();
         const ids = ["34", "12"].map((prefix) =>

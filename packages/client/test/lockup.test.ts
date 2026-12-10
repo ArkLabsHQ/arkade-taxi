@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
     Transaction,
     VtxoTaprootTree,
+    OperatorKeyTweak,
+    getArkPsbtFields,
+    setArkPsbtField,
     type BatchSignableIdentity,
     type Identity,
 } from "@arkade-os/sdk";
@@ -569,5 +572,82 @@ describe("merged operator payout", () => {
         );
         expect([0, 1, 2].map((i) => tx.getOutput(i).amount!)).toEqual([330n, 330n, 990n]);
         expect(() => verifyQuote(a)).not.toThrow();
+    });
+});
+
+describe("sender contract key tweaks", () => {
+    const tweaks = [new Uint8Array(32).fill(7)];
+    const tweaked = () => {
+        const senderInputs = fundingInputs().map((input) => ({
+            ...input,
+            operatorKeyTweaks: tweaks,
+        }));
+        return { ...args(), senderInputs, quote: quote(params(), { senderInputs }) };
+    };
+
+    it("accepts a lockup revealing exactly the hashes the sender's coin carries", () => {
+        const verified = verifyQuote(tweaked());
+        expect(
+            getArkPsbtFields(
+                Transaction.fromPSBT(
+                    base64.decode(decodeLockupEnvelope(verified.quote.unsignedLockupTx).arkTx),
+                ),
+                0,
+                OperatorKeyTweak,
+            ),
+        ).toEqual([tweaks]);
+    });
+
+    it("refuses a lockup that drops the hashes the sender declared", () => {
+        const a = tweaked();
+        a.quote = quote(params(), { senderInputs: fundingInputs() });
+        expect(() => verifyQuote(a)).toThrow(/sender funding evidence/);
+    });
+
+    it("refuses hashes the sender never declared", () => {
+        expect(() => verifyQuote({ ...tweaked(), senderInputs: fundingInputs() })).toThrow(
+            /sender funding evidence/,
+        );
+    });
+
+    it.each([
+        ["reveals hashes the declared evidence omits", args, tweaks[0]!],
+        ["reveals hashes other than the declared ones", tweaked, new Uint8Array(32).fill(9)],
+    ])("refuses a graph that %s", (_name, authorize, hash) => {
+        const a = authorize();
+        a.quote.unsignedLockupTx = mutateArk(
+            a.quote.unsignedLockupTx,
+            (tx) => {
+                const tree = getArkPsbtFields(tx, 0, VtxoTaprootTree)[0]!;
+                tx.updateInput(0, { unknown: undefined });
+                setArkPsbtField(tx, 0, VtxoTaprootTree, tree);
+                setArkPsbtField(tx, 0, OperatorKeyTweak, [hash]);
+            },
+            true,
+        );
+        a.quote.lockup = {
+            ...a.quote.lockup,
+            unsignedTxId: decodeLockupEnvelope(a.quote.unsignedLockupTx).unsignedTxId,
+        };
+        expect(() => verifyQuote(a)).toThrow(/Arkade transaction/);
+    });
+
+    it("refuses tweaks on an operator funding input", () => {
+        const a = args();
+        a.quote.unsignedLockupTx = rewrite(a.quote.unsignedLockupTx, (wire) => {
+            wire.operatorInputs[0]!.operatorKeyTweaks = [hex.encode(tweaks[0]!)];
+        });
+        expect(() => verifyQuote(a)).toThrow(/operator funding/);
+    });
+
+    // signLockup re-validates through frozen copies and byte-compares what it
+    // signed, so the field has to survive both.
+    it("signs a tweaked lockup and keeps the hashes on the signed transaction", async () => {
+        const verified = verifyQuote(tweaked());
+        const encoded = await signLockup({ verified, identity: senderIdentity });
+        const signed = Transaction.fromPSBT(base64.decode(decodeLockupEnvelope(encoded).arkTx));
+        expect(signed.getInput(0).tapScriptSig).toHaveLength(1);
+        expect(getArkPsbtFields(signed, 0, OperatorKeyTweak)).toEqual([tweaks]);
+        expect(assertSignedLockup(verified, encoded)).toBe(verified.quote.transferId);
     });
 });

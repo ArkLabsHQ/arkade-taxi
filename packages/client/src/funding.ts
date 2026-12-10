@@ -75,6 +75,9 @@ export function fundingInputsFromVtxos(vtxos: readonly ExtendedVirtualCoin[]): F
                 spendLeaf,
                 expiry,
                 ...(groups.length ? { assetPacket: asset.Packet.create(groups).serialize() } : {}),
+                ...(coin.operatorKeyTweaks?.length
+                    ? { operatorKeyTweaks: coin.operatorKeyTweaks.map((h) => Uint8Array.from(h)) }
+                    : {}),
             }),
         );
     });
