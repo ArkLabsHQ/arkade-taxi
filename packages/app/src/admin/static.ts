@@ -1958,13 +1958,11 @@ const BLOCKER_GROUPS = [
         "lockup_submission_invalid_prepared_artifact lockup_submission_invalid_persisted_envelope",
     ],
     [
-        "A payment's lockup coins were spent by another transaction, so the Taxi stopped sending it." +
-            ATTENTION,
+        "A payment's lockup coins were spent by another transaction; the Taxi keeps checking.",
         "lockup_submission_input_conflict",
     ],
     [
-        "The Arkade server holds a payment's lockup without finalizing it; the Taxi keeps checking." +
-            ATTENTION,
+        "The Arkade server holds a payment's lockup without finalizing it; the Taxi keeps checking.",
         "lockup_submission_pending_unfinalized",
     ],
     [

@@ -77,19 +77,21 @@ A leased background worker resumes only that persisted graph. It never inspects
 an error to decide what happened. When a reply does not name the expected txid,
 the worker reads the ledger instead: the expected output means final, unspent
 inputs mean arkd holds nothing and the identical payload is safe to resend, and
-an input spent by another transaction is a terminal conflict. Inputs spent by
-our own txid with no output yet are projection lag, which clears on the next
-attempt. Everything but a conflict retries the identical payload after bounded
-exponential backoff. A token-bound heartbeat renews ownership during slow
-signing and submission; losing the token prevents the worker from starting
-another effect or persisting its stale result.
+and an input spent by another transaction is a conflict that can never confirm.
+Inputs spent by our own txid with no output yet are projection lag, which clears
+on the next attempt. Every outcome but `finalized` retries the identical payload
+after bounded exponential backoff under its own failure code; none of them
+pauses admission, because a conflict can be an ordinary sender moving its own
+coin after signing. A token-bound heartbeat renews ownership during slow signing
+and submission; losing the token prevents the worker from starting another
+effect or persisting its stale result.
 
 The signed envelope is decoded strictly, rejects duplicate JSON keys, and is
 re-encoded with recursively sorted keys. Its digest covers exactly those
 canonical persisted bytes, so transport whitespace or valid outer-base64
 padding differences cannot strand a claim. A deterministic graph/signature
-validation failure, or an observed input conflict, changes the internal phase to
-`failed` and pauses admission instead of retrying. All local prepare failures,
+validation failure changes the internal phase to `failed` and pauses admission
+instead of retrying. All local prepare failures,
 including a signer rejection or a malformed, mutating, non-DEFAULT, or invalid
 signer result, are permanent because the SDK identity contract exposes no
 distinct transient signer-infrastructure error. A lost reply needs no readback:

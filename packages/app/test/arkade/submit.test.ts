@@ -512,7 +512,8 @@ describe("public provider submission", () => {
 
         await expect(submitter.submitPrepared(validated, prepared)).resolves.toBe("conflict");
         await expect(submitter.submit(validated)).rejects.toMatchObject({
-            permanentCode: "lockup_submission_input_conflict",
+            outcome: "conflict",
+            permanentCode: undefined,
         });
     });
 
@@ -1083,6 +1084,7 @@ describe("durable submission resumption", () => {
         workerId: string,
         facts: (validated: ValidatedLockupSubmission) => Partial<VirtualCoin>,
         reply?: Awaited<ReturnType<ArkProvider["submitTx"]>>,
+        only?: number[],
     ) => {
         const external = provider();
         if (reply) external.submitTx.mockResolvedValue(reply);
@@ -1102,7 +1104,9 @@ describe("durable submission resumption", () => {
             led.indexer,
         );
         const validated = submitter.validate(claimed, claimed.signedLockupEnvelope!);
-        for (const input of graphInputs(validated)) led.put(input, facts(validated));
+        const inputs = graphInputs(validated);
+        for (const [index, input] of inputs.entries())
+            led.put(input, only === undefined || only.includes(index) ? facts(validated) : {});
         const resumer = createSubmissionResumer({
             advances,
             submitter,
@@ -1112,7 +1116,7 @@ describe("durable submission resumption", () => {
             backoffSeconds: 1,
         });
         expect(await resumer.resume(claimed.id)).toBe(false);
-        return { advances, policy, db, id: claimed.id, external };
+        return { advances, policy, db, id: claimed.id, external, validated };
     };
 
     it("retries a reply naming another txid without pausing admission", async () => {
@@ -1142,16 +1146,29 @@ describe("durable submission resumption", () => {
         x.db.close();
     });
 
-    it("stops at an input conflict and pauses admission", async () => {
+    it("names an input conflict with its own failure code", async () => {
         const x = await observed("conflict-worker", () => ({
             isSpent: true,
             arkTxId: "ff".repeat(32),
         }));
         expect(x.advances.get(x.id)).toMatchObject({
-            submissionPhase: "failed",
             failureCode: "lockup_submission_input_conflict",
         });
-        expect(x.policy.get().paused).toBe(true);
+        x.db.close();
+    });
+
+    it("does not pause admission when only a sender input was spent elsewhere", async () => {
+        const sender = (await claimedAdvance()).senderKey;
+        expect(sender).toBeDefined();
+        const x = await observed(
+            "sender-conflict-worker",
+            () => ({ isSpent: true, arkTxId: "ff".repeat(32) }),
+            undefined,
+            [0],
+        );
+        expect(x.validated.senderInputIndexes).toContain(0);
+        expect(x.advances.get(x.id)?.failureCode).toBe("lockup_submission_input_conflict");
+        expect(x.policy.get().paused).toBe(false);
         x.db.close();
     });
     it("does not persist a provider result after heartbeat renewal loses its token", async () => {

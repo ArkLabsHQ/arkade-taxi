@@ -87,18 +87,24 @@ export class SubmissionAttemptError extends Error {
     }
 }
 
-/** An observed outcome that is not `finalized`. Only `conflict` is terminal. */
+/**
+ * An observed outcome that is not `finalized`.
+ *
+ * None of these pause admission. A conflict can be an ordinary sender moving its own coin
+ * after signing, so pausing on one would hand every quote-taker a kill switch.
+ */
 export class SubmissionOutcomeError extends SubmissionAttemptError {
     constructor(readonly outcome: Exclude<SubmissionOutcome, "finalized">) {
-        super(
-            "submit",
-            undefined,
-            new Error(`lockup submission observed as ${outcome}`),
-            outcome === "conflict" ? "lockup_submission_input_conflict" : undefined,
-        );
+        super("submit", undefined, new Error(`lockup submission observed as ${outcome}`));
         this.name = "SubmissionOutcomeError";
     }
 }
+
+const OUTCOME_CODES: Record<Exclude<SubmissionOutcome, "finalized">, string> = {
+    absent: "",
+    pending: "lockup_submission_pending_unfinalized",
+    conflict: "lockup_submission_input_conflict",
+};
 
 class PermanentPreparationError extends SubmissionAttemptError {
     constructor(cause: unknown) {
@@ -791,11 +797,10 @@ export function createSubmissionResumer(deps: {
                 id,
                 deps.workerId,
                 leaseToken,
-                // A pending that survives repeated attempts is a residual only arkd can
-                // cause: our exact graph accepted but never finalized.
-                cause instanceof SubmissionOutcomeError && cause.outcome === "pending"
-                    ? "lockup_submission_pending_unfinalized"
-                    : `lockup_submission_${phase}_ambiguous`,
+                // An observed outcome names itself, so a residual only arkd can cause is
+                // distinguishable from an ordinary ambiguous attempt.
+                (cause instanceof SubmissionOutcomeError && OUTCOME_CODES[cause.outcome]) ||
+                    `lockup_submission_${phase}_ambiguous`,
                 sanitizeOperationalError(cause, "submission attempt failed"),
                 at,
                 at + delay,
