@@ -356,8 +356,12 @@ export async function openLive() {
                                 await actors.sender.wallet.getSpendableVtxos({
                                     withRecoverable: false,
                                 })
-                            ).find((candidate: ExtendedVirtualCoin) => candidate.value > 0);
-                            if (!spare) throw new Error(`owned refund ${id}: no sender coin`);
+                            ).find(
+                                (candidate: ExtendedVirtualCoin) =>
+                                    candidate.value > 0 && !candidate.assets?.length,
+                            );
+                            if (!spare)
+                                throw new Error(`owned refund ${id}: no sats-only sender coin`);
                             const txid = await client.refund(
                                 transfer,
                                 actors.sender.identity,
