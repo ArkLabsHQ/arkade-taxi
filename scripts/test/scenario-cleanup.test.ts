@@ -59,6 +59,7 @@ it("attempts every owned advance even when the first refund fails", async () => 
     expect(attempts).toEqual(["first", "second"]);
     expect(error).toBeInstanceOf(AggregateError);
     expect((error as AggregateError).errors).toEqual([failure]);
+    expect((error as AggregateError).message).toContain(failure.message);
 });
 
 it("preserves the original assertion while recording a cleanup failure", async () => {

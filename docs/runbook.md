@@ -305,6 +305,10 @@ On a transfer, a positive sats fare is charged to the sender: the quote is
 refused unless the sender's own sats cover the dust carrier and the fare, and
 the lockup pays the fare to the operator out of the sender's change. A plain
 bitcoin transfer's payment is the sender's sats, so it cannot carry a sats fare.
+A sats fare is its own lockup output, so a covenant lockup quote refuses one
+priced below `dust` as `fare_unavailable`: price it at or above `dust`, or leave
+it at 0. This is the resolved fare, so a proportional rule whose `minUnits`
+lands under `dust` is refused too.
 Budget operator liquidity for the topup, asset-fare hosting sats and change
 requirements. A sender-funded asset fare is operator revenue too. Changing fare
 rules does not change these funding allocations.

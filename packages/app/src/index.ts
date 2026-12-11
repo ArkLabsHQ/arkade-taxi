@@ -109,6 +109,7 @@ export {
     SubmissionOutcomeError,
     validateLockupSubmission,
     type LockupSubmitter,
+    type ObservedSubmission,
     type PreparedLockupSubmission,
     type SubmissionResumer,
     type ValidatedLockupSubmission,

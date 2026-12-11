@@ -61,8 +61,14 @@ export interface LockupSubmitter {
     submitPrepared(
         validated: ValidatedLockupSubmission,
         prepared: PreparedLockupSubmission,
-    ): Promise<SubmissionOutcome>;
+    ): Promise<ObservedSubmission>;
     submit(validated: ValidatedLockupSubmission): Promise<{ arkTxid: string; outpoint: Outpoint }>;
+}
+
+/** The ledger's outcome decides; `refusal` is what arkd's submit threw, kept to explain it. */
+export interface ObservedSubmission {
+    outcome: SubmissionOutcome;
+    refusal?: unknown;
 }
 
 export interface PreparedLockupSubmission {
@@ -92,9 +98,14 @@ export class SubmissionAttemptError extends Error {
  * `conflict` here touches an operator input, which the reconciler reads for its pause.
  */
 export class SubmissionOutcomeError extends SubmissionAttemptError {
-    constructor(readonly outcome: Exclude<SubmissionOutcome, "finalized">) {
+    constructor(
+        readonly outcome: Exclude<SubmissionOutcome, "finalized">,
+        refusal?: unknown,
+    ) {
         super("submit", undefined, new Error(`lockup submission observed as ${outcome}`));
         this.name = "SubmissionOutcomeError";
+        if (refusal instanceof Error)
+            this.message = `lockup submission observed as ${outcome}; arkd answered ${String(refusal)}`;
     }
 }
 
@@ -594,14 +605,16 @@ export function createLockupSubmitter(deps: {
                 );
             }
             const expected = validated.outpoint.txid.toLowerCase();
+            let refusal: unknown;
             try {
                 const reply = await deps.provider.submitTx(
                     prepared.arkTx,
                     prepared.ownerCheckpoints,
                 );
-                if (reply?.arkTxid?.toLowerCase() === expected) return "finalized";
-            } catch {
+                if (reply?.arkTxid?.toLowerCase() === expected) return { outcome: "finalized" };
+            } catch (cause) {
                 // No error decides anything; the ledger does.
+                refusal = cause;
             }
             const observe = (inputs: ArkOutpoint[]) =>
                 observeSubmission(deps.indexer, {
@@ -624,13 +637,13 @@ export function createLockupSubmitter(deps: {
                 throw new SubmissionAttemptError("submit", undefined, cause);
             }
             if (senderSpent) throw new SenderInputSpentError();
-            return outcome;
+            return { outcome, refusal };
         },
 
         async submit(validated) {
             const prepared = await adapter.prepare(validated);
-            const outcome = await adapter.submitPrepared(validated, prepared);
-            if (outcome !== "finalized") throw new SubmissionOutcomeError(outcome);
+            const { outcome, refusal } = await adapter.submitPrepared(validated, prepared);
+            if (outcome !== "finalized") throw new SubmissionOutcomeError(outcome, refusal);
             return { arkTxid: validated.outpoint.txid, outpoint: validated.outpoint };
         },
     };
@@ -775,10 +788,10 @@ export function createSubmissionResumer(deps: {
                     arkTx: advance.preparedArkTx,
                     ownerCheckpoints: advance.preparedCheckpoints,
                 };
-                const outcome = await runLeased("prepared", () =>
+                const { outcome, refusal } = await runLeased("prepared", () =>
                     deps.submitter.submitPrepared(validated, prepared),
                 );
-                if (outcome !== "finalized") throw new SubmissionOutcomeError(outcome);
+                if (outcome !== "finalized") throw new SubmissionOutcomeError(outcome, refusal);
                 return deps.advances.recordSubmissionFinalized(
                     id,
                     deps.workerId,
