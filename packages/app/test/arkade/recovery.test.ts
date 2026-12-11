@@ -39,6 +39,8 @@ import {
     advance,
     config,
     fundingCoin,
+    operatorKey,
+    operatorPrivkey,
     operatorTree,
     NOW,
     senderTree,
@@ -289,15 +291,9 @@ const preparedRecovery = (row = sourceAdvance(), prevTx?: Uint8Array): Advance =
 
 const submittedRecovery = async (row = sourceAdvance(), prevTx?: Uint8Array): Promise<Advance> => {
     const prepared = preparedRecovery(row, prevTx);
-    const response = await signingOperator().submitTx(
-        prepared.recoveryPreparedArkTx!,
-        prepared.recoveryPreparedCheckpoints!,
-    );
     return {
         ...prepared,
         recoveryPhase: "submitted",
-        recoveryResponseArkTx: response.finalArkTx,
-        recoveryResponseCheckpoints: response.signedCheckpointTxs,
         recoveryTxid: prepared.recoveryExpectedTxid,
         recoverySubmittedAt: row.updatedAt,
     };
@@ -344,6 +340,37 @@ const startupError = (row: Advance): string | undefined => {
 const noIndexer = {
     getVirtualTxs: async () => ({ txs: [] as string[] }),
     getVtxos: async () => ({ vtxos: [] }),
+};
+
+const taxi = SingleKey.fromPrivateKey(operatorPrivkey);
+
+/** The indexer after a lost reply: it serves exactly these coins. */
+const ledger = (coins: Record<string, Partial<VirtualCoin>>) => ({
+    ...noIndexer,
+    getVtxos: vi.fn(async (options?: { outpoints?: { txid: string; vout: number }[] }) => ({
+        vtxos: (options?.outpoints ?? []).flatMap(({ txid, vout }) => {
+            const coin = coins[`${txid}:${vout}`];
+            return coin ? [{ txid, vout, ...coin } as VirtualCoin] : [];
+        }),
+    })),
+});
+
+const point = (outpoint?: { txid: string; vout: number }) => `${outpoint!.txid}:${outpoint!.vout}`;
+
+const unsigned = (psbt: string) => {
+    const tx = Transaction.fromPSBT(base64.decode(psbt));
+    tx.updateInput(0, { tapScriptSig: undefined });
+    return base64.encode(tx.toPSBT());
+};
+
+/** Signs as the Taxi, then as arkd: the graph a one-shot reclaim leaves on the ledger. */
+const reclaimedGraph = async (intent: RecoveryIntent) => {
+    const sign = async (psbt: string) =>
+        base64.encode((await taxi.sign(Transaction.fromPSBT(base64.decode(psbt)), [0])).toPSBT());
+    return signingOperator().submitTx(
+        await sign(intent.arkTx),
+        await Promise.all(intent.checkpoints.map(sign)),
+    );
 };
 
 /** A batch leaf holding the renewed covenant at vout 1, away from the lockup's vout 0. */
@@ -723,7 +750,7 @@ describe("renewed covenant recovery", () => {
             assets,
         } as unknown as VirtualCoin;
         const indexer = {
-            getVtxos: async () => ({ vtxos: [] }),
+            getVtxos: async () => ({ vtxos: [{ txid: coin.arkTxId, vout: 0 } as VirtualCoin] }),
             getVirtualTxs: async () => ({ txs: [arkTx, checkpoint] }),
         };
         return classifyObservedSpend(
@@ -737,7 +764,7 @@ describe("renewed covenant recovery", () => {
     it("has the watcher classify the signed reclaim of a successor as recovered", async () => {
         const { renewed, prevTx } = renewedCoin(sourceAdvance("time"));
         const intent = buildRecoveryIntent(renewed, config(), prevTx);
-        const signed = await signingOperator().submitTx(intent.arkTx, intent.checkpoints);
+        const signed = await reclaimedGraph(intent);
         await expect(
             classifyReclaim(renewed, signed.finalArkTx, signed.signedCheckpointTxs[0]!),
         ).resolves.toEqual({ kind: "recovered", txid: intent.expectedTxid });
@@ -750,10 +777,12 @@ describe("renewed covenant recovery", () => {
         advances.insert(row);
         const { renewed, psbt } = renewedCoin(row);
         expect(advances.recordCovenantRenewed(row.id, renewed.outpoint, NOW + 1)).toBe(true);
+        const operator = signingOperator();
         await createRecoveryRunner({
             advances,
-            ark: signingOperator(),
+            ark: operator,
             indexer: { ...noIndexer, getVirtualTxs: async () => ({ txs: [psbt] }) },
+            identity: taxi,
             config: config(),
             workerId: "worker",
             now: () => NOW + 100,
@@ -763,7 +792,8 @@ describe("renewed covenant recovery", () => {
 
         const reclaimed = advances.get(row.id)!;
         expect(reclaimed).toMatchObject({ state: "recovering", recoveryPhase: "submitted" });
-        const ark = Transaction.fromPSBT(base64.decode(reclaimed.recoveryResponseArkTx!));
+        const landed = await operator.submitTx.mock.results[0]!.value;
+        const ark = Transaction.fromPSBT(base64.decode(landed.finalArkTx));
         const source = Transaction.fromRaw(getArkPsbtFields(ark, 0, PrevArkTxField)[0]!);
         const [held] = Extension.fromTx(source).getAssetPacket()!.groups;
         const [moved] = Extension.fromTx(ark).getAssetPacket()!.groups;
@@ -779,12 +809,9 @@ describe("renewed covenant recovery", () => {
             [0, row.assetUnits],
         ]);
         await expect(
-            classifyReclaim(
-                reclaimed,
-                reclaimed.recoveryResponseArkTx!,
-                reclaimed.recoveryResponseCheckpoints![0]!,
-                [{ assetId: id, amount: row.assetUnits! }],
-            ),
+            classifyReclaim(reclaimed, landed.finalArkTx, landed.signedCheckpointTxs[0]!, [
+                { assetId: id, amount: row.assetUnits! },
+            ]),
         ).resolves.toEqual({ kind: "recovered", txid: ark.id });
     });
 
@@ -891,8 +918,6 @@ describe("startup recovery invariant", () => {
         ["expected txid", { recoveryExpectedTxid: "aa".repeat(32) }],
         ["prepared Arkade transaction", { recoveryPreparedArkTx: "ark" }],
         ["prepared checkpoints", { recoveryPreparedCheckpoints: [] }],
-        ["response Arkade transaction", { recoveryResponseArkTx: "ark" }],
-        ["response checkpoints", { recoveryResponseCheckpoints: [] }],
         ["recovery txid", { recoveryTxid: "aa".repeat(32) }],
         ["submitted time", { recoverySubmittedAt: 10 }],
         ["lease", { recoveryLeaseOwner: "worker" }],
@@ -910,7 +935,6 @@ describe("startup recovery invariant", () => {
     );
 
     it.each([
-        ["response", { recoveryResponseArkTx: "ark", recoveryResponseCheckpoints: [] }],
         ["txid", { recoveryTxid: "aa".repeat(32) }],
         ["submitted time", { recoverySubmittedAt: 10 }],
         ["partial lease", { recoveryLeaseOwner: "worker" }],
@@ -1220,7 +1244,6 @@ describe("startup recovery invariant", () => {
     });
 
     it.each([
-        ["response", { recoveryResponseArkTx: "ark", recoveryResponseCheckpoints: [] }],
         ["txid", { recoveryTxid: "aa".repeat(32) }],
         ["submitted time", { recoverySubmittedAt: 10 }],
         ["partial prepared", { recoveryGraphDigest: "aa".repeat(32) }],
@@ -1246,15 +1269,9 @@ describe("startup recovery invariant", () => {
 
     it("accepts exact prepared, submitted, and failed phase matrices", async () => {
         const prepared = preparedRecovery();
-        const response = await signingOperator().submitTx(
-            prepared.recoveryPreparedArkTx!,
-            prepared.recoveryPreparedCheckpoints!,
-        );
         const submitted = {
             ...prepared,
             recoveryPhase: "submitted" as const,
-            recoveryResponseArkTx: response.finalArkTx,
-            recoveryResponseCheckpoints: response.signedCheckpointTxs,
             recoveryTxid: prepared.recoveryExpectedTxid,
             recoverySubmittedAt: NOW,
         };
@@ -1488,14 +1505,15 @@ describe("durable recovery runner", () => {
             const response = new Promise<never>((_, fail) => {
                 reject = fail;
             });
-            const ark = {
-                submitTx: vi.fn(() => response),
-                finalizeTx: vi.fn(),
-            } as unknown as Pick<ArkProvider, "submitTx" | "finalizeTx">;
+            const ark = { submitTx: vi.fn(() => response) } as unknown as Pick<
+                ArkProvider,
+                "submitTx"
+            >;
             const runner = createRecoveryRunner({
                 advances,
                 ark,
                 indexer: noIndexer,
+                identity: taxi,
                 config: config(),
                 workerId: "worker",
                 now: () => 100,
@@ -1503,8 +1521,7 @@ describe("durable recovery runner", () => {
                 backoffSeconds: 1,
             });
             const pending = runner.recover(row);
-            await Promise.resolve();
-            expect(ark.submitTx).toHaveBeenCalledOnce();
+            await vi.waitFor(() => expect(ark.submitTx).toHaveBeenCalledOnce());
             expect(vi.getTimerCount()).toBeGreaterThan(0);
             runner.stop();
             expect(vi.getTimerCount()).toBe(0);
@@ -1521,16 +1538,14 @@ describe("durable recovery runner", () => {
         const advances = new AdvanceRepository(database);
         const row = { ...sourceAdvance(), unsignedLockupTx: "not-base64" };
         advances.insert(row);
-        const ark = { submitTx: vi.fn() } as unknown as Pick<
-            ArkProvider,
-            "submitTx" | "finalizeTx"
-        > & {
+        const ark = { submitTx: vi.fn() } as unknown as Pick<ArkProvider, "submitTx"> & {
             submitTx: ReturnType<typeof vi.fn>;
         };
         const runner = createRecoveryRunner({
             advances,
             ark,
             indexer: noIndexer,
+            identity: taxi,
             config: config(),
             workerId: "worker",
             now: () => 100,
@@ -1563,63 +1578,17 @@ describe("durable recovery runner", () => {
         );
     });
 
-    it("keeps arkd's signed graph before finalizing, and finalizes it after a restart without resubmitting", async () => {
+    it("signs Arkade input 0 and checkpoint 0 with the Taxi key and submits once", async () => {
         const database = open(":memory:");
         const advances = new AdvanceRepository(database);
         const row = sourceAdvance();
         advances.insert(row);
-        const first = signingOperator();
-        first.finalizeTx.mockRejectedValueOnce(new Error("finalize answer lost"));
-        const runner = (ark: Pick<ArkProvider, "submitTx" | "finalizeTx">, now: number) =>
-            createRecoveryRunner({
-                advances,
-                ark,
-                indexer: noIndexer,
-                config: config(),
-                workerId: randomUUID(),
-                now: () => now,
-                leaseSeconds: 30,
-                backoffSeconds: 1,
-            });
-
-        await expect(runner(first, NOW + 100).recover(row)).rejects.toThrow(/finalize answer lost/);
-        const responded = advances.get(row.id)!;
-        expect(responded).toMatchObject({
-            recoveryPhase: "responded",
-            failureCode: "recovery_submission_ambiguous",
-        });
-        expect(responded.recoveryTxid).toBeUndefined();
-        expect(() => assertRecoveryStartupInvariants([responded], config())).not.toThrow();
-
-        const second = signingOperator();
-        const submitted = await runner(second, NOW + 102).recover(responded);
-        expect(second.submitTx).not.toHaveBeenCalled();
-        expect(second.finalizeTx).toHaveBeenCalledWith(
-            responded.recoveryExpectedTxid,
-            responded.recoveryResponseCheckpoints,
-        );
-        expect(submitted).toMatchObject({
-            txid: responded.recoveryExpectedTxid,
-            alreadyKnown: false,
-        });
-        expect(advances.get(row.id)).toMatchObject({
-            recoveryPhase: "submitted",
-            recoverySubmittedAt: NOW + 102,
-        });
-    });
-
-    it("counts a lost finalize answer as final once arkd serves the reclaim's output", async () => {
-        const database = open(":memory:");
-        const advances = new AdvanceRepository(database);
-        const row = sourceAdvance();
-        advances.insert(row);
-        const ark = signingOperator();
-        ark.finalizeTx.mockRejectedValueOnce(new Error("already finalized"));
-        const getVtxos = vi.fn(async () => ({ vtxos: [{} as VirtualCoin] }));
-        await createRecoveryRunner({
+        const { submitTx } = signingOperator();
+        const submitted = await createRecoveryRunner({
             advances,
-            ark,
-            indexer: { ...noIndexer, getVtxos },
+            ark: { submitTx },
+            indexer: noIndexer,
+            identity: taxi,
             config: config(),
             workerId: "worker",
             now: () => NOW + 100,
@@ -1627,15 +1596,25 @@ describe("durable recovery runner", () => {
             backoffSeconds: 1,
         }).recover(row);
 
+        expect(submitTx).toHaveBeenCalledOnce();
+        const [arkTx, checkpoints] = submitTx.mock.calls[0]!;
+        expect(checkpoints).toHaveLength(1);
+        for (const psbt of [arkTx, ...checkpoints])
+            expect(
+                (Transaction.fromPSBT(base64.decode(psbt)).getInput(0).tapScriptSig ?? []).map(
+                    ([meta]) => hex.encode(meta.pubKey),
+                ),
+            ).toEqual([hex.encode(operatorKey)]);
         const txid = buildRecoveryIntent(row, config()).expectedTxid;
-        expect(getVtxos).toHaveBeenCalledWith({ outpoints: [{ txid, vout: 0 }] });
+        expect(submitted).toEqual({ txid, submittedAt: NOW + 100, alreadyKnown: false });
         expect(advances.get(row.id)).toMatchObject({
             recoveryPhase: "submitted",
             recoveryTxid: txid,
+            recoverySubmittedAt: NOW + 100,
         });
     });
 
-    it("names a lost submit answer that arkd then refuses as a duplicate, and keeps retrying", async () => {
+    it("settles a refused or lost reply by the indexed payout, never by the error", async () => {
         const database = open(":memory:");
         const advances = new AdvanceRepository(database);
         const row = sourceAdvance();
@@ -1645,27 +1624,149 @@ describe("durable recovery runner", () => {
             submitTx: vi.fn(async () => {
                 throw new ArkError(1, `duplicated offchain tx ${txid}`, "INVALID_ARK_PSBT");
             }),
-            finalizeTx: vi.fn(),
         };
+        const indexer = ledger({ [`${txid}:0`]: { isSpent: false } });
+        await createRecoveryRunner({
+            advances,
+            ark,
+            indexer,
+            identity: taxi,
+            config: config(),
+            workerId: "worker",
+            now: () => NOW + 100,
+            leaseSeconds: 30,
+            backoffSeconds: 1,
+        }).recover(row);
+
+        expect(ark.submitTx).toHaveBeenCalledOnce();
+        expect(indexer.getVtxos).toHaveBeenCalledWith({ outpoints: [{ txid, vout: 0 }] });
+        expect(advances.get(row.id)).toMatchObject({
+            state: "recovering",
+            recoveryPhase: "submitted",
+            recoveryTxid: txid,
+        });
+    });
+
+    it.each([
+        ["unspent", () => ({ isSpent: false }), "recovery_submission_ambiguous"],
+        [
+            "spent by this reclaim",
+            (txid: string) => ({ isSpent: true, arkTxId: txid }),
+            "recovery_submission_pending_unfinalized",
+        ],
+        [
+            "spent by another transaction",
+            () => ({ isSpent: true, arkTxId: "ab".repeat(32) }),
+            "recovery_input_conflict",
+        ],
+    ] as const)(
+        "backs off without pausing when a lost reply leaves the covenant %s",
+        async (_name, coin, code) => {
+            const database = open(":memory:");
+            const advances = new AdvanceRepository(database);
+            const policy = new PolicyRepository(database);
+            policy.update({ paused: false }, "setup");
+            const row = sourceAdvance();
+            advances.insert(row);
+            const txid = buildRecoveryIntent(row, config()).expectedTxid;
+            const lost = {
+                submitTx: vi.fn(async () => {
+                    throw new Error("reply lost");
+                }),
+            };
+            await expect(
+                createRecoveryRunner({
+                    advances,
+                    ark: lost,
+                    indexer: ledger({ [point(row.outpoint)]: coin(txid) }),
+                    identity: taxi,
+                    config: config(),
+                    workerId: "worker",
+                    now: () => NOW + 100,
+                    leaseSeconds: 30,
+                    backoffSeconds: 1,
+                }).recover(row),
+            ).rejects.toThrow();
+            expect(lost.submitTx).toHaveBeenCalledOnce();
+            expect(advances.get(row.id)).toMatchObject({
+                state: "recovering",
+                recoveryPhase: "prepared",
+                failureCode: code,
+                recoveryNextAttemptAt: NOW + 101,
+            });
+            expect(policy.get().paused).toBe(false);
+        },
+    );
+
+    it("leaves a reclaim another spend beat recovering for the watcher, blocking nothing", async () => {
+        const database = open(":memory:");
+        const advances = new AdvanceRepository(database);
+        const policy = new PolicyRepository(database);
+        policy.update({ paused: false }, "setup");
+        const row = sourceAdvance();
+        advances.insert(row);
+        const sweeper = createSweeper({
+            advances,
+            recovery: createRecoveryRunner({
+                advances,
+                ark: { submitTx: vi.fn(async () => Promise.reject(new Error("refused"))) },
+                indexer: ledger({
+                    [point(row.outpoint)]: { isSpent: true, arkTxId: "ab".repeat(32) },
+                }),
+                identity: taxi,
+                config: config(),
+                workerId: "worker",
+                now: () => NOW + 100,
+                leaseSeconds: 30,
+                backoffSeconds: 1,
+            }),
+            now: () => NOW + 100,
+            config: config(),
+            policy,
+            observed: () => ({
+                swept: false,
+                expiry: { kind: "time", value: row.locktime + 86_400n },
+            }),
+        });
+
+        await sweeper.tick(null, row.locktime);
+        await vi.waitFor(() =>
+            expect(advances.get(row.id)?.failureCode).toBe("recovery_input_conflict"),
+        );
+        await sweeper.tick(null, row.locktime);
+        expect(advances.get(row.id)).toMatchObject({
+            state: "recovering",
+            recoveryPhase: "prepared",
+        });
+        expect(sweeper.status().blockers).toEqual([]);
+        expect(policy.get().paused).toBe(false);
+    });
+
+    it("resumes a submitted row from its txid alone", async () => {
+        const database = open(":memory:");
+        const advances = new AdvanceRepository(database);
+        const row = await submittedRecovery();
+        expect(startupError(row)).toBeUndefined();
+        advances.insert(row);
+        const ark = signingOperator();
         await expect(
             createRecoveryRunner({
                 advances,
                 ark,
                 indexer: noIndexer,
+                identity: taxi,
                 config: config(),
                 workerId: "worker",
                 now: () => NOW + 100,
                 leaseSeconds: 30,
                 backoffSeconds: 1,
             }).recover(row),
-        ).rejects.toThrow(/signed checkpoints were lost/);
-        expect(ark.finalizeTx).not.toHaveBeenCalled();
-        expect(advances.get(row.id)).toMatchObject({
-            state: "recovering",
-            recoveryPhase: "prepared",
-            failureCode: "recovery_response_lost",
-            recoveryNextAttemptAt: NOW + 101,
+        ).resolves.toEqual({
+            txid: row.recoveryTxid,
+            submittedAt: row.recoverySubmittedAt,
+            alreadyKnown: true,
         });
+        expect(ark.submitTx).not.toHaveBeenCalled();
     });
 
     it("reopens after an ambiguous submit and retries byte-identical persisted artifacts", async () => {
@@ -1680,11 +1781,12 @@ describe("durable recovery runner", () => {
                 calls.push([arkTx, checkpoints]);
                 throw new Error("response lost");
             }),
-        } as unknown as Pick<ArkProvider, "submitTx" | "finalizeTx">;
+        } as unknown as Pick<ArkProvider, "submitTx">;
         const first = createRecoveryRunner({
             advances: firstRepo,
             ark: ambiguous,
             indexer: noIndexer,
+            identity: taxi,
             config: config(),
             workerId: randomUUID(),
             now: () => NOW + 100,
@@ -1692,9 +1794,13 @@ describe("durable recovery runner", () => {
             backoffSeconds: 1,
         });
 
-        await expect(first.recover(row)).rejects.toThrow(/response lost/);
+        await expect(first.recover(row)).rejects.toThrow();
         const prepared = firstRepo.get(row.id)!;
-        expect(prepared).toMatchObject({ state: "recovering", recoveryPhase: "prepared" });
+        expect(prepared).toMatchObject({
+            state: "recovering",
+            recoveryPhase: "prepared",
+            failureCode: "recovery_submission_ambiguous",
+        });
         expect(prepared.recoveryTxid).toBeUndefined();
         firstDb.close();
 
@@ -1705,6 +1811,7 @@ describe("durable recovery runner", () => {
             advances: secondRepo,
             ark: response,
             indexer: noIndexer,
+            identity: taxi,
             config: config(),
             workerId: randomUUID(),
             now: () => NOW + 102,
@@ -1713,7 +1820,11 @@ describe("durable recovery runner", () => {
         });
         const submitted = await second.recover(secondRepo.get(row.id)!);
 
-        expect(response.submitTx.mock.calls[0]).toEqual(calls[0]);
+        const [arkTx, checkpoints] = response.submitTx.mock.calls[0]!;
+        expect([unsigned(arkTx), checkpoints.map(unsigned)]).toEqual([
+            unsigned(calls[0]![0]),
+            calls[0]![1].map(unsigned),
+        ]);
         expect(submitted).toMatchObject({
             txid: prepared.recoveryExpectedTxid,
             alreadyKnown: false,
@@ -1751,6 +1862,7 @@ describe("durable recovery runner", () => {
                 advances,
                 ark,
                 indexer: noIndexer,
+                identity: taxi,
                 config: config(),
                 workerId,
                 now: () => 100,
@@ -1788,6 +1900,7 @@ describe("durable recovery runner", () => {
                     advances,
                     ark,
                     indexer: noIndexer,
+                    identity: taxi,
                     config: config(),
                     workerId,
                     now: () => now,
@@ -1796,8 +1909,7 @@ describe("durable recovery runner", () => {
                 });
 
             const first = make(repoA, "worker-a").recover(row);
-            await Promise.resolve();
-            expect(ark.submitTx).toHaveBeenCalledTimes(1);
+            await vi.waitFor(() => expect(ark.submitTx).toHaveBeenCalledTimes(1));
             for (const current of [100.5, 101, 101.5]) {
                 now = current;
                 await vi.advanceTimersByTimeAsync(400);
@@ -1813,7 +1925,7 @@ describe("durable recovery runner", () => {
         }
     });
 
-    it("quarantines a deterministic response mismatch without releasing reservations", async () => {
+    it("quarantines a signer that changes the graph, before any network effect", async () => {
         const database = open(":memory:");
         const advances = new AdvanceRepository(database);
         const row = sourceAdvance();
@@ -1825,18 +1937,17 @@ describe("durable recovery runner", () => {
                   batch_expiry_value, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
             )
             .run("aa".repeat(32), 0, row.id, null, null, 1);
-        const malformed = {
-            submitTx: vi.fn(async (arkTx: string, checkpoints: string[]) => ({
-                arkTxid: Transaction.fromPSBT(base64.decode(arkTx)).id,
-                finalArkTx: arkTx,
-                signedCheckpointTxs: checkpoints,
-            })),
-            finalizeTx: vi.fn(),
-        } as unknown as Pick<ArkProvider, "submitTx" | "finalizeTx">;
+        const ark = signingOperator();
         const runner = createRecoveryRunner({
             advances,
-            ark: malformed,
+            ark,
             indexer: noIndexer,
+            identity: {
+                sign: (tx: Transaction, indexes?: number[]) => {
+                    tx.updateInput(0, { sequence: 0xfffffffd });
+                    return taxi.sign(tx, indexes);
+                },
+            },
             config: config(),
             workerId: "worker",
             now: () => 100,
@@ -1844,8 +1955,8 @@ describe("durable recovery runner", () => {
             backoffSeconds: 1,
         });
 
-        await expect(runner.recover(row)).rejects.toThrow(/does not verify/);
-        expect(malformed.finalizeTx).not.toHaveBeenCalled();
+        await expect(runner.recover(row)).rejects.toThrow(/changed the prepared recovery graph/);
+        expect(ark.submitTx).not.toHaveBeenCalled();
         expect(advances.get(row.id)).toMatchObject({
             state: "recovering",
             recoveryPhase: "failed",
@@ -1870,6 +1981,7 @@ describe("durable recovery runner", () => {
             advances,
             ark: signingOperator(),
             indexer: noIndexer,
+            identity: taxi,
             config: config(),
             workerId: "worker",
             now: () => NOW + 100,
@@ -1912,11 +2024,12 @@ describe("durable recovery runner", () => {
         expect(advances.recordCovenantRenewed(row.id, renewed.outpoint, NOW + 1)).toBe(true);
         const indexer = { ...noIndexer, getVirtualTxs: vi.fn(async () => ({ txs: [psbt] })) };
         let now = NOW + 100;
-        const runner = (ark: Pick<ArkProvider, "submitTx" | "finalizeTx">) =>
+        const runner = (ark: Pick<ArkProvider, "submitTx">) =>
             createRecoveryRunner({
                 advances,
                 ark,
                 indexer,
+                identity: taxi,
                 config: config(),
                 workerId: randomUUID(),
                 now: () => now,
@@ -1927,9 +2040,9 @@ describe("durable recovery runner", () => {
             submitTx: vi.fn(async () => {
                 throw new Error("response lost");
             }),
-        } as unknown as Pick<ArkProvider, "submitTx" | "finalizeTx">;
+        } as unknown as Pick<ArkProvider, "submitTx">;
 
-        await expect(runner(lost).recover(advances.get(row.id)!)).rejects.toThrow(/lost/);
+        await expect(runner(lost).recover(advances.get(row.id)!)).rejects.toThrow();
         const prepared = advances.get(row.id)!;
         expect(prepared).toMatchObject({ state: "recovering", recoveryPhase: "prepared" });
         expect(startupError(prepared)).toBeUndefined();
@@ -1974,6 +2087,7 @@ describe("durable recovery runner", () => {
             advances,
             ark,
             indexer: { ...noIndexer, getVirtualTxs },
+            identity: taxi,
             config: config(),
             workerId: "worker",
             now: () => NOW + 100,
@@ -2004,6 +2118,7 @@ describe("durable recovery runner", () => {
                 advances,
                 ark: signingOperator(),
                 indexer,
+                identity: taxi,
                 config: config(),
                 workerId: "worker",
                 now: () => NOW + 100,
@@ -2064,6 +2179,7 @@ describe("durable recovery runner", () => {
                 advances,
                 ark: signingOperator(),
                 indexer,
+                identity: taxi,
                 config: config(),
                 workerId: "worker",
                 now: () => NOW + 100,
@@ -2133,9 +2249,7 @@ function signingOperator(wait?: Promise<void>) {
                 signedCheckpointTxs: signedCheckpoints,
             };
         }),
-        finalizeTx: vi.fn(async () => {}),
-    } as unknown as Pick<ArkProvider, "submitTx" | "finalizeTx"> & {
+    } as unknown as Pick<ArkProvider, "submitTx"> & {
         submitTx: ReturnType<typeof vi.fn<ArkProvider["submitTx"]>>;
-        finalizeTx: ReturnType<typeof vi.fn<ArkProvider["finalizeTx"]>>;
     };
 }

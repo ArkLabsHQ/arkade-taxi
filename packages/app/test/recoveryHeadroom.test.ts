@@ -288,27 +288,36 @@ async function boot(blocker = "vtxo_expiry_headroom", failure?: string, chainTim
         indexer: {
             getVtxos: async (options) => {
                 h.onObservation?.();
+                const payout =
+                    h.visible && response
+                        ? Transaction.fromPSBT(base64.decode(response.finalArkTx)).id
+                        : undefined;
                 return {
-                    vtxos: options?.outpoints?.some((o) => o.txid === row.outpoint!.txid)
-                        ? [
-                              fundingCoin({
-                                  ...row.outpoint!,
-                                  value: Number(row.dust),
-                                  script: hex.encode(covenant.pkScript),
-                                  ...(h.visible && response
-                                      ? {
-                                            isSpent: true,
-                                            spentBy: Transaction.fromPSBT(
-                                                base64.decode(response.signedCheckpointTxs[0]!),
-                                            ).id,
-                                            arkTxId: Transaction.fromPSBT(
-                                                base64.decode(response.finalArkTx),
-                                            ).id,
-                                        }
-                                      : {}),
-                              }),
-                          ]
-                        : [],
+                    vtxos: [
+                        ...(options?.outpoints?.some((o) => o.txid === row.outpoint!.txid)
+                            ? [
+                                  fundingCoin({
+                                      ...row.outpoint!,
+                                      value: Number(row.dust),
+                                      script: hex.encode(covenant.pkScript),
+                                      ...(payout
+                                          ? {
+                                                isSpent: true,
+                                                spentBy: Transaction.fromPSBT(
+                                                    base64.decode(
+                                                        response!.signedCheckpointTxs[0]!,
+                                                    ),
+                                                ).id,
+                                                arkTxId: payout,
+                                            }
+                                          : {}),
+                                  }),
+                              ]
+                            : []),
+                        ...(payout && options?.outpoints?.some((o) => o.txid === payout)
+                            ? [fundingCoin({ txid: payout })]
+                            : []),
+                    ],
                 };
             },
             getVirtualTxs: async (ids) => ({ txs: ids.flatMap((id) => txs.get(id) ?? []) }),

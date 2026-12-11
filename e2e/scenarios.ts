@@ -20,6 +20,10 @@ export const SCENARIOS = [
         title: "Alice sends Bob exactly 100 sats with Taxi's whole-dust loan",
     },
     {
+        id: "unfinalized-recycle-stays-locked",
+        title: "a recycle arkd accepted but nobody finalized leaves the transfer locked and readiness open",
+    },
+    {
         id: "receiver-sse-recycle",
         title: "Alice sends Bob 200 USDT; Bob has sats and repays Taxi",
     },
@@ -39,6 +43,10 @@ export const SCENARIOS = [
     {
         id: "sweeper-recovery-after-locktime",
         title: "production sweeper recovers after locktime and before expiry",
+    },
+    {
+        id: "dropped-recovery-submit-response",
+        title: "a lost reclaim reply settles by observation, with one accepted submit and no finalize",
     },
     {
         id: "exposure-cap-rejects-quote",
@@ -130,7 +138,7 @@ export const SCENARIOS = [
     },
 ] as const;
 
-export const EXPECTED_TOTAL = 31;
+export const EXPECTED_TOTAL = 33;
 
 export function liveScenario(id: string, fn: () => void | Promise<void>): void {
     const scenario = SCENARIOS.find((item) => item.id === id);

@@ -72,8 +72,6 @@ export const COLUMNS = [
     "recovery_expected_txid",
     "recovery_prepared_ark_tx",
     "recovery_prepared_checkpoints_json",
-    "recovery_response_ark_tx",
-    "recovery_response_checkpoints_json",
     "recovery_lease_owner",
     "recovery_lease_token",
     "recovery_lease_until",
@@ -150,13 +148,11 @@ interface AdvanceRow {
     submitted_at: bigint | null;
     recovery_txid: string | null;
     recovery_submitted_at: bigint | null;
-    recovery_phase: "prepared" | "responded" | "submitted" | "failed" | null;
+    recovery_phase: "prepared" | "submitted" | "failed" | null;
     recovery_graph_digest: string | null;
     recovery_expected_txid: string | null;
     recovery_prepared_ark_tx: string | null;
     recovery_prepared_checkpoints_json: string | null;
-    recovery_response_ark_tx: string | null;
-    recovery_response_checkpoints_json: string | null;
     recovery_lease_owner: string | null;
     recovery_lease_token: string | null;
     recovery_lease_until: bigint | null;
@@ -296,10 +292,6 @@ function toParams(a: Advance): AdvanceParams {
         recovery_prepared_checkpoints_json: a.recoveryPreparedCheckpoints
             ? JSON.stringify(a.recoveryPreparedCheckpoints)
             : null,
-        recovery_response_ark_tx: a.recoveryResponseArkTx ?? null,
-        recovery_response_checkpoints_json: a.recoveryResponseCheckpoints
-            ? JSON.stringify(a.recoveryResponseCheckpoints)
-            : null,
         recovery_lease_owner: a.recoveryLeaseOwner ?? null,
         recovery_lease_token: a.recoveryLeaseToken ?? null,
         recovery_lease_until: a.recoveryLeaseUntil ?? null,
@@ -330,7 +322,7 @@ function fromRow(r: AdvanceRow): Advance {
         throw new Error(`advance ${r.id}: unknown submission phase`);
     if (
         r.recovery_phase !== null &&
-        !["prepared", "responded", "submitted", "failed"].includes(r.recovery_phase)
+        !["prepared", "submitted", "failed"].includes(r.recovery_phase)
     )
         throw new Error(`advance ${r.id}: unknown recovery phase`);
     const sponsored = r.kind === "sponsored";
@@ -455,9 +447,6 @@ function fromRow(r: AdvanceRow): Advance {
     if (r.recovery_prepared_ark_tx !== null) a.recoveryPreparedArkTx = r.recovery_prepared_ark_tx;
     if (r.recovery_prepared_checkpoints_json !== null)
         a.recoveryPreparedCheckpoints = stringArray(r.recovery_prepared_checkpoints_json, r.id);
-    if (r.recovery_response_ark_tx !== null) a.recoveryResponseArkTx = r.recovery_response_ark_tx;
-    if (r.recovery_response_checkpoints_json !== null)
-        a.recoveryResponseCheckpoints = stringArray(r.recovery_response_checkpoints_json, r.id);
     if (r.recovery_lease_owner !== null) a.recoveryLeaseOwner = r.recovery_lease_owner;
     if (r.recovery_lease_token !== null) a.recoveryLeaseToken = r.recovery_lease_token;
     if (r.recovery_lease_until !== null) a.recoveryLeaseUntil = Number(r.recovery_lease_until);
@@ -716,10 +705,7 @@ export class AdvanceRepository {
             .transaction(() => {
                 const current = this.get(id);
                 if (!current) return "not_found" as const;
-                if (
-                    current.state !== "recovering" ||
-                    (current.recoveryPhase !== "prepared" && current.recoveryPhase !== "responded")
-                )
+                if (current.state !== "recovering" || current.recoveryPhase !== "prepared")
                     return "incompatible" as const;
                 if (
                     current.recoveryLeaseOwner !== undefined &&
@@ -730,7 +716,7 @@ export class AdvanceRepository {
                     .prepare(
                         `UPDATE advances SET recovery_next_attempt_at = ?, updated_at = max(updated_at, ?)
                          WHERE id = ? AND state = 'recovering'
-                         AND recovery_phase IN ('prepared', 'responded')
+                         AND recovery_phase = 'prepared'
                          AND (recovery_lease_owner IS NULL OR recovery_lease_until <= ?)`,
                     )
                     .run(at, at, id, at).changes;
@@ -862,16 +848,13 @@ export class AdvanceRepository {
                         ).changes;
                     return changed === 1 ? this.get(id) : undefined;
                 }
-                if (
-                    current.state !== "recovering" ||
-                    (current.recoveryPhase !== "prepared" && current.recoveryPhase !== "responded")
-                )
+                if (current.state !== "recovering" || current.recoveryPhase !== "prepared")
                     return undefined;
                 const changed = this.#db
                     .prepare(
                         `UPDATE advances SET recovery_lease_owner = ?, recovery_lease_token = ?,
                          recovery_lease_until = ? WHERE id = ? AND state = 'recovering'
-                         AND recovery_phase IN ('prepared', 'responded')
+                         AND recovery_phase = 'prepared'
                          AND (recovery_lease_owner IS NULL OR recovery_lease_until <= ?)
                          AND (recovery_next_attempt_at IS NULL OR recovery_next_attempt_at <= ?)`,
                     )
@@ -918,35 +901,11 @@ export class AdvanceRepository {
             this.#db
                 .prepare(
                     `UPDATE advances SET recovery_lease_until = ? WHERE id = ?
-                     AND state = 'recovering' AND recovery_phase IN ('prepared', 'responded')
+                     AND state = 'recovering' AND recovery_phase = 'prepared'
                      AND recovery_lease_owner = ? AND recovery_lease_token = ?
                      AND recovery_lease_until > ?`,
                 )
                 .run(leaseUntil, id, owner, token, at).changes === 1
-        );
-    }
-
-    /** arkd signed the prepared reclaim; kept before `finalizeTx`, which needs these checkpoints. */
-    recordRecoveryResponded(
-        id: string,
-        owner: string,
-        token: string,
-        signedArkTx: string,
-        signedCheckpoints: string[],
-        at: number,
-    ): boolean {
-        assertNativeAccess(this.#db);
-        return (
-            this.#db
-                .prepare(
-                    `UPDATE advances SET recovery_phase = 'responded', recovery_response_ark_tx = ?,
-                     recovery_response_checkpoints_json = ?, failure_code = NULL,
-                     failure_detail = NULL, updated_at = max(updated_at, ?)
-                     WHERE id = ? AND state = 'recovering' AND recovery_phase = 'prepared'
-                     AND recovery_lease_owner = ? AND recovery_lease_token = ?`,
-                )
-                .run(signedArkTx, JSON.stringify(signedCheckpoints), at, id, owner, token)
-                .changes === 1
         );
     }
 
@@ -955,8 +914,6 @@ export class AdvanceRepository {
         owner: string,
         token: string,
         txid: string,
-        signedArkTx: string,
-        signedCheckpoints: string[],
         at: number,
     ): boolean {
         assertNativeAccess(this.#db);
@@ -964,27 +921,15 @@ export class AdvanceRepository {
             this.#db
                 .prepare(
                     `UPDATE advances SET recovery_phase = 'submitted', recovery_txid = ?,
-                     recovery_submitted_at = ?, recovery_response_ark_tx = ?,
-                     recovery_response_checkpoints_json = ?, recovery_lease_owner = NULL,
+                     recovery_submitted_at = ?, recovery_lease_owner = NULL,
                      recovery_lease_token = NULL, recovery_lease_until = NULL,
                      recovery_next_attempt_at = NULL,
                      failure_code = NULL, failure_detail = NULL, updated_at = max(updated_at, ?)
-                     WHERE id = ? AND state = 'recovering'
-                     AND recovery_phase IN ('prepared', 'responded')
+                     WHERE id = ? AND state = 'recovering' AND recovery_phase = 'prepared'
                      AND recovery_expected_txid = ? AND recovery_lease_owner = ?
                      AND recovery_lease_token = ?`,
                 )
-                .run(
-                    txid,
-                    at,
-                    signedArkTx,
-                    JSON.stringify(signedCheckpoints),
-                    at,
-                    id,
-                    txid,
-                    owner,
-                    token,
-                ).changes === 1
+                .run(txid, at, at, id, txid, owner, token).changes === 1
         );
     }
 
@@ -1006,7 +951,7 @@ export class AdvanceRepository {
                      recovery_lease_owner = NULL, recovery_lease_token = NULL,
                      recovery_lease_until = NULL, failure_code = ?, failure_detail = ?,
                      updated_at = max(updated_at, ?) WHERE id = ? AND state = 'recovering'
-                     AND recovery_phase IN ('prepared', 'responded') AND recovery_lease_owner = ?
+                     AND recovery_phase = 'prepared' AND recovery_lease_owner = ?
                      AND recovery_lease_token = ?`,
                 )
                 .run(at, nextAttemptAt, code, detail, at, id, owner, token).changes === 1

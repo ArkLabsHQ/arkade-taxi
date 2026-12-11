@@ -84,7 +84,8 @@ describe("covenant spend leaves", () => {
         expect(refund.params.pubkeys).toHaveLength(2);
         expect(refund.params.pubkeys[0]).toEqual(script.options.params.senderKey);
         expect(recovery.params.absoluteTimelock).toBe(1_800_000_000n);
-        expect(recovery.params.pubkeys).toHaveLength(1);
+        expect(recovery.params.pubkeys).toHaveLength(2);
+        expect(recovery.params.pubkeys[0]).toEqual(script.options.params.operatorSignerKey);
     });
 
     // Renew is spent through the tunnel, not here, so this helper stops at Exit.

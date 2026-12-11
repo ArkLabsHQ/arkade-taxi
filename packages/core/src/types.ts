@@ -56,14 +56,11 @@ export interface SubmissionState {
     submittedAt?: number;
     recoveryTxid?: string;
     recoverySubmittedAt?: number;
-    /** `responded`: arkd signed the reclaim and the Taxi holds its checkpoints; not yet finalized. */
-    recoveryPhase?: "prepared" | "responded" | "submitted" | "failed";
+    recoveryPhase?: "prepared" | "submitted" | "failed";
     recoveryGraphDigest?: string;
     recoveryExpectedTxid?: string;
     recoveryPreparedArkTx?: string;
     recoveryPreparedCheckpoints?: string[];
-    recoveryResponseArkTx?: string;
-    recoveryResponseCheckpoints?: string[];
     recoveryLeaseOwner?: string;
     recoveryLeaseToken?: string;
     recoveryLeaseUntil?: number;

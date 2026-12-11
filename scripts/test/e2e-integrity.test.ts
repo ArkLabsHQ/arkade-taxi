@@ -31,12 +31,12 @@ describe("live E2E result gate", () => {
     it("requires the full manifest by default and precisely the direct scenarios locally", () => {
         const full = readScenarioIds();
         const direct = readScenarioIds("direct");
-        expect(full).toHaveLength(26);
-        expect(direct).toHaveLength(21);
+        expect(full).toHaveLength(28);
+        expect(direct).toHaveLength(23);
         const passing = {
             ...result(),
-            numTotalTests: 23,
-            numPassedTests: 23,
+            numTotalTests: 25,
+            numPassedTests: 25,
             testResults: [
                 {
                     assertionResults: [

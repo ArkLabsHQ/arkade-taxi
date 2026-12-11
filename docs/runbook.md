@@ -212,7 +212,7 @@ expire unrenewed`.
 
 With `TAXI_DELEGATEE_URL` set, covenants renew through that Executor (v0.0.7).
 It must hold the Taxi's renewal template,
-`896afb74cd4b62bcb27eb77f3f60d0940cd452c2bce90aeb86a695253c8a8a1c`, which
+`8d0941606995b298f90f07683eebe0330ed19e9866a0466a39beadbf86eb19eb`, which
 declares the whole covenant artifact with every constructor input a template
 variable. The Taxi uploads it when missing, which the Executor's public port
 accepts only with `EXECUTOR_PUBLIC_REGISTRY=true`. Otherwise install it through
@@ -363,6 +363,16 @@ exit leaf, which the sender and the Taxi's signer co-sign. It keeps counting
 against the outstanding-sat and concurrent-advance limits, and no operation
 releases it yet: if unrolled advances crowd those limits, raise them in the policy.
 
+A `covenant_spend_unfinalized` warning means arkd counts a covenant spent by a
+transaction it accepted but never finalized: the spend's output is still not
+indexed five minutes after the watcher first saw it. Anyone who submits a spend
+two-step and stops there causes it, so it neither pauses admission nor blocks
+readiness. The advance keeps its state until the output is indexed, when the
+watcher books the spend, and the Taxi cannot reclaim the coin meanwhile. A
+recycle or refund needs its submitter's own checkpoint signature, so only the
+submitter can finalize it; the Taxi has no step that ends any stranded spend.
+The five minutes restart when the Taxi does.
+
 ## Pause, rescan and retry
 
 The admin UI exposes these audited operations. Their equivalent authenticated
@@ -387,9 +397,10 @@ reply needs no lookup: arkd finalizes the lockup inside `submitTx`, so an
 indexed output at the expected outpoint is the whole proof, and the worker reads
 it rather than the error. `failed` phases require diagnosis; the
 service will not manufacture missing signed facts. For `recovering`, a
-`prepared` graph survives a timeout and restart; a `responded` one, which arkd
-has signed, is finished by `finalizeTx` alone; a `submitted` graph waits for
-canonical observation. Do not edit leases, phases or signed artifacts by hand.
+`prepared` graph survives a timeout and restart, and a lost reply is settled the
+same way as a lockup's: arkd finalizes the reclaim inside `submitTx`, so the
+worker reads the indexed output; a `submitted` graph waits for canonical
+observation. Do not edit leases, phases or signed artifacts by hand.
 For a spent covenant still shown active, rescan and inspect the actual spending
 transaction. The watcher verifies its leaf and outputs before classifying it.
 
@@ -416,14 +427,22 @@ checkpoints that would finalize it. Read a persistent one as an alarm on arkd
 rather than a Taxi fault; there is no Taxi-side step that resolves it, and the
 retries continue on their own.
 
-`recovery_response_lost` means arkd accepted a reclaim whose submit answer was
-lost before the Taxi recorded it. arkd refuses the same graph as `duplicated
-offchain tx`, and the Taxi holds none of its signed checkpoints, so it cannot
-finalize. The advance stays `recovering` and the sweeper blocker stays raised
-while the Taxi retries with backoff, in case arkd drops the pending transaction.
-Investigate: the reclaim's txid is the advance's `recovery_expected_txid` column
-(status and admin views redact it from the failure detail); check that
-transaction's state in arkd.
+`recovery_input_conflict` means another transaction spent the covenant before
+the reclaim, typically a claim or refund that landed first. The watcher
+classifies that spend and settles the advance from it. The code neither pauses
+admission nor blocks readiness, because anyone who can spend the covenant can
+cause it. Nothing needs doing unless the watcher raises its own code for the
+same advance.
+
+`recovery_submission_pending_unfinalized` means arkd reports the covenant spent
+by the reclaim's own txid while its output is still absent. The Taxi signs the
+reclaim's checkpoint, so arkd should finalize it inside `submitTx`, and lag
+clears within an attempt or two. A code that persists means arkd holds the
+reclaim accepted but unfinalized: only arkd can leave that state. The advance
+stays `recovering` and the sweeper blocker stays raised while the Taxi keeps
+observing and resending with backoff. Investigate: the reclaim's txid is the
+advance's `recovery_expected_txid` column; check that transaction's state in
+arkd.
 
 Pause closes new admission, including new lockup acceptance. Existing durable
 work, claims, refunds and recovery continue. Let unsubmitted quotes expire and

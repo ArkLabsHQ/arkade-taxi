@@ -85,6 +85,7 @@ const numberToBytes = (value: bigint): Uint8Array =>
     hex.decode(value.toString(16).padStart(64, "0"));
 const serverIdentity = SingleKey.fromPrivateKey(new Uint8Array(32).fill(4));
 const senderIdentity = SingleKey.fromPrivateKey(new Uint8Array(32).fill(2));
+const taxiIdentity = SingleKey.fromPrivateKey(new Uint8Array(32).fill(3));
 
 const operatorIdentity = (script: Uint8Array): SingleKey => {
     const curve = secp256k1.Point.CURVE();
@@ -434,6 +435,7 @@ async function setup(
                 Array.from({ length: ark.inputsLength - 1 }, (_, index) => index + 1),
             );
         if (kind === "refunded") ark = await senderIdentity.sign(ark, [0]);
+        if (kind === "recovered") ark = await taxiIdentity.sign(ark, [0]);
         if (receiverSource && hex.encode(receiverOwner) !== hex.encode(serverKey))
             ark = await receiverIdentity.sign(ark, [1]);
         const checkpoints = await Promise.all(
@@ -444,6 +446,8 @@ async function setup(
                         : await serverIdentity.sign(checkpoint, [0]);
                 if (index === 0 && kind === "refunded")
                     signed = await senderIdentity.sign(signed, [0]);
+                if (index === 0 && kind === "recovered")
+                    signed = await taxiIdentity.sign(signed, [0]);
                 if (
                     index === 1 &&
                     receiverSource &&
@@ -486,6 +490,15 @@ async function setup(
                     assets: [],
                 }),
             );
+        const payout = ark.getOutput(0);
+        coins.set(
+            `${ark.id}:0`,
+            fundingCoin({
+                txid: ark.id,
+                value: Number(payout.amount),
+                script: hex.encode(payout.script!),
+            }),
+        );
     } else {
         coins.set(
             `${outpoint.txid}:${outpoint.vout}`,
@@ -748,6 +761,8 @@ describe("canonical covenant observation", () => {
                 arkTxId: undefined,
                 ...offchain,
             });
+            if ("arkTxId" in offchain)
+                state.coins.set(`${offchain.arkTxId}:0`, fundingCoin({ txid: offchain.arkTxId }));
             await state.watcher.catchUp();
             expect(state.advances.get(state.advance.id)?.failureCode).toBe(
                 "covenant_spend_unknown",
@@ -781,8 +796,6 @@ describe("canonical covenant observation", () => {
                         "worker",
                         "token",
                         intent.expectedTxid,
-                        intent.arkTx,
-                        intent.checkpoints,
                         NOW + 4,
                     );
                 await state.watcher.catchUp();
@@ -808,8 +821,6 @@ describe("canonical covenant observation", () => {
                         "worker",
                         "token",
                         intent.expectedTxid,
-                        intent.arkTx,
-                        intent.checkpoints,
                         NOW + 11,
                     ),
                 ).toBe(false);
@@ -824,13 +835,13 @@ describe("canonical covenant observation", () => {
         const runner = createRecoveryRunner({
             advances: state.advances,
             indexer: state.indexer,
+            identity: taxiIdentity,
             config: config(),
             workerId: "worker",
             now: () => NOW + 3,
             leaseSeconds: 30,
             backoffSeconds: 1,
             ark: {
-                finalizeTx: async () => {},
                 submitTx: async (arkTx, checkpoints) => {
                     await state.watcher.catchUp();
                     return {
@@ -999,9 +1010,27 @@ describe("canonical covenant observation", () => {
         state.db.close();
     });
 
-    // A reclaim is permissionless (Fork 3), so a stranger's broadcast must not
-    // read as a disagreement: that pauses the Taxi and clearing it never unpauses.
-    it("classifies a third party's v2 reclaim carrying its own input and change", async () => {
+    it("refuses a reclaim signed by arkd's reclaim key alone", async () => {
+        const state = await setupV2("recovered");
+        const taxi = hex.encode(await taxiIdentity.xOnlyPublicKey());
+        const spent = state.coins.get(`${state.outpoint.txid}:${state.outpoint.vout}`)!;
+        for (const tx of [state.finalArk!, state.txs.get(spent.spentBy!)!]) {
+            const arkdOnly = (tx.getInput(0).tapScriptSig ?? []).filter(
+                ([meta]) => hex.encode(meta.pubKey) !== taxi,
+            );
+            tx.updateInput(0, { tapScriptSig: undefined });
+            tx.updateInput(0, { tapScriptSig: arkdOnly });
+        }
+        await state.watcher.catchUp();
+        expect(state.advances.get(state.advance.id)).toMatchObject({
+            state: "locked",
+            failureCode: "covenant_spend_unknown",
+            failureDetail: expect.stringContaining("signer set mismatch"),
+        });
+        state.db.close();
+    });
+
+    it("classifies a v2 reclaim carrying an extra input and change", async () => {
         const state = await setupV2("recovered", 100n, undefined, true);
         const ark = state.finalArk!;
         expect(ark.inputsLength).toBe(2);
@@ -1040,7 +1069,7 @@ describe("canonical covenant observation", () => {
                 });
             },
         ],
-    ] as const)("rejects a third party's v2 reclaim that %s", async (_, mutate) => {
+    ] as const)("rejects a v2 reclaim with an extra input that %s", async (_, mutate) => {
         const state = await setupV2("recovered", 100n, (graph) => mutate(graph.arkTx), true);
         await expect(
             classifyObservedSpend(
@@ -1225,7 +1254,7 @@ describe("canonical covenant observation", () => {
         state.db.close();
     });
 
-    it("opens a custody row for an early third-party reclaim", async () => {
+    it("opens a custody row for an early reclaim", async () => {
         const early = Number(BigInt(NOW) + 8_640_000n) - 86_400;
         const state = await setupV2(
             "recovered",
@@ -2175,6 +2204,7 @@ describe("canonical covenant observation", () => {
             tx.updateInput(0, { tapScriptSig: signatures });
             expect(tx.id).not.toBe(original);
             state.coins.get(`${state.outpoint.txid}:${state.outpoint.vout}`)!.arkTxId = tx.id;
+            state.coins.set(`${tx.id}:0`, { ...state.coins.get(`${original}:0`)!, txid: tx.id });
             state.txs.delete(original);
             state.txs.set(tx.id, tx);
             await state.watcher.catchUp();
@@ -2881,6 +2911,83 @@ describe("canonical covenant observation", () => {
     });
 });
 
+describe("a spend is final only once its output is indexed", () => {
+    it("a spend whose output is not indexed is not terminal yet", async () => {
+        const state = await setup("recycled");
+        state.coins.delete(`${state.finalArk!.id}:0`);
+        await state.watcher.catchUp();
+        expect(state.advances.get(state.advance.id)).toMatchObject({ state: "locked" });
+        expect(state.advances.get(state.advance.id)?.failureCode).toBeUndefined();
+        expect(state.watcher.status()).toMatchObject({ blockers: [], warnings: [] });
+        expect(state.policy.get().paused).toBe(false);
+        state.db.close();
+    });
+
+    it("gives the sweeper no coin expiry to alarm on while a spend is pending", async () => {
+        const state = await setup("recycled");
+        state.coins.delete(`${state.finalArk!.id}:0`);
+        await state.watcher.catchUp();
+        expect(state.watcher.observedCovenant(state.advance.id)).toBeUndefined();
+        state.db.close();
+    });
+
+    it("the same spend becomes recycled on the tick after the output is indexed", async () => {
+        const state = await setup("recycled");
+        const key = `${state.finalArk!.id}:0`;
+        const output = state.coins.get(key)!;
+        state.coins.delete(key);
+        await state.watcher.catchUp();
+        expect(state.advances.get(state.advance.id)?.state).toBe("locked");
+        // Already spent: its owner may move it before the watcher looks.
+        state.coins.set(key, { ...output, isSpent: true, spentBy: "ab".repeat(32) });
+        await state.watcher.catchUp();
+        expect(state.advances.get(state.advance.id)).toMatchObject({
+            state: "recycled",
+            spentTxid: state.finalArk!.id,
+        });
+        expect(state.watcher.status().warnings).toEqual([]);
+        state.db.close();
+    });
+
+    it("reads an accepted recycle its receiver never signed as pending, not unknown", async () => {
+        const state = await setup("recycled");
+        state.coins.delete(`${state.finalArk!.id}:0`);
+        const checkpoint = state.txs.get(hex.encode(state.finalArk!.getInput(1).txid!))!;
+        const arkdOnly = (checkpoint.getInput(0).tapScriptSig ?? []).filter(
+            ([meta]) => hex.encode(meta.pubKey) === hex.encode(serverKey),
+        );
+        checkpoint.updateInput(0, { tapScriptSig: undefined });
+        checkpoint.updateInput(0, { tapScriptSig: arkdOnly });
+        await state.watcher.catchUp();
+        expect(state.advances.get(state.advance.id)).toMatchObject({ state: "locked" });
+        expect(state.advances.get(state.advance.id)?.failureCode).toBeUndefined();
+        expect(state.watcher.status().blockers).toEqual([]);
+        expect(state.policy.get().paused).toBe(false);
+        state.db.close();
+    });
+
+    it("a spend pending past the grace period warns covenant_spend_unfinalized", async () => {
+        const state = await setup("recycled");
+        state.coins.delete(`${state.finalArk!.id}:0`);
+        await state.watcher.catchUp();
+        expect(state.watcher.status().warnings).toEqual([]);
+        await state.watcher.catchUp();
+        expect(state.watcher.status()).toMatchObject({
+            blockers: [],
+            warnings: [
+                expect.objectContaining({
+                    advanceId: state.advance.id,
+                    code: "covenant_spend_unfinalized",
+                }),
+            ],
+        });
+        expect(state.advances.get(state.advance.id)).toMatchObject({ state: "locked" });
+        expect(state.advances.get(state.advance.id)?.failureCode).toBeUndefined();
+        expect(state.policy.get().paused).toBe(false);
+        state.db.close();
+    });
+});
+
 describe("proceeds of a receiver-paid recycle", () => {
     it.each([
         ["7 sats", { currency: "sats", units: 7n }],
@@ -3065,9 +3172,9 @@ describe("canonical scan round trips", () => {
         expect(observed).toHaveLength(1);
         expect(observed[0]).toMatchObject({
             watching: 1,
-            getVtxos: 1,
+            getVtxos: 2,
             getVirtualTxs: 1,
-            outpoints: 1,
+            outpoints: 2,
             txids: 2,
         });
         expect(observed[0]!.elapsedMs).toBeGreaterThanOrEqual(0);
@@ -3415,6 +3522,7 @@ describe("terminal covenant re-validation", () => {
         await a.watcher.catchUp();
         await b.watcher.catchUp();
         b.coins.get(`${b.outpoint.txid}:${b.outpoint.vout}`)!.arkTxId = "5b".repeat(32);
+        b.coins.set(`${"5b".repeat(32)}:0`, fundingCoin({ txid: "5b".repeat(32) }));
         const { calls, advances } = recorder(
             [
                 { ...a.advances.get(a.advance.id)!, id: "row-a" },
@@ -3436,7 +3544,7 @@ describe("terminal covenant re-validation", () => {
             { method: "stable", id: "row-a" },
             { method: "disagreement", id: "row-b", detail: expect.any(String) },
         ]);
-        expect(indexer.calls.getVtxos).toBe(1);
+        expect(indexer.calls.getVtxos).toBe(2);
         expect(indexer.calls.getVirtualTxs).toBe(1);
         a.db.close();
         b.db.close();
@@ -3457,6 +3565,26 @@ describe("terminal covenant re-validation", () => {
             }),
         ]);
         state.db.close();
+    });
+
+    it("re-proves a terminal spend whose output is no longer indexed as unavailable", async () => {
+        const state = await setup("recycled");
+        const { watcher, reprove } = await reprover(state);
+        try {
+            expect(state.advances.get(state.advance.id)?.state).toBe("recycled");
+            state.coins.delete(`${state.finalArk!.id}:0`);
+            await reprove();
+            expect(state.advances.get(state.advance.id)?.failureCode).toBeUndefined();
+            expect(watcher.status()).toMatchObject({
+                blockers: [],
+                warnings: [
+                    expect.objectContaining({ code: "covenant_terminal_evidence_unavailable" }),
+                ],
+            });
+        } finally {
+            await watcher.stop();
+            state.db.close();
+        }
     });
 
     it("still pauses a live advance whose coin evidence is unavailable", async () => {
@@ -3535,7 +3663,8 @@ describe("terminal covenant re-validation", () => {
             await watcher.catchUp();
             expect(indexer.calls.getVtxos).toBe(1);
             sdk.emit({ type: "vtxo_spent", contractScript: script, vtxos: [], timestamp: NOW });
-            await vi.waitFor(() => expect(indexer.calls.getVtxos).toBe(2));
+            // The coin, then the re-proof's read of its spend's output.
+            await vi.waitFor(() => expect(indexer.calls.getVtxos).toBe(3));
             sdk.emit({
                 type: "vtxo_spent",
                 contractScript: "ff".repeat(34),
@@ -3543,7 +3672,7 @@ describe("terminal covenant re-validation", () => {
                 timestamp: NOW,
             });
             await watcher.catchUp();
-            expect(indexer.calls.getVtxos).toBe(2);
+            expect(indexer.calls.getVtxos).toBe(3);
         } finally {
             await watcher.stop();
             state.db.close();

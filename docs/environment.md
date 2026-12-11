@@ -163,9 +163,9 @@ route around, because it is one.
 ### `TAXI_OPERATOR_PRIVKEY`
 
 A 32-byte secp256k1 private key, 64 lowercase hex. The operator signs its own
-funding inputs at lockup with it, and the key co-signs every covenant's
-emergency exit (leaf 5). Keep it until every advance quoted under it is
-terminal: retiring it early makes those exits unspendable.
+funding inputs at lockup with it, and the key co-signs every covenant's reclaim
+(leaf 3) and emergency exit (leaf 5). Keep it until every advance quoted under
+it is terminal: retiring it early makes those reclaims and exits unspendable.
 
 Malformed or invalid keys stop startup. After verifying the provider identity,
 Taxi derives the SDK wallet's canonical Arkade output key from this signing

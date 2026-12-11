@@ -11,6 +11,7 @@ import type { Advance, ExpiryDeadline } from "@arkade-taxi/core";
 import { advanceKind, covenantParamsOf } from "@arkade-taxi/core";
 import type { AdvanceRepository, PolicyRepository } from "@arkade-taxi/db";
 import {
+    CLTVMultisigTapscript,
     CSVMultisigTapscript,
     EmulatorPacket,
     Extension,
@@ -20,7 +21,6 @@ import {
     VtxoScript,
     VtxoTaprootTree,
     asset,
-    arkade,
     assertAllowedSighashTypes,
     getArkPsbtFields,
     isVtxoSpent,
@@ -46,6 +46,8 @@ const SIGNATURE_CACHE_LIMIT = 1024;
 /** Both reads carry every key in the URL, so a scan-wide batch still chunks. */
 const CHUNK_KEYS = 100;
 const UNROLLED = "covenant outpoint was unrolled; no off-chain claim or recovery is possible";
+// ponytail: first-seen lives in memory, so a restart restarts the grace; persist it if that matters.
+const UNFINALIZED_GRACE_SECONDS = 300;
 
 type SignatureCheck = (tx: Transaction, index: number, signers: string[]) => void;
 const verifySignatures: SignatureCheck = (tx, index, signers) =>
@@ -80,6 +82,7 @@ export type ObservedSpend =
     | { kind: "purchased"; txid: string }
     | { kind: "refunded"; txid: string }
     | { kind: "recovered"; txid: string }
+    | { kind: "pending"; txid: string }
     | { kind: "unknown"; txid: string; reason: string };
 
 export interface WatcherBlocker {
@@ -726,6 +729,9 @@ async function classifySpend(
         const covenantHoldings = holdings(coin, "covenant outpoint");
         if (holdingsDiffer(covenantHoldings, facts.expectedHoldings))
             fail("spent covenant asset facts differ from the persisted lockup");
+        // Before any signature check: a spend accepted but never finalized lacks its owner's.
+        if (!(await exactCoin(deps.indexer, { txid: arkTxId, vout: 0 })))
+            return { kind: "pending", txid: arkTxId };
         const first = await rawTransactions(deps.indexer, [arkTxId, spentBy]);
         const arkTx = first.get(arkTxId)!;
         const checkpoint = first.get(spentBy)!;
@@ -764,10 +770,9 @@ async function classifySpend(
                   : leaf === Leaf.Recovery
                     ? (facts.script.covenant.reclaim ?? facts.script.covenant.refund)
                     : facts.script.covenant.refund;
-        const covenantSigners = [
-            ...(leaf === Leaf.RefundSender ? [advance.senderKey] : []),
-            arkade.computeArkadeScriptPublicKey(deps.config.serverPubkey, covenantProgram),
-        ];
+        const covenantSigners = (reclaim ? CLTVMultisigTapscript : MultisigTapscript).decode(
+            facts.script.scripts[leaf],
+        ).params.pubkeys;
         const checkpointTree = directCheckpoint(
             checkpoint,
             outpoint,
@@ -852,9 +857,9 @@ async function classifySpend(
 
         const params = covenantParamsOf(advance);
         if (leaf === Leaf.Recovery) {
-            // A reclaim is permissionless and the leaf pins only out[0] against
-            // in[0], so a stranger's own input and change must still classify. Read
-            // as a disagreement it would pause the Taxi, and clearing never unpauses.
+            // The leaf pins only out[0] against in[0], so an extra input and its change
+            // must still classify. Read as a disagreement it would pause the Taxi, and
+            // clearing never unpauses.
             exactOutput(
                 arkTx,
                 0,
@@ -1076,8 +1081,11 @@ const prefetch = async (
         }
     });
     await loadTxs(checkpoints);
-    await loadCoins(
-        checkpoints.flatMap((id) => {
+    await loadCoins([
+        ...spent.flatMap(({ arkTxId }) =>
+            /^[0-9a-f]{64}$/.test(arkTxId ?? "") ? [{ txid: arkTxId!, vout: 0 }] : [],
+        ),
+        ...checkpoints.flatMap((id) => {
             try {
                 const input = parse(id)?.getInput(0);
                 return input?.index === undefined ? [] : [{ txid: txid(input), vout: input.index }];
@@ -1085,7 +1093,7 @@ const prefetch = async (
                 return [];
             }
         }),
-    );
+    ]);
 
     return {
         cached: (outpoint) => resolved.has(outpointKey(outpoint)),
@@ -1120,6 +1128,8 @@ export function createSpendWatcher(deps: SpendWatcherDeps): SpendWatcher {
     let persistedBlockers: WatcherBlocker[] = [];
     let persistedWarnings: WatcherBlocker[] = [];
     let reviewWarnings: WatcherBlocker[] = [];
+    let unfinalized = new Map<string, { since: number; txid: string }>();
+    let unfinalizedWarnings: WatcherBlocker[] = [];
     let lastReviewAt: number | null = null;
     let reviewRequested = false;
     let terminalScripts = new Map<string, string>();
@@ -1269,6 +1279,7 @@ export function createSpendWatcher(deps: SpendWatcherDeps): SpendWatcher {
                 ),
             ),
         );
+        const seen = new Map<string, { since: number; txid: string }>();
         for (const advance of current) {
             let observedAdvance = advance;
             if (!observedAdvance.outpoint && observedAdvance.state === "locking") {
@@ -1397,6 +1408,14 @@ export function createSpendWatcher(deps: SpendWatcherDeps): SpendWatcher {
                 tip,
                 verify,
             );
+            if (observed.kind === "pending") {
+                const prior = unfinalized.get(advance.id);
+                seen.set(advance.id, {
+                    txid: observed.txid,
+                    since: prior?.txid === observed.txid ? prior.since : at,
+                });
+                continue;
+            }
             if (observed.kind === "unknown") {
                 // Spent on-chain, as arkd's IsOnchainSpent reads it: the covenant's own exit.
                 if (coin.isUnrolled && !coin.arkTxId && !coin.settledBy)
@@ -1430,6 +1449,14 @@ export function createSpendWatcher(deps: SpendWatcherDeps): SpendWatcher {
         );
         report();
         observedCoins = observing;
+        unfinalized = seen;
+        unfinalizedWarnings = [...seen]
+            .filter(([, { since }]) => at - since >= UNFINALIZED_GRACE_SECONDS)
+            .map(([advanceId]) => ({
+                advanceId,
+                code: "covenant_spend_unfinalized",
+                detail: "the covenant's spend is not finalized: its output is not indexed",
+            }));
         lastScanAt = deps.now();
     };
 
@@ -1543,14 +1570,20 @@ export function createSpendWatcher(deps: SpendWatcherDeps): SpendWatcher {
                 tip,
                 verify,
             );
-            if (observed.kind === "unknown")
+            if (observed.kind === "pending" && observed.txid === advance.spentTxid)
+                unavailable(advance, "the recorded spend's output is not indexed");
+            else if (observed.kind === "unknown")
                 deps.advances.recordSpendDisagreement(
                     advance.id,
                     `persisted terminal spend no longer validates: ${observed.reason}`,
                     deps.now(),
                     tip,
                 );
-            else if (advance.state !== observed.kind || advance.spentTxid !== observed.txid)
+            else if (
+                observed.kind === "pending" ||
+                advance.state !== observed.kind ||
+                advance.spentTxid !== observed.txid
+            )
                 deps.advances.recordSpendDisagreement(
                     advance.id,
                     `canonical ${observed.kind}/${observed.txid} conflicts with persisted ${advance.state}/${advance.spentTxid ?? "none"}`,
@@ -1749,8 +1782,9 @@ export function createSpendWatcher(deps: SpendWatcherDeps): SpendWatcher {
             activelyScanned,
             blockers: [...scanBlockers, ...subscriptionBlockers, ...persistedBlockers],
             // Unrolled: its funds can only leave on-chain through the exit leaf,
-            // and it costs one advance. Missing terminal evidence: retried.
-            warnings: [...persistedWarnings, ...reviewWarnings],
+            // and it costs one advance. Missing terminal evidence: retried. An
+            // unfinalized spend: anyone who can build a spend can strand it.
+            warnings: [...persistedWarnings, ...reviewWarnings, ...unfinalizedWarnings],
         }),
     };
 }

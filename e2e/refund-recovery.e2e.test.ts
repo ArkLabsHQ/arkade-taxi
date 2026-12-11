@@ -5,7 +5,7 @@ import { RestArkProvider, Transaction } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import type { Advance } from "@arkade-taxi/core";
 import { loanSats, lockupSats } from "@arkade-taxi/covenant";
-import { buildRecoveryIntent, isDuplicatedOffchainTx } from "../packages/app/src/arkade/recovery";
+import { buildRecoveryIntent } from "../packages/app/src/arkade/recovery";
 import { loadConfig, resolveRuntimeConfig } from "../packages/app/src/config";
 import { mineBlocks } from "../scripts/e2e-mine.mjs";
 import { matchRecoveryEvidence, readOwnedRecoveryLogs } from "../scripts/lib/cltv-evidence.mjs";
@@ -13,8 +13,10 @@ import { liveScenario } from "./scenarios";
 import {
     admin,
     artifactPath,
+    control,
     expectReceipt,
     health,
+    jumpPast,
     lock,
     openLive,
     poll,
@@ -86,6 +88,16 @@ liveScenario("sender-refund-before-locktime", async () => {
         await live.close();
     }
 });
+
+/** The Taxi's own calls to arkd since `since`; a test's direct calls bypass the proxy. */
+const proxied = async (since: number, path: string) =>
+    (await control("events")).events.filter(
+        (event: any) =>
+            event.target === "arkd" &&
+            event.action === "forwarded" &&
+            event.path === path &&
+            event.at >= since,
+    );
 
 async function recoveryIntent(locked: Awaited<ReturnType<typeof lock>>) {
     const row = (await admin("advances")).advances.find(
@@ -197,12 +209,47 @@ liveScenario("sweeper-recovery-after-locktime", async () => {
             120_000,
         );
         observed.catch(() => {});
+        const since = Date.now();
+        // Hold the Taxi's reclaim short of arkd, so the stranger meets an unspent covenant past L.
+        await control("configure", {
+            target: "arkd",
+            path: "/v1/tx/submit",
+            mode: "pause",
+            phase: "request",
+            method: "POST",
+        });
         execFileSync(
             process.execPath,
             [required("ARKADE_REGTEST_CLI"), "rpc", "setmocktime", String(deadline + 1)],
             { stdio: "pipe", timeout: 30_000 },
         );
         await mineBlocks(11);
+        await poll(
+            "the Taxi's reclaim held at the proxy",
+            async () =>
+                (await control("events")).events.filter(
+                    (event: any) => event.action === "request-paused" && event.at >= since,
+                ),
+            (events) => events.length > 0,
+            120_000,
+        );
+        const arkd = new RestArkProvider(required("TAXI_E2E_ARKD_URL"));
+        const stranger = await poll(
+            "arkd past the locktime refuses the unsigned reclaim",
+            () =>
+                arkd.submitTx(intent.arkTx, intent.checkpoints).then(
+                    () => undefined,
+                    (error: unknown) => error,
+                ),
+            (error) => (error as { name?: string } | undefined)?.name !== "FORFEIT_CLOSURE_LOCKED",
+        );
+        expect(stranger).toMatchObject({
+            name: "INVALID_PSBT_INPUT",
+            message: expect.stringContaining("missing tapscript spend sig"),
+        });
+        const { vtxos } = await live.indexer.getVtxos({ outpoints: [locked.lockup.outpoint] });
+        expect(vtxos[0].isSpent).toBe(false);
+        await control("reset");
         await observed;
         const sequence = ["locked", "recovering", "recovered"];
         expect(
@@ -216,10 +263,8 @@ liveScenario("sweeper-recovery-after-locktime", async () => {
         const { tx, row } = await terminal(live, locked, "recovered", intent.expectedTxid);
         expect(row.recoveryTxid).toBe(intent.expectedTxid);
         expect(row.recoveryPhase).toBe("submitted");
-        const resubmitted = await new RestArkProvider(required("TAXI_E2E_ARKD_URL"))
-            .submitTx(intent.arkTx, intent.checkpoints)
-            .catch((error: unknown) => error);
-        expect(isDuplicatedOffchainTx(resubmitted)).toBe(true);
+        expect(await proxied(since, "/v1/tx/submit")).toHaveLength(1);
+        expect(await proxied(since, "/v1/tx/finalize")).toEqual([]);
         const lockup = lockupSats(locked.verified.params);
         const owed = lockup - loanSats(locked.verified.params);
         // Payout, script packet, anchor: the payer is repaid through custody.
@@ -243,6 +288,45 @@ liveScenario("sweeper-recovery-after-locktime", async () => {
                 (balance) => balance.sats === expected.sats && balance.units === expected.units,
             ),
         ).toEqual(expected);
+    } finally {
+        await live.close();
+    }
+});
+
+liveScenario("dropped-recovery-submit-response", async () => {
+    const live = await openLive();
+    try {
+        const locked = await lock(
+            live,
+            await quoteFor(live, "receiverSats", await sizedSender(live)),
+        );
+        const intent = await recoveryIntent(locked);
+        const since = Date.now();
+        await control("configure", {
+            target: "arkd",
+            path: "/v1/tx/submit",
+            mode: "drop",
+            method: "POST",
+        });
+        await jumpPast(BigInt(locked.quote.params.locktime));
+        await poll(
+            "recovery completes past the lost reply",
+            () => live.client.status(locked.quote.transferId),
+            (value) => value.state === "recovered",
+            120_000,
+        );
+        const { row } = await terminal(live, locked, "recovered", intent.expectedTxid);
+        expect(row.recoveryPhase).toBe("submitted");
+        const dropped = (await control("events")).events.filter(
+            (event: any) =>
+                event.target === "arkd" && event.action === "dropped" && event.at >= since,
+        );
+        expect(dropped).toHaveLength(1);
+        expect(dropped[0].status).toBe(200);
+        // A resend arkd refuses as a duplicate is allowed; a second accepted one is not.
+        const submits = await proxied(since, "/v1/tx/submit");
+        expect(submits.filter((event: any) => event.responseStatus === 200)).toHaveLength(1);
+        expect(await proxied(since, "/v1/tx/finalize")).toEqual([]);
     } finally {
         await live.close();
     }
