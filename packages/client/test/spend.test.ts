@@ -2019,6 +2019,53 @@ describe("recycle", () => {
         expect(tx.getOutput(1)).toMatchObject({ amount: 600n, script: destination });
     });
 
+    it("reveals the repay coin's Arkade Script hashes beside the covenant's own", async () => {
+        const tweaks = [new Uint8Array(32).fill(7)];
+        const funding = await receiverFunding();
+        const { transfer, submitted, verified } = await setup(
+            exactArgs(funding.receiverKey),
+            [],
+            [funding],
+        );
+        await recycle(
+            transfer,
+            {
+                ...funding.walletInput,
+                input: { ...funding.walletInput.input, operatorKeyTweaks: tweaks },
+            },
+            new Uint8Array([0x51, 0x20, ...funding.receiverKey]),
+        );
+        const tx = submitted()!;
+        expect(getArkPsbtFields(tx, 0, OperatorKeyTweak)).toEqual([
+            verified.script.operatorKeyTweaks(Leaf.Recycle),
+        ]);
+        expect(getArkPsbtFields(tx, 1, OperatorKeyTweak)).toEqual([tweaks]);
+    });
+
+    it.each([
+        ["empty", []],
+        ["short hash", [new Uint8Array(31)]],
+        ["over the count bound", Array.from({ length: 17 }, () => new Uint8Array(32))],
+    ])("rejects %s repay coin key tweaks", async (_label, tweaks) => {
+        const funding = await receiverFunding();
+        const { transfer, arkProvider } = await setup(
+            exactArgs(funding.receiverKey),
+            [],
+            [funding],
+        );
+        await expect(
+            recycle(
+                transfer,
+                {
+                    ...funding.walletInput,
+                    input: { ...funding.walletInput.input, operatorKeyTweaks: tweaks },
+                },
+                new Uint8Array([0x51, 0x20, ...funding.receiverKey]),
+            ),
+        ).rejects.toThrow(/key tweaks/i);
+        expect(arkProvider.submitTx).not.toHaveBeenCalled();
+    });
+
     it("rejects a receiver leaf owned by the wrong identity before operator submission", async () => {
         const funding = await receiverFunding();
         const a = args();

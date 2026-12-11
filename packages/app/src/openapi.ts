@@ -227,6 +227,14 @@ const schemas: Record<string, Schema> = {
                     ...hex,
                     description: "Canonical asset packet of the holdings at this input.",
                 },
+                operatorKeyTweaks: {
+                    type: "array",
+                    items: { ...hex, minLength: 64, maxLength: 64 },
+                    minItems: 1,
+                    maxItems: 16,
+                    description:
+                        "Arkade Script hashes spending this coin reveals, so arkd recognizes its own key tweaked by a function leaf the spend does not take. Omitted for a coin on an ordinary wallet script.",
+                },
             },
         ),
     },

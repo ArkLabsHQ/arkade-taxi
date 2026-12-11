@@ -23,7 +23,13 @@ export interface FundingInputValue {
     spendLeaf: Uint8Array;
     assetPacket?: Uint8Array;
     expiry: { kind: "time" | "height"; value: bigint };
+    operatorKeyTweaks?: Uint8Array[];
 }
+
+/** The SDK's `MAX_OPERATOR_KEY_TWEAKS` and hash length, restated so this
+ * package keeps depending on nothing. */
+const TWEAK_BYTES = 32;
+const MAX_TWEAKS = 16;
 
 export interface CovenantSpendInputValue {
     txid: string;
@@ -66,7 +72,22 @@ export function fundingInputFromWire(input: unknown, label = "fundingInput"): Fu
         ...(w.assetPacket !== undefined
             ? { assetPacket: hexToBytes(w.assetPacket, `${label}.assetPacket`) }
             : {}),
+        ...(w.operatorKeyTweaks !== undefined
+            ? { operatorKeyTweaks: operatorKeyTweaksFromWire(w.operatorKeyTweaks, label) }
+            : {}),
     };
+}
+
+function operatorKeyTweaksFromWire(value: unknown, label: string): Uint8Array[] {
+    const entries = dataArray(value, `${label}.operatorKeyTweaks`);
+    if (!entries.length || entries.length > MAX_TWEAKS)
+        fail(label, `operatorKeyTweaks must hold 1 to ${MAX_TWEAKS} hashes`);
+    return entries.map((entry, index) => {
+        const hash = hexToBytes(entry as string, `${label}.operatorKeyTweaks[${index}]`);
+        if (hash.length !== TWEAK_BYTES)
+            fail(label, `operatorKeyTweaks[${index}] must be ${TWEAK_BYTES} bytes`);
+        return hash;
+    });
 }
 
 export function fundingInputToWire(input: FundingInputValue): FundingInputWire {
@@ -78,6 +99,9 @@ export function fundingInputToWire(input: FundingInputValue): FundingInputWire {
         spendLeaf: bytesToHex(input.spendLeaf),
         expiry: { kind: input.expiry.kind, value: satsToWire(input.expiry.value) },
         ...(input.assetPacket !== undefined ? { assetPacket: bytesToHex(input.assetPacket) } : {}),
+        ...(input.operatorKeyTweaks?.length
+            ? { operatorKeyTweaks: input.operatorKeyTweaks.map(bytesToHex) }
+            : {}),
     };
     fundingInputFromWire(wire);
     return wire;

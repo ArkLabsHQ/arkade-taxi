@@ -8,6 +8,7 @@ import {
     ArkAddress,
     MultisigTapscript,
     scriptFromTapLeafScript,
+    OperatorKeyTweak,
 } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import { buildLockupEnvelope, inputAssets, lockupPlan } from "../../src/arkade/lockupBuilder";
@@ -577,5 +578,71 @@ describe("sender-paid sats fare", () => {
         expect(wire.satsFarePayer).toBe("sender");
         expect(parseLockupEnvelope(encoded, req, cfg, unroll).unsignedTxId).toBe(wire.unsignedTxId);
         expect(Transaction.fromPSBT(base64.decode(wire.arkTx)).getOutput(2).amount).toBe(670n);
+    });
+});
+
+describe("contract sender inputs", () => {
+    const tweaks = [new Uint8Array(32).fill(7), new Uint8Array(32).fill(8)];
+    const tweaked = () => {
+        const req = buildRequest();
+        req.senderInputs[0]!.operatorKeyTweaks = tweaks;
+        return req;
+    };
+
+    it("reveals the sender's Arkade Script hashes on the ark tx input that spends its checkpoint", () => {
+        const req = tweaked();
+        const parsed = parseLockupEnvelope(
+            buildLockupEnvelope(req, config(), unroll),
+            req,
+            config(),
+            unroll,
+        );
+        expect(getArkPsbtFields(parsed.arkTx, 0, OperatorKeyTweak)).toEqual([tweaks]);
+        expect(getArkPsbtFields(parsed.arkTx, 1, OperatorKeyTweak)).toEqual([]);
+        expect(getArkPsbtFields(parsed.checkpoints[0]!, 0, OperatorKeyTweak)).toEqual([]);
+    });
+
+    it("reveals only the tweaked sender input's hashes when its sibling carries none", () => {
+        const req = buildRequest();
+        req.senderInputs.push({
+            ...req.senderInputs[0]!,
+            txid: "cd".repeat(32),
+            vout: 0,
+            operatorKeyTweaks: tweaks,
+        });
+        req.senderSats += req.senderInputs[1]!.value;
+        const parsed = parseLockupEnvelope(
+            buildLockupEnvelope(req, config(), unroll),
+            req,
+            config(),
+            unroll,
+        );
+        expect([0, 1, 2].map((i) => getArkPsbtFields(parsed.arkTx, i, OperatorKeyTweak))).toEqual([
+            [],
+            [tweaks],
+            [],
+        ]);
+    });
+
+    it("echoes the hashes in the envelope so a resubmission rebuilds the same graph", () => {
+        const req = tweaked();
+        const wire = JSON.parse(
+            Buffer.from(base64.decode(buildLockupEnvelope(req, config(), unroll))).toString(),
+        );
+        expect(wire.senderInputs[0].operatorKeyTweaks).toEqual(tweaks.map((t) => hex.encode(t)));
+        expect(wire.operatorInputs[0].operatorKeyTweaks).toBeUndefined();
+    });
+
+    it("leaves an untweaked lockup byte-identical to one built without the field", () => {
+        const plain = buildLockupEnvelope(buildRequest(), config(), unroll);
+        const req = buildRequest();
+        req.senderInputs[0]!.operatorKeyTweaks = undefined;
+        expect(buildLockupEnvelope(req, config(), unroll)).toBe(plain);
+    });
+
+    it("refuses a Taxi funding coin whose contract needs a tweak", () => {
+        const req = buildRequest();
+        req.funding.inputs[0]!.operatorKeyTweaks = tweaks;
+        expect(() => lockupPlan(req, config())).toThrow(/tweak/i);
     });
 });

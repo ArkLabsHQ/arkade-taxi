@@ -8,6 +8,8 @@ import {
     SingleKey,
     Transaction,
     asset,
+    getArkPsbtFields,
+    OperatorKeyTweak,
     verifyTapscriptSignatures,
     type ArkProvider,
     type GetVtxosOptions,
@@ -193,6 +195,26 @@ describe("persisted-fact submission validation", () => {
         };
         const signed = await signedEnvelope(encoded);
         expect(() => validateLockupSubmission(persisted, signed, config())).not.toThrow();
+    });
+
+    it("keeps a sender contract coin's revealed hashes from quote through submission", async () => {
+        const tweaks = [new Uint8Array(32).fill(7)];
+        const request = buildRequest();
+        request.senderInputs[0]!.operatorKeyTweaks = tweaks;
+        const encoded = buildLockupEnvelope(request, config(), unroll);
+        const persisted: Advance = {
+            ...advance(),
+            unsignedLockupTx: encoded,
+            unsignedLockupId: decodeLockupEnvelope(encoded).unsignedTxId,
+        };
+        expect(() => validatePersistedLockupGraph(persisted, config())).not.toThrow();
+        const validated = validateLockupSubmission(
+            persisted,
+            await signedEnvelope(encoded),
+            config(),
+        );
+        expect(getArkPsbtFields(validated.arkTx, 0, OperatorKeyTweak)).toEqual([tweaks]);
+        expect(getArkPsbtFields(validated.checkpoints[0]!, 0, OperatorKeyTweak)).toEqual([]);
     });
 
     it.each([
@@ -422,6 +444,33 @@ describe("public provider submission", () => {
         indexer: ReturnType<typeof ledger>["indexer"],
         identity: Identity = operatorIdentity,
     ) => createLockupSubmitter({ identity, provider: { submitTx: external.submitTx }, indexer });
+
+    it("hands arkd the sender's revealed Arkade Script hashes", async () => {
+        const tweaks = [new Uint8Array(32).fill(7)];
+        const request = buildRequest();
+        request.senderInputs[0]!.operatorKeyTweaks = tweaks;
+        const encoded = buildLockupEnvelope(request, config(), unroll);
+        const persisted: Advance = {
+            ...advance(),
+            unsignedLockupTx: encoded,
+            unsignedLockupId: decodeLockupEnvelope(encoded).unsignedTxId,
+        };
+        const external = provider();
+        const submitter = oneShot(external, ledger().indexer);
+        const validated = validateLockupSubmission(
+            persisted,
+            await signedEnvelope(encoded),
+            config(),
+        );
+        const prepared = await submitter.prepare(validated);
+        await expect(submitter.submitPrepared(validated, prepared)).resolves.toMatchObject({
+            outcome: "finalized",
+        });
+        const [arkTx] = external.submitTx.mock.calls[0]!;
+        const submittedTx = Transaction.fromPSBT(base64.decode(arkTx));
+        expect(getArkPsbtFields(submittedTx, 0, OperatorKeyTweak)).toEqual([tweaks]);
+        expect(getArkPsbtFields(submittedTx, 1, OperatorKeyTweak)).toEqual([]);
+    });
 
     it("submits the prepared owner checkpoints", async () => {
         const external = provider();

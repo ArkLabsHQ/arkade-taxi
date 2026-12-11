@@ -455,6 +455,9 @@ export const claimVerified = async (
                 Uint8Array.from(leaf),
             ],
             ...(funding.assetPacket ? { assetPacket: funding.assetPacket } : {}),
+            ...(funding.operatorKeyTweaks?.length
+                ? { operatorKeyTweaks: funding.operatorKeyTweaks }
+                : {}),
         },
         expiry: funding.expiry,
         identity,

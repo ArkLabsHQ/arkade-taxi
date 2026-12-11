@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { ArkAddress, Transaction, type ExtendedVirtualCoin } from "@arkade-os/sdk";
+import {
+    ArkAddress,
+    OperatorKeyTweak,
+    Transaction,
+    getArkPsbtFields,
+    type ExtendedVirtualCoin,
+} from "@arkade-os/sdk";
 import { base64 } from "@scure/base";
 import { PROTOCOL_VERSION, bytesToHex } from "@arkade-taxi/protocol";
 import { decodeLockupEnvelope, encodeLockupEnvelope } from "../../app/src/arkade/psbt";
@@ -59,6 +65,25 @@ const client = (reply: (url: string, init: RequestInit) => Response | Promise<Re
 const ok = (body: unknown) => () => jsonResponse(200, body);
 
 describe("verifySponsoredQuote", () => {
+    it("accepts a payment revealing the sender coin's Arkade Script hashes", () => {
+        const tweaks = [new Uint8Array(32).fill(7)];
+        const a = sponsoredArgs();
+        const senderInputs = a.senderInputs.map((input) => ({
+            ...input,
+            operatorKeyTweaks: tweaks,
+        }));
+        const verified = verifySponsoredQuote({
+            ...a,
+            senderInputs,
+            quote: sponsoredQuote(sponsoredParams(), { senderInputs }),
+        });
+        const arkTx = Transaction.fromPSBT(
+            base64.decode(decodeLockupEnvelope(verified.quote.unsignedSponsoredTx).arkTx),
+        );
+        expect(getArkPsbtFields(arkTx, 0, OperatorKeyTweak)).toEqual([tweaks]);
+        expect(getArkPsbtFields(arkTx, 1, OperatorKeyTweak)).toEqual([]);
+    });
+
     it("accepts a 200 USDT payment with a 1 USDT fare", () => {
         const verified = verifySponsoredQuote(sponsoredAssetArgs());
         expect(verified.params.contribution).toBe(330n);
