@@ -383,12 +383,24 @@ describe("createQuote", () => {
     });
 
     it("refuses an asset sender that cannot cover the sats fare", async () => {
-        const d = deps({ policy: satsFareRule(ASSET, 10n) });
+        const d = deps({ policy: satsFareRule(ASSET, DUST) });
         const error = await caught(() =>
             createQuote(d, quoteBody({ assetId: assetIdToWire(ASSET) })),
         );
         expect(error.code).toBe("fare_unavailable");
         expect(advances.rows.size).toBe(0);
+    });
+
+    it("refuses a sub-dust sats fare as unavailable, not as a builder failure", async () => {
+        const d = deps({ policy: satsFareRule(ASSET, 50n) });
+        const error = await caught(() =>
+            createQuote(d, quoteBody({ assetId: assetIdToWire(ASSET), senderSats: "660" })),
+        );
+        expect(error.code).toBe("fare_unavailable");
+        expect(error.status).toBe(409);
+        expect(lockupBuilder.built).toEqual([]);
+        expect(advances.rows.size).toBe(0);
+        expect(d.reservations.listReservedOutpoints()).toEqual([]);
     });
 
     it("bills a new asset lockup to the sender and lends only the loan", async () => {
@@ -565,17 +577,17 @@ describe("createQuote admission", () => {
         const d = deps({ policy: satsFareRule(ASSET, DUST - 1n) });
         await expect(
             createQuote(d, quoteBody({ assetId: assetIdToWire(ASSET), senderSats: "329" })),
-        ).rejects.toThrow(/dust floor/);
+        ).rejects.toMatchObject({ code: "fare_unavailable", status: 409 });
         expect(advances.rows.size).toBe(0);
     });
     it("refuses a residual below dust even with a valid fare", async () => {
-        const d = deps({ policy: satsFareRule(ASSET, 10n) });
+        const d = deps({ policy: satsFareRule(ASSET, DUST) });
         d.inventory.getSpendableVtxos = async () => [
             fundingCoin({ value: 339 }),
             fundingCoin({ vout: 1, value: 10000, expiresAtHeight: 900001 }),
         ];
         await expect(
-            createQuote(d, quoteBody({ assetId: assetIdToWire(ASSET), senderSats: "10" })),
+            createQuote(d, quoteBody({ assetId: assetIdToWire(ASSET), senderSats: "330" })),
         ).rejects.toMatchObject({ code: "operator_inventory_insufficient" });
         expect(advances.rows.size).toBe(0);
     });

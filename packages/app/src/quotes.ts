@@ -594,6 +594,14 @@ async function createReservedQuote(
                 409,
                 "a sats fare has no net amount to come out of on a bitcoin transfer",
             );
+        // A sats fare IS its own lockup output, so no sender can make one below
+        // the covenant floor spendable; refusing the fare beats failing the build.
+        if (decision.fare.units < config.dust)
+            throw new ServiceError(
+                "fare_unavailable",
+                409,
+                "a sats fare below the dust amount cannot be carried under the covenant",
+            );
         if (req.senderSats + decision.topup - config.dust < decision.fare.units)
             throw new ServiceError(
                 "fare_unavailable",
