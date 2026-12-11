@@ -8,9 +8,9 @@ import {
     covenantSpendInput,
     lockupSats,
     payoutPkScript,
+    signerTransaction,
 } from "@arkade-taxi/covenant";
 import {
-    CLTVMultisigTapscript,
     EmulatorPacket,
     Extension,
     OperatorKeyTweak,
@@ -26,15 +26,15 @@ import {
     resolvePrevTxs,
     setArkPsbtField,
     scriptFromTapLeafScript,
-    isArkError,
     verifyTapscriptSignatures,
     type ArkProvider,
+    type Identity,
     type IndexerProvider,
     type PrevTxSource,
 } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import { fundingInputFromWire } from "@arkade-taxi/protocol";
-import { submitToOperator, type SubmittedGraph } from "@arkade-taxi/client";
+import { observeSubmission, type SubmissionOutcome } from "@arkade-taxi/client";
 import type { RuntimeConfig } from "../config";
 import { sanitizeOperationalError } from "../errors";
 import { decodeBase64, decodeLockupEnvelope, unsignedGraphId } from "./psbt";
@@ -61,18 +61,29 @@ export class RecoverySourceUnavailableError extends Error {
     readonly code = "recovery_source_unavailable";
 }
 
-/** arkd accepted a submission whose answer never arrived, so the Taxi holds none of its
- * signed checkpoints and cannot finalize it; arkd refuses the same graph until it drops it. */
-export class RecoveryResponseLostError extends Error {
-    readonly code = "recovery_response_lost";
-}
+const OUTCOMES: Record<Exclude<SubmissionOutcome, "finalized">, [code: string, detail: string]> = {
+    absent: [
+        "recovery_submission_ambiguous",
+        "arkd holds no reclaim and the covenant is unspent; the exact graph is retried",
+    ],
+    pending: [
+        "recovery_submission_pending_unfinalized",
+        "the covenant is spent by this reclaim, whose payout is not indexed yet",
+    ],
+    conflict: [
+        "recovery_input_conflict",
+        "another transaction spent the covenant; the watcher classifies it",
+    ],
+};
 
-/** arkd's refusal of a graph it already holds. It has no error name of its own, so the
- * sweeper-recovery-after-locktime e2e pins this wording against the pinned arkd. */
-export const isDuplicatedOffchainTx = (cause: unknown): boolean =>
-    isArkError(cause) &&
-    cause.name === "INVALID_ARK_PSBT" &&
-    cause.message.includes("duplicated offchain tx");
+/** What the ledger showed for a reclaim that is not final. Each retries; none pauses. */
+export class RecoveryOutcomeError extends Error {
+    readonly code: string;
+    constructor(readonly outcome: Exclude<SubmissionOutcome, "finalized">) {
+        super(OUTCOMES[outcome][1]);
+        this.code = OUTCOMES[outcome][0];
+    }
+}
 
 /** The transaction that created a renewed covenant's coin, which its reclaim attaches. */
 export async function renewedCovenantSource(
@@ -185,10 +196,7 @@ function assertTimestamp(advance: Advance, value: number | undefined, label: str
         fail(`advance ${advance.id}: ${label} is invalid`);
 }
 
-function assertAttemptFacts(
-    advance: Advance,
-    phase: "prepared" | "responded" | "submitted" | "failed",
-): void {
+function assertAttemptFacts(advance: Advance, phase: "prepared" | "submitted" | "failed"): void {
     const attempts = advance.recoveryAttempts ?? 0;
     const hasLast = present(advance.recoveryLastAttemptAt);
     const hasNext = present(advance.recoveryNextAttemptAt);
@@ -210,7 +218,7 @@ function assertAttemptFacts(
     if (attempts === 0 && (hasLast || hasNext || hasFailure))
         fail(`advance ${advance.id}: recovery attempt facts are orphaned`);
     if (attempts > 0 && !hasLast) fail(`advance ${advance.id}: recovery attempt time is missing`);
-    if (phase === "prepared" || phase === "responded") {
+    if (phase === "prepared") {
         if (attempts > 0 && (!hasNext || !hasFailure))
             fail(`advance ${advance.id}: prepared recovery retry facts are incomplete`);
         if (hasNext && advance.recoveryNextAttemptAt! <= advance.recoveryLastAttemptAt!)
@@ -229,7 +237,6 @@ function assertRecoveryPhaseMatrix(advance: Advance): void {
         advance.recoveryPreparedArkTx,
         advance.recoveryPreparedCheckpoints,
     ];
-    const response = [advance.recoveryResponseArkTx, advance.recoveryResponseCheckpoints];
     const submitted = [advance.recoveryTxid, advance.recoverySubmittedAt];
     const lease = [
         advance.recoveryLeaseOwner,
@@ -247,21 +254,16 @@ function assertRecoveryPhaseMatrix(advance: Advance): void {
             (advance.recoveryAttempts ?? 0) === 0 ? undefined : advance.recoveryAttempts,
         ];
         if (
-            [
-                advance.recoveryPhase,
-                ...prepared,
-                ...response,
-                ...submitted,
-                ...lease,
-                ...attemptFacts,
-            ].some(present)
+            [advance.recoveryPhase, ...prepared, ...submitted, ...lease, ...attemptFacts].some(
+                present,
+            )
         )
             fail(`advance ${advance.id}: recovery facts exist before recovery`);
         return;
     }
     if (
         !advance.recoveryPhase ||
-        !["prepared", "responded", "submitted", "failed"].includes(advance.recoveryPhase)
+        !["prepared", "submitted", "failed"].includes(advance.recoveryPhase)
     )
         fail(`advance ${advance.id}: unknown recovery phase cannot be resumed`);
     if (lease.some(present) !== lease.every(present))
@@ -276,29 +278,22 @@ function assertRecoveryPhaseMatrix(advance: Advance): void {
         fail(`advance ${advance.id}: recovery lease facts are invalid`);
     if (prepared.some(present) !== prepared.every(present))
         fail(`advance ${advance.id}: recovery preparation facts are incomplete`);
-    if (response.some(present) !== response.every(present))
-        fail(`advance ${advance.id}: recovery response facts are incomplete`);
     if (submitted.some(present) !== submitted.every(present))
         fail(`advance ${advance.id}: recovery submission facts are incomplete`);
     assertTimestamp(advance, advance.recoverySubmittedAt, "recovery submission time");
     if (advance.recoveryPhase === "prepared") {
         if (!prepared.every(present))
             fail(`advance ${advance.id}: prepared recovery artifacts are missing`);
-        if ([...response, ...submitted].some(present))
-            fail(`advance ${advance.id}: prepared recovery has response or submission facts`);
-    } else if (advance.recoveryPhase === "responded") {
-        if (!prepared.every(present) || !response.every(present))
-            fail(`advance ${advance.id}: responded recovery artifacts are missing`);
         if (submitted.some(present))
-            fail(`advance ${advance.id}: responded recovery has submission facts`);
+            fail(`advance ${advance.id}: prepared recovery has submission facts`);
     } else {
         if (lease.some(present))
             fail(`advance ${advance.id}: completed recovery phase retains a lease`);
         if (advance.recoveryPhase === "submitted") {
-            if (!prepared.every(present) || !response.every(present) || !submitted.every(present))
+            if (!prepared.every(present) || !submitted.every(present))
                 fail(`advance ${advance.id}: submitted recovery facts are incomplete`);
-        } else if (response.some(present) || submitted.some(present)) {
-            fail(`advance ${advance.id}: failed recovery retains response or submission facts`);
+        } else if (submitted.some(present)) {
+            fail(`advance ${advance.id}: failed recovery retains submission facts`);
         }
     }
     assertAttemptFacts(advance, advance.recoveryPhase as NonNullable<Advance["recoveryPhase"]>);
@@ -358,27 +353,12 @@ export function assertRecoveryStartupInvariants(
             continue;
         }
         const intent = persistedIntent(advance, config);
-        if (advance.recoveryPhase === "submitted" || advance.recoveryPhase === "responded") {
-            if (
-                (advance.recoveryPhase === "submitted" &&
-                    (advance.recoveryTxid !== intent.expectedTxid ||
-                        advance.recoverySubmittedAt === undefined)) ||
-                !advance.recoveryResponseArkTx ||
-                !advance.recoveryResponseCheckpoints
-            )
-                fail(
-                    `advance ${advance.id}: ${advance.recoveryPhase} recovery facts are incomplete`,
-                );
-            validateRecoveryResponse(
-                advance,
-                intent,
-                {
-                    signedArkTx: advance.recoveryResponseArkTx,
-                    signedCheckpointTxs: advance.recoveryResponseCheckpoints,
-                },
-                config,
-            );
-        }
+        if (
+            advance.recoveryPhase === "submitted" &&
+            (advance.recoveryTxid !== intent.expectedTxid ||
+                advance.recoverySubmittedAt === undefined)
+        )
+            fail(`advance ${advance.id}: submitted recovery facts are incomplete`);
     }
 }
 
@@ -706,40 +686,21 @@ function validateSignedTransaction(
     }
 }
 
-function validateRecoveryResponse(
+/** The Taxi's own signature, checked before arkd sees it: a signer that moved the graph is a bug. */
+async function signedByTaxi(
+    identity: Pick<Identity, "sign">,
     advance: Advance,
-    intent: RecoveryIntent,
-    response: SubmittedGraph,
-    config: RuntimeConfig,
-): void {
-    if (
-        !response ||
-        typeof response.signedArkTx !== "string" ||
-        !Array.isArray(response.signedCheckpointTxs) ||
-        response.signedCheckpointTxs.length !== intent.checkpoints.length
-    )
-        fail(`advance ${advance.id}: arkd returned a malformed recovery graph`);
-    let signedArk: Transaction;
-    let signedCheckpoints: Transaction[];
+    psbt: string,
+    label: string,
+): Promise<string> {
+    let signed: Transaction;
     try {
-        signedArk = exactBase64(response.signedArkTx);
-        signedCheckpoints = response.signedCheckpointTxs.map(exactBase64);
-    } catch {
-        return fail(`advance ${advance.id}: arkd returned malformed recovery PSBTs`);
+        signed = signerTransaction(await identity.sign(exactBase64(psbt), [0]), label);
+    } catch (cause) {
+        return fail(`${label} could not be signed: ${cause instanceof Error ? cause.message : ""}`);
     }
-    if (signedArk.id !== intent.expectedTxid)
-        fail(`advance ${advance.id}: arkd recovery txid mismatch`);
-    const script = covenantScript(advance, config);
-    const signers = CLTVMultisigTapscript.decode(script.scripts[Leaf.Recovery]).params.pubkeys;
-    validateSignedTransaction(signedArk, exactBase64(intent.arkTx), signers, "recovery Arkade tx");
-    signedCheckpoints.forEach((checkpoint, index) =>
-        validateSignedTransaction(
-            checkpoint,
-            exactBase64(intent.checkpoints[index]!),
-            signers,
-            `recovery checkpoint ${index}`,
-        ),
-    );
+    validateSignedTransaction(signed, exactBase64(psbt), [advance.operatorSignerKey], label);
+    return base64.encode(signed.toPSBT());
 }
 
 type RecoveryStore = Pick<
@@ -748,7 +709,6 @@ type RecoveryStore = Pick<
     | "recordRecoveryPreparationFailure"
     | "claimRecoveryLease"
     | "renewRecoveryLease"
-    | "recordRecoveryResponded"
     | "recordRecoveryResponse"
     | "recordRecoveryAttemptFailure"
     | "recordPermanentRecoveryFailure"
@@ -758,8 +718,10 @@ class RecoveryLeaseLostError extends Error {}
 
 export function createRecoveryRunner(deps: {
     advances: RecoveryStore;
-    ark: Pick<ArkProvider, "submitTx" | "finalizeTx">;
+    ark: Pick<ArkProvider, "submitTx">;
     indexer: PrevTxSource & Pick<IndexerProvider, "getVtxos">;
+    /** Holds `taxiSignerKey`, which the reclaim leaf requires beside arkd's. */
+    identity: Pick<Identity, "sign">;
     config: RuntimeConfig;
     workerId: string;
     now(): number;
@@ -774,25 +736,10 @@ export function createRecoveryRunner(deps: {
             if (stopped) return undefined;
             const latest = deps.advances.get(input.id) ?? input;
             if (latest.state === "recovering" && latest.recoveryPhase === "submitted") {
-                if (
-                    !latest.recoveryTxid ||
-                    latest.recoverySubmittedAt === undefined ||
-                    !latest.recoveryResponseArkTx ||
-                    !latest.recoveryResponseCheckpoints
-                )
-                    fail(`advance ${latest.id}: submitted recovery artifacts are missing`);
-                const intent = persistedIntent(latest, deps.config);
-                if (latest.recoveryTxid !== intent.expectedTxid)
+                if (!latest.recoveryTxid || latest.recoverySubmittedAt === undefined)
+                    fail(`advance ${latest.id}: submitted recovery facts are missing`);
+                if (latest.recoveryTxid !== persistedIntent(latest, deps.config).expectedTxid)
                     fail(`advance ${latest.id}: submitted recovery txid differs from intent`);
-                validateRecoveryResponse(
-                    latest,
-                    intent,
-                    {
-                        signedArkTx: latest.recoveryResponseArkTx,
-                        signedCheckpointTxs: latest.recoveryResponseCheckpoints,
-                    },
-                    deps.config,
-                );
                 return {
                     txid: latest.recoveryTxid,
                     submittedAt: latest.recoverySubmittedAt,
@@ -853,65 +800,40 @@ export function createRecoveryRunner(deps: {
             timers.add(timer);
             try {
                 const intent = persistedIntent(advance, deps.config);
+                const arkTx = await signedByTaxi(
+                    deps.identity,
+                    advance,
+                    intent.arkTx,
+                    "recovery Arkade tx",
+                );
+                const checkpoints = await Promise.all(
+                    intent.checkpoints.map((checkpoint, index) =>
+                        signedByTaxi(
+                            deps.identity,
+                            advance,
+                            checkpoint,
+                            `recovery checkpoint ${index}`,
+                        ),
+                    ),
+                );
                 if (!renew()) throw new RecoveryLeaseLostError();
-                let response: SubmittedGraph;
-                if (advance.recoveryPhase === "responded") {
-                    response = {
-                        signedArkTx: advance.recoveryResponseArkTx!,
-                        signedCheckpointTxs: advance.recoveryResponseCheckpoints!,
-                    };
-                    validateRecoveryResponse(advance, intent, response, deps.config);
-                } else {
-                    let answered = false;
-                    const ark = {
-                        submitTx: (arkTx: string, checkpoints: string[]) =>
-                            deps.ark.submitTx(arkTx, checkpoints).then((reply) => {
-                                answered = true;
-                                return reply;
-                            }),
-                    };
-                    response = await submitToOperator(ark, intent.arkTx, intent.checkpoints).catch(
-                        (cause: unknown) => {
-                            if (answered && (stopped || lost || !renew()))
-                                throw new RecoveryLeaseLostError();
-                            // An answer that fails verification is as deterministic as a bad graph.
-                            if (answered)
-                                throw new RecoveryArtifactError(
-                                    `advance ${advance.id}: arkd's recovery answer does not verify`,
-                                    { cause },
-                                );
-                            throw isDuplicatedOffchainTx(cause)
-                                ? new RecoveryResponseLostError(
-                                      `arkd holds recovery ${intent.expectedTxid} unfinalized and its signed checkpoints were lost`,
-                                      { cause },
-                                  )
-                                : cause;
-                        },
-                    );
-                    if (stopped || lost || !renew()) throw new RecoveryLeaseLostError();
-                    validateRecoveryResponse(advance, intent, response, deps.config);
-                    if (
-                        !deps.advances.recordRecoveryResponded(
-                            advance.id,
-                            deps.workerId,
-                            token,
-                            response.signedArkTx,
-                            response.signedCheckpointTxs,
-                            deps.now(),
-                        )
-                    )
-                        throw new RecoveryLeaseLostError();
+                let outcome: SubmissionOutcome | undefined;
+                try {
+                    const reply = await deps.ark.submitTx(arkTx, checkpoints);
+                    if (reply?.arkTxid?.toLowerCase() === intent.expectedTxid)
+                        outcome = "finalized";
+                } catch {
+                    // No error decides anything; the ledger does.
                 }
-                await deps.ark
-                    .finalizeTx(intent.expectedTxid, response.signedCheckpointTxs)
-                    .catch(async (cause: unknown) => {
-                        // A finalize whose answer was lost: arkd creates the output only once final.
-                        const { vtxos } = await deps.indexer.getVtxos({
-                            outpoints: [{ txid: intent.expectedTxid, vout: 0 }],
-                        });
-                        if (!vtxos.length) throw cause;
-                    });
+                if (stopped || lost) throw new RecoveryLeaseLostError();
+                const covenant = exactBase64(intent.checkpoints[0]!).getInput(0);
+                outcome ??= await observeSubmission(deps.indexer, {
+                    txid: intent.expectedTxid,
+                    vout: 0,
+                    inputs: [{ txid: hex.encode(covenant.txid!), vout: covenant.index! }],
+                });
                 if (stopped || lost || !renew()) throw new RecoveryLeaseLostError();
+                if (outcome !== "finalized") throw new RecoveryOutcomeError(outcome);
                 const submittedAt = deps.now();
                 if (
                     !deps.advances.recordRecoveryResponse(
@@ -919,8 +841,6 @@ export function createRecoveryRunner(deps: {
                         deps.workerId,
                         token,
                         intent.expectedTxid,
-                        response.signedArkTx,
-                        response.signedCheckpointTxs,
                         submittedAt,
                     )
                 )
@@ -942,13 +862,13 @@ export function createRecoveryRunner(deps: {
                     const exponent = Math.min(30, advance.recoveryAttempts ?? 0);
                     const maximum = deps.maxBackoffSeconds ?? deps.backoffSeconds * 32;
                     const delay = Math.min(maximum, deps.backoffSeconds * 2 ** exponent);
-                    const lostResponse = cause instanceof RecoveryResponseLostError;
+                    const observed = cause instanceof RecoveryOutcomeError;
                     deps.advances.recordRecoveryAttemptFailure(
                         advance.id,
                         deps.workerId,
                         token,
-                        lostResponse ? cause.code : "recovery_submission_ambiguous",
-                        lostResponse
+                        observed ? cause.code : "recovery_submission_ambiguous",
+                        observed
                             ? cause.message
                             : "arkd recovery submission failed; exact graph retained for retry",
                         at,

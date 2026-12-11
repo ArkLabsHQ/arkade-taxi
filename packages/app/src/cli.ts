@@ -98,9 +98,10 @@ async function runServe(): Promise<void> {
         onFailure: ({ code, error }) => log.warn({ code, error }, "proceeds collection failed"),
     });
     const boarding = createBoarding(runtime);
+    const identity = SingleKey.fromPrivateKey(config.operatorPrivkey);
     const lockupSubmitter = productionLockupSubmitter(
         config,
-        SingleKey.fromPrivateKey(config.operatorPrivkey),
+        identity,
         runtime.providers.arkProvider,
         runtime.providers.indexerProvider,
     );
@@ -159,6 +160,7 @@ async function runServe(): Promise<void> {
         advances,
         ark: runtime.providers.arkProvider,
         indexer: runtime.providers.indexerProvider,
+        identity,
         config,
         workerId: randomUUID(),
         now: seconds,

@@ -165,13 +165,13 @@ it.each([false, true])(
                     getVirtualTxs: async () => ({ txs: [] }),
                     getVtxos: async () => ({ vtxos: [] }),
                 },
+                identity: SingleKey.fromPrivateKey(new Uint8Array(32).fill(3)),
                 config: config(),
                 workerId: "restarted",
                 now: () => NOW + 3,
                 leaseSeconds: 30,
                 backoffSeconds: 1,
                 ark: {
-                    finalizeTx: async () => {},
                     submitTx: async (arkTx, checkpoints) => {
                         const tx = Transaction.fromPSBT(base64.decode(arkTx));
                         const group = Extension.fromTx(tx).getAssetPacket()!.groups[0]!;

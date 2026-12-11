@@ -1,7 +1,26 @@
 import { expect } from "vitest";
 import { writeFileSync } from "node:fs";
-import { ArkAddress, Transaction, VtxoScript, asset, selectCoinsWithAsset } from "@arkade-os/sdk";
+import {
+    ArkAddress,
+    EmulatorPacket,
+    Extension,
+    RestArkProvider,
+    Transaction,
+    VtxoScript,
+    asset,
+    attachPrevArkTxs,
+    buildOffchainTx,
+    selectCoinsWithAsset,
+} from "@arkade-os/sdk";
 import { TaxiClient } from "@arkade-taxi/client";
+import {
+    DustCovenantScript,
+    Leaf,
+    covenantSpendInput,
+    lockupSats,
+    payoutPkScript,
+    recycleFare,
+} from "@arkade-taxi/covenant";
 import type { ClaimsSnapshotResponse, ReceiverClaimWire } from "@arkade-taxi/protocol";
 import { base64, hex } from "@scure/base";
 import { assertArtifactSafe } from "../scripts/lib/harness.mjs";
@@ -16,7 +35,9 @@ import {
     assetOutputs,
     control,
     expectReceipt,
+    freshCoin,
     fundingOf,
+    health,
     lock,
     openLive,
     poll,
@@ -172,6 +193,93 @@ async function exactBitcoinPayment() {
 }
 
 liveScenario("exact-sat-bitcoin-recycle", exactBitcoinPayment);
+
+/** Bob's recycle that arkd accepted and nobody finalized: the covenant reads spent, with no output. */
+async function unfinalizedRecycle() {
+    const live = await openLive();
+    try {
+        const bob = live.actors.receiverSats;
+        const bobCoin = await freshCoin(live, "receiverSats", 1000);
+        const locked = await lock(
+            live,
+            await quoteFor(live, "receiverSats", await sizedSender(live), false, false, "recycle"),
+        );
+        const { params } = locked.verified;
+        const outpoint = locked.lockup.outpoint;
+        const covenant = new DustCovenantScript({
+            serverKey: hex.decode(live.info.serverKey),
+            vtxoMinAmount: BigInt(live.info.vtxoMinAmount),
+            params,
+        });
+        const lockup = lockupSats(params);
+        const { operatorSats } = recycleFare(params);
+        const graph = buildOffchainTx(
+            [
+                {
+                    ...covenantSpendInput(covenant, Leaf.Recycle, outpoint, lockup),
+                    value: Number(lockup),
+                },
+                {
+                    txid: bobCoin.txid,
+                    vout: bobCoin.vout,
+                    value: bobCoin.value,
+                    tapTree: bobCoin.tapTree,
+                    tapLeafScript: bobCoin.forfeitTapLeafScript,
+                },
+            ],
+            [
+                {
+                    script: payoutPkScript(params.operatorKey, operatorSats, params.dust),
+                    amount: operatorSats,
+                },
+                {
+                    script: locked.destination,
+                    amount: lockup + BigInt(bobCoin.value) - operatorSats,
+                },
+                Extension.create([
+                    EmulatorPacket.create([{ vin: 0, script: covenant.covenant.recycle }]),
+                ]).txOut(),
+            ],
+            live.unroll,
+        );
+        await attachPrevArkTxs(graph.arkTx, [outpoint.txid, bobCoin.txid], live.indexer);
+        const arkd = new RestArkProvider(required("TAXI_E2E_ARKD_URL"));
+        // Unsigned checkpoints make it two-step: arkd accepts it and waits for a finalize.
+        const accepted = await arkd.submitTx(
+            base64.encode((await bob.identity.sign(graph.arkTx, [1])).toPSBT()),
+            graph.checkpoints.map((checkpoint) => base64.encode(checkpoint.toPSBT())),
+        );
+        expect(accepted.arkTxid).toBe(graph.arkTx.id);
+        await poll(
+            "arkd reports the covenant spent",
+            () => live.indexer.getVtxos({ outpoints: [outpoint] }),
+            ({ vtxos }) => vtxos[0]?.isSpent === true,
+        );
+        const scanAfter = (label: string, since: number) =>
+            poll(label, health, (body) => body.reconciler.lastWatcherScanAt > since);
+        const first = await scanAfter("a watcher scan after the spend", Date.now() / 1000);
+        const second = await scanAfter("the scan after it", first.reconciler.lastWatcherScanAt);
+        expect(second.blockers).not.toContain("covenant_spend_unknown");
+        expect(second.blockers).not.toContain("manual_pause");
+        const output = { txid: accepted.arkTxid, vout: 0 };
+        expect((await live.indexer.getVtxos({ outpoints: [output] })).vtxos).toEqual([]);
+        expect((await live.client.status(locked.quote.transferId)).state).toBe("locked");
+        const checkpoints = await Promise.all(
+            accepted.signedCheckpointTxs.map(async (encoded) => {
+                const checkpoint = Transaction.fromPSBT(base64.decode(encoded));
+                return hex.encode(checkpoint.getInput(0).txid!) === bobCoin.txid
+                    ? base64.encode((await bob.identity.sign(checkpoint, [0])).toPSBT())
+                    : encoded;
+            }),
+        );
+        await arkd.finalizeTx(accepted.arkTxid, checkpoints);
+        await terminal(live, locked, "recycled", accepted.arkTxid);
+    } finally {
+        await live.close();
+    }
+}
+
+liveScenario("unfinalized-recycle-stays-locked", unfinalizedRecycle);
 
 async function receiverSseClaim(mode: "recycle" | "purchase") {
     const live = await openLive();

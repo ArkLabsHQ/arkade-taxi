@@ -25,7 +25,7 @@ export function dustCovenantArgs(p: DustCovenantParams): Args {
         receiverKey: p.receiverKey,
         senderKey: p.senderKey,
         taxiPayoutKey: p.operatorKey,
-        taxiExitKey: p.operatorSignerKey,
+        taxiSignerKey: p.operatorSignerKey,
         operatorSats,
         loan: loanSats(p),
         locktime: p.locktime,

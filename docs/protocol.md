@@ -40,8 +40,8 @@ Unix seconds; the recovery locktime is separate, and is a wall-clock deadline
 measured from the quote rather than a margin inside the funding coins' batch
 expiry. It deliberately outlives them: a renewal re-dates the coins, and must
 not be able to push the Taxi's own claim out.
-The `params` include `operatorSignerKey` and `exitDelay`, which fix the
-[exit leaf](#emergency-exit) and so the address.
+The `params` include `operatorSignerKey` and `exitDelay`, which fix the reclaim
+and [exit](#emergency-exit) leaves and so the address.
 
 The lockup output is jointly funded: the sender brings the asset and any sats
 remainder, the operator brings `topup`. Outputs are the covenant at `dust`, the
@@ -220,10 +220,13 @@ that verification or the caller's payment authorization.
 ## No claim-spend or refund-submission endpoints
 
 Both are client-side by construction. Every leaf but the emergency exit names
-the Arkade operator key tweaked by its own script, `OP⊕f` — on those leaves the
-Taxi is a payout destination, never a signer — so a receiver claims with
-arkd's signature alone, and a sender refunds with its own signature plus arkd's.
-Both go to arkd: `submitTx`, then `finalizeTx`.
+the Arkade operator key tweaked by its own script, `OP⊕f`. On the claim and
+refund leaves the Taxi is a payout destination, never a signer, so a receiver
+claims with arkd's signature alone, and a sender refunds with its own signature
+plus arkd's. Both go to arkd: `submitTx`, then `finalizeTx`. Of the leaves that
+name `OP⊕f`, only the reclaim, the Taxi's own spend, also needs the Taxi's
+signer key; the Taxi signs it before submitting, so arkd finalizes it inside
+`submitTx`.
 
 The service validates the canonical spending transaction, signatures, covenant
 leaf, pinned outputs, assets and repayment before reconciling. Its own recovery
@@ -240,12 +243,12 @@ live deployment gate; Taxi does not implement an upstream forfeit mechanism.
 
 ## Emergency exit
 
-Leaf 5 is `CSV(exitDelay) + Multisig[sender, taxiExitKey]` in the
+Leaf 5 is `CSV(exitDelay) + Multisig[sender, taxiSignerKey]` in the
 [README's leaf table](../README.md#the-covenant). It is for emergencies only: it
 does not need arkd.
 
 - It is a 2-of-2 between `senderKey` and `operatorSignerKey` (the artifact's
-  `taxiExitKey`), the Taxi's own signing key. That is not `operatorKey`
+  `taxiSignerKey`), the Taxi's own signing key. That is not `operatorKey`
   (`taxiPayoutKey`), a payout destination nobody can sign for.
 - `exitDelay` is relative to the unroll's confirmation. A value below 512 is
   blocks, otherwise seconds.

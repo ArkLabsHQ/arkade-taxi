@@ -16,7 +16,7 @@ export const DUST_COVENANT_ARTIFACT = {
             "type": "pubkey"
         },
         {
-            "name": "taxiExitKey",
+            "name": "taxiSignerKey",
             "type": "pubkey"
         },
         {
@@ -458,6 +458,11 @@ export const DUST_COVENANT_ARTIFACT = {
                     "name": "reclaimWhole",
                     "witness": [
                         {
+                            "name": "taxiSig",
+                            "type": "signature",
+                            "encoding": "schnorr-64"
+                        },
+                        {
                             "name": "operatorSig",
                             "type": "signature",
                             "encoding": "schnorr-64",
@@ -468,6 +473,8 @@ export const DUST_COVENANT_ARTIFACT = {
                         "<locktime>",
                         "OP_CHECKLOCKTIMEVERIFY",
                         "OP_DROP",
+                        "<taxiSignerKey>",
+                        "OP_CHECKSIGVERIFY",
                         "<OPERATOR_KEY:reclaimWhole>",
                         "OP_CHECKSIG"
                     ]
@@ -543,7 +550,7 @@ export const DUST_COVENANT_ARTIFACT = {
                         "OP_DROP",
                         "<senderKey>",
                         "OP_CHECKSIGVERIFY",
-                        "<taxiExitKey>",
+                        "<taxiSignerKey>",
                         "OP_CHECKSIG"
                     ]
                 }

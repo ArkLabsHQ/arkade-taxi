@@ -43,9 +43,9 @@ export function claimLeafDisabled(params: DustCovenantParams, leaf: Leaf): boole
 type Compiled = ReturnType<typeof compileDustCovenant>;
 
 /**
- * The compiled artifact, unchanged. Every leaf but RefundSender and Exit is arkade-only, so
- * anyone able to construct a satisfying transaction may spend it: that is what lets the
- * receiver stay offline at payment time.
+ * The compiled artifact, unchanged. Every leaf but RefundSender, Recovery and Exit is
+ * arkade-only, so anyone able to construct a satisfying transaction may spend it: that is what
+ * lets the receiver stay offline at payment time.
  */
 export class DustCovenantScript extends VtxoScript {
     readonly covenant: CovenantScripts;

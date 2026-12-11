@@ -57,8 +57,8 @@ const notFound = () => grpcError(404, 5, "template not found");
 
 const fixture = (name: string): Buffer =>
     readFileSync(new URL(`./fixtures/executor-v0.0.7/${name}`, import.meta.url));
-// The id executor v0.0.7 stored the document under, on a native arkd 0.9.27 stack.
-const RENEW_TEMPLATE_ID = "896afb74cd4b62bcb27eb77f3f60d0940cd452c2bce90aeb86a695253c8a8a1c";
+// executor v0.0.7 keys a template by the sha256 of its RFC 8785 form.
+const RENEW_TEMPLATE_ID = "8d0941606995b298f90f07683eebe0330ed19e9866a0466a39beadbf86eb19eb";
 
 type Schema = { properties: Record<string, { $ref?: string }> };
 type Operation = {
@@ -200,7 +200,7 @@ describe("delegatee registration", () => {
             receiver_key: `02${bytesToHex(p.receiverKey)}`,
             sender_key: `02${bytesToHex(p.senderKey)}`,
             taxi_payout_key: `02${bytesToHex(p.operatorKey)}`,
-            taxi_exit_key: `02${bytesToHex(p.operatorSignerKey)}`,
+            taxi_signer_key: `02${bytesToHex(p.operatorSignerKey)}`,
             operator_sats: "4a01",
             loan: "4a01",
             locktime: "00d2496b",

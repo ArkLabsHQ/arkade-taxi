@@ -2025,6 +2025,11 @@ const BLOCKER_GROUPS = [
         "covenant_terminal_evidence_unavailable",
     ],
     [
+        "A payment's coin was spent by a transaction the Arkade server has not finalized. Nothing is paused; the Taxi keeps checking." +
+            ATTENTION,
+        "covenant_spend_unfinalized",
+    ],
+    [
         "A fill has an unresolved submission. Its coins stay reserved until reconciled.",
         "fill_liability_unresolved",
     ],
@@ -2075,9 +2080,12 @@ const BLOCKER_GROUPS = [
         "recovery_submission_ambiguous",
     ],
     [
-        "The Arkade server accepted a recovery but its answer was lost, so the Taxi cannot finalize it; it retries in case the server drops it." +
-            ATTENTION,
-        "recovery_response_lost",
+        "The Arkade server holds a payment's recovery without finalizing it; the Taxi keeps checking.",
+        "recovery_submission_pending_unfinalized",
+    ],
+    [
+        "A claim or refund spent a payment's coin before its recovery; the Taxi records whichever won.",
+        "recovery_input_conflict",
     ],
     [
         "The Taxi cannot fetch the transaction that created a renewed payment's coin from the indexer at TAXI_ARKD_URL, so it cannot build that payment's recovery; it retries every sweep.",
@@ -2969,8 +2977,7 @@ function renderAdvances(rows) {
         const retry =
             a.state === "locking"
                 ? "retry-submission"
-                : a.state === "recovering" &&
-                    (a.recoveryPhase === "prepared" || a.recoveryPhase === "responded")
+                : a.state === "recovering" && a.recoveryPhase === "prepared"
                   ? "retry-recovery"
                   : null;
         if (retry) {
