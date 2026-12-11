@@ -86,6 +86,12 @@ Set it to 0 to sync on every read.
 The live policy has separate `locktimeMarginBlocks=144` and
 `locktimeMarginSeconds=86400` fields. Timestamp CLTV is compared with chain
 median time past (BIP-113), never the process clock or chain height.
+`quoteTtlSeconds=180` is how long every quote, receive quotes included, keeps
+its terms and reservations. A solver carrying a receive quote in a recycle mode
+ends its own quote 30 s before this expiry, to leave time to fill, and
+`@arkade-os/swap` 0.1.23 stops funding 30 s before the solver's deadline. A
+wallet therefore gets at most this lifetime less 60 s, less the time the quote
+took to reach it. At 60 it gets nothing.
 
 ### `TAXI_DB_PATH`
 

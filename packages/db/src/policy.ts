@@ -28,7 +28,8 @@ export const DEFAULT_POLICY: Policy = {
     locktimeMarginBlocks: 144,
     locktimeMarginSeconds: 86400,
     assetRules: [],
-    quoteTtlSeconds: 60,
+    // A recycle carrier spends 60 s of a receive quote on margins; see docs/environment.md.
+    quoteTtlSeconds: 180,
 };
 
 const COLUMN_OF = {
