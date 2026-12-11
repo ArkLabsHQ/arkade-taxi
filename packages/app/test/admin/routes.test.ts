@@ -284,7 +284,7 @@ describe("GET /admin/api/policy", () => {
             locktimeMarginBlocks: DEFAULT_POLICY.locktimeMarginBlocks,
             locktimeMarginSeconds: DEFAULT_POLICY.locktimeMarginSeconds,
             assetRules: [],
-            quoteTtlSeconds: 60,
+            quoteTtlSeconds: DEFAULT_POLICY.quoteTtlSeconds,
         });
     });
 });
