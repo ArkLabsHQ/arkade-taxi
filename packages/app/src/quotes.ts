@@ -36,7 +36,7 @@ import { createHash } from "node:crypto";
 import { buildLockupEnvelope, operatorFundingInput } from "./arkade/lockupBuilder";
 import { decodeLockupEnvelope, parseLockupEnvelope } from "./arkade/psbt";
 import { LockupShapeError } from "./lockup";
-import { verifySenderFunding } from "./arkade/senderFunding";
+import { senderExpiryFloor, verifySenderFunding } from "./arkade/senderFunding";
 import {
     ReservationConflictError,
     LockupClaimError,
@@ -793,10 +793,7 @@ async function createReservedQuote(
     for (const input of req.senderInputs) {
         const clock =
             input.expiry.kind === "height" ? latestSafety.chainHeight! : latestSafety.chainTime!;
-        const headroom =
-            input.expiry.kind === "height"
-                ? config.minExpiryHeadroomBlocks
-                : config.minExpiryHeadroomSeconds;
+        const headroom = senderExpiryFloor(config, input.expiry.kind);
         if (input.expiry.value - clock < headroom)
             throw new ServiceError(
                 "runtime_unsafe",

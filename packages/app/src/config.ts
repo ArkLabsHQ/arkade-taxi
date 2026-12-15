@@ -22,6 +22,11 @@ export interface TaxiConfig {
     minExpiryHeadroomSeconds: bigint;
     recoveryBroadcastSeconds: bigint;
     recoveryCriticalSeconds: bigint;
+    /** Floor on a non-Taxi input's life. It only raises `senderExpiryFloor`. */
+    senderMinExpirySeconds?: bigint;
+    /** `recoveryCriticalSeconds`, held back to the Executor's handover once one
+     * registered (cli.ts). The window the alarms and that floor actually use. */
+    renewalCriticalSeconds: bigint;
     vtxoRenewalThresholdSeconds: bigint;
     reconcileIntervalMs: number;
     /** Canary cadence for the terminal coin-only review. A reorg that reverses a
@@ -86,6 +91,8 @@ export const SHOWN_CONFIG = {
     minExpiryHeadroomSeconds: "TAXI_MIN_EXPIRY_HEADROOM_SECONDS",
     recoveryBroadcastSeconds: "TAXI_RECOVERY_BROADCAST_SECONDS",
     recoveryCriticalSeconds: "TAXI_RECOVERY_CRITICAL_SECONDS",
+    senderMinExpirySeconds: "TAXI_SENDER_MIN_EXPIRY_SECONDS",
+    renewalCriticalSeconds: null,
     vtxoRenewalThresholdSeconds: "TAXI_VTXO_RENEWAL_THRESHOLD_SECONDS",
     reconcileIntervalMs: "TAXI_RECONCILE_INTERVAL_MS",
     terminalReviewSeconds: "TAXI_TERMINAL_REVIEW_SECONDS",
@@ -225,6 +232,12 @@ const SCHEMA = z
         TAXI_MIN_EXPIRY_HEADROOM_SECONDS: positiveSats.default("86400"),
         TAXI_RECOVERY_BROADCAST_SECONDS: positiveSats.default("43200"),
         TAXI_RECOVERY_CRITICAL_SECONDS: positiveSats.default("7200"),
+        // No default: the floor only rises above three critical windows, so zero is unset.
+        TAXI_SENDER_MIN_EXPIRY_SECONDS: z
+            .string()
+            .regex(DECIMAL, "must be a non-negative integer")
+            .transform(BigInt)
+            .optional(),
         // The SDK's own default (VtxoManager DEFAULT_THRESHOLD_SECONDS, 3 days).
         TAXI_VTXO_RENEWAL_THRESHOLD_SECONDS: positiveSats.default("259200"),
         TAXI_RECONCILE_INTERVAL_MS: interval.default("30000"),
@@ -335,6 +348,10 @@ export function loadConfig(env: NodeJS.ProcessEnv): TaxiConfig {
         minExpiryHeadroomSeconds: v.TAXI_MIN_EXPIRY_HEADROOM_SECONDS,
         recoveryBroadcastSeconds: v.TAXI_RECOVERY_BROADCAST_SECONDS,
         recoveryCriticalSeconds: v.TAXI_RECOVERY_CRITICAL_SECONDS,
+        ...(v.TAXI_SENDER_MIN_EXPIRY_SECONDS === undefined
+            ? {}
+            : { senderMinExpirySeconds: v.TAXI_SENDER_MIN_EXPIRY_SECONDS }),
+        renewalCriticalSeconds: v.TAXI_RECOVERY_CRITICAL_SECONDS,
         vtxoRenewalThresholdSeconds: v.TAXI_VTXO_RENEWAL_THRESHOLD_SECONDS,
         reconcileIntervalMs: v.TAXI_RECONCILE_INTERVAL_MS,
         terminalReviewSeconds: v.TAXI_TERMINAL_REVIEW_SECONDS,

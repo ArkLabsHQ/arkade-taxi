@@ -23,7 +23,7 @@ import {
 import { decodeLockupEnvelope } from "./arkade/psbt";
 import { operatorFundingInput } from "./arkade/lockupBuilder";
 import { LockupShapeError } from "./lockup";
-import { verifySenderFunding } from "./arkade/senderFunding";
+import { senderExpiryFloor, verifySenderFunding } from "./arkade/senderFunding";
 import { assertFreshSafety, selectOperatorFunding } from "./arkade/inventory";
 import { unionReservedOutpoints } from "./arkade/reservedOutpoints";
 import { totalExposure } from "./exposure";
@@ -394,10 +394,7 @@ async function createReservedSponsoredQuote(
     for (const input of req.senderInputs) {
         const clock =
             input.expiry.kind === "height" ? latestSafety.chainHeight! : latestSafety.chainTime!;
-        const headroom =
-            input.expiry.kind === "height"
-                ? config.minExpiryHeadroomBlocks
-                : config.minExpiryHeadroomSeconds;
+        const headroom = senderExpiryFloor(config, input.expiry.kind);
         if (input.expiry.value - clock < headroom)
             throw new ServiceError(
                 "runtime_unsafe",
@@ -407,8 +404,9 @@ async function createReservedSponsoredQuote(
     }
     const latestClock =
         expiry.kind === "height" ? latestSafety.chainHeight! : latestSafety.chainTime!;
-    const headroom =
-        expiry.kind === "height" ? config.minExpiryHeadroomBlocks : config.minExpiryHeadroomSeconds;
+    // The joint expiry is the earliest of both sides, so a sender coin decides it; the
+    // operator's own share is already above the inventory headroom by selection.
+    const headroom = senderExpiryFloor(config, expiry.kind);
     if (
         latest.inputs.length !== selected.size ||
         latest.inputs.some(

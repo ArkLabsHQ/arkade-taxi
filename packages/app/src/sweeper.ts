@@ -196,7 +196,7 @@ export function createSweeper(deps: SweeperDeps): Sweeper {
         // on it would latch a pause for nothing.
         if (!expiry)
             return { ...at, remaining, severity: "eligible", code: "covenant_expiry_unobserved" };
-        const severity =
+        const raw =
             remaining <= 0n
                 ? "expired"
                 : remaining <= threshold(racing.kind, true)
@@ -204,6 +204,17 @@ export function createSweeper(deps: SweeperDeps): Sweeper {
                   : remaining <= threshold(racing.kind, false)
                     ? "warning"
                     : "eligible";
+        // Born inside the warning window is not overdue: the keeper's first pass is at
+        // half the coin's life (`renewalDue`). An unknown or epoch birth still alarms.
+        const born = seen?.createdAt;
+        const severity =
+            raw === "warning" &&
+            expiry.kind === "time" &&
+            born !== undefined &&
+            born > 0n &&
+            remaining > (expiry.value - born) / 2n
+                ? "eligible"
+                : raw;
         // Swept with the CLTV still locked: custody is the net from here.
         // Sweeping follows expiry, so this escalates and never downgrades.
         const swept = seen?.swept === true && time !== null && recovery.value > time;

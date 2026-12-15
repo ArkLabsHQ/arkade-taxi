@@ -635,6 +635,59 @@ describe("createQuote admission", () => {
         });
         expect(advances.rows.size).toBe(0);
     });
+    describe("sender expiry floor", () => {
+        const FAR = Number(NOW) + 10_000_000;
+        const timeFunded = (over: Parameters<typeof config>[0] = {}): QuoteDeps => ({
+            ...deps(),
+            config: config(over),
+            inventory: {
+                getSpendableVtxos: async () => [
+                    fundingCoin({ expiresAtHeight: undefined, expiresAt: new Date(FAR * 1000) }),
+                    fundingCoin({
+                        vout: 1,
+                        expiresAtHeight: undefined,
+                        expiresAt: new Date((FAR + 1) * 1000),
+                    }),
+                ],
+                getLockedVtxoOutpoints: async () => [],
+            },
+        });
+        const twoHours = () =>
+            quoteBody({ senderExpiry: { kind: "time", value: String(BigInt(NOW) + 7200n) } });
+
+        it("admits a coin two hours from expiry while an Executor holds the windows", async () => {
+            const response = await createQuote(
+                timeFunded({ renewalCriticalSeconds: 300n }),
+                twoHours(),
+            );
+            expect(advances.get(response.transferId)?.state).toBe("quoted");
+        });
+
+        it("names the effective floor, not the inventory headroom, under it", async () => {
+            await expect(createQuote(timeFunded(), twoHours())).rejects.toMatchObject({
+                code: "invalid_request",
+                message: expect.stringMatching(/input 0 expires within the 21600-second headroom/),
+            });
+            expect(advances.rows.size).toBe(0);
+        });
+
+        it("lets the setting raise the floor but never lower it", async () => {
+            await expect(
+                createQuote(
+                    timeFunded({ renewalCriticalSeconds: 300n, senderMinExpirySeconds: 10_800n }),
+                    twoHours(),
+                ),
+            ).rejects.toMatchObject({
+                message: expect.stringMatching(/expires within the 10800-second headroom/),
+            });
+            const low = await createQuote(
+                timeFunded({ renewalCriticalSeconds: 300n, senderMinExpirySeconds: 60n }),
+                twoHours(),
+            );
+            expect(advances.get(low.transferId)?.state).toBe("quoted");
+        });
+    });
+
     it("names a sender leaf keyed to another signer", async () => {
         const tree = new VtxoScript([
             MultisigTapscript.encode({ pubkeys: [strangerKey, senderKey] }).script,
