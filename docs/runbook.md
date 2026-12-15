@@ -256,13 +256,13 @@ raises the floor; to go **lower**, lower the critical window itself, either way:
 
 - register an Executor (`TAXI_DELEGATEE_URL`). Its handover holds the critical
   alarm back to half of `lead − lead/3`, which at the default 900 s reserve makes
-  the floor 900 s, and the Executor renews each covenant at `expiry − 900 s`;
+  the floor 1200 s, and the Executor renews each covenant at `expiry − 900 s`;
 - or lower `TAXI_RECOVERY_CRITICAL_SECONDS`, keeping
   critical < broadcast < `TAXI_MIN_EXPIRY_HEADROOM_SECONDS`. That also moves when
   an unrenewed covenant pauses quoting, so lower it only as far as a renewal
   reliably lands.
 
-Do not go below three times what a renewal actually takes: a covenant inherits
+Do not go below four times what a renewal actually takes: a covenant inherits
 its payer coin's expiry, is first due for renewal at half its life, and pauses
 quoting if nothing has landed one critical window before expiry. Operator
 inventory is unaffected either way — it still lends no coin inside

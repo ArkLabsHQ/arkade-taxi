@@ -250,7 +250,7 @@ describe("createSponsoredQuote", () => {
         expect((await createSponsoredQuote(timed(), at(7200))).transferId).toBe("adv-1");
         await expect(createSponsoredQuote(timed(), at(899))).rejects.toMatchObject({
             code: "invalid_request",
-            message: expect.stringMatching(/input 0 expires within the 900-second headroom/),
+            message: expect.stringMatching(/input 0 expires within the 1200-second headroom/),
         });
     });
 

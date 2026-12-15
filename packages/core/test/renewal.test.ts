@@ -132,12 +132,31 @@ describe("the Executor's handover", () => {
         expect(dueAt(600n)).toBe(true);
     });
 
-    it("floors a foreign coin at three critical windows, which the setting may only raise", () => {
-        expect(senderExpiryFloorSeconds(undefined, WINDOWS)).toBe(21_600n);
-        expect(senderExpiryFloorSeconds(undefined, held)).toBe(900n);
-        expect(senderExpiryFloorSeconds(0n, held)).toBe(900n);
-        expect(senderExpiryFloorSeconds(100n, held)).toBe(900n);
+    it("floors a foreign coin at four critical windows, which the setting may only raise", () => {
+        expect(senderExpiryFloorSeconds(undefined, WINDOWS)).toBe(28_800n);
+        expect(senderExpiryFloorSeconds(undefined, held)).toBe(1200n);
+        expect(senderExpiryFloorSeconds(0n, held)).toBe(1200n);
+        expect(senderExpiryFloorSeconds(100n, held)).toBe(1200n);
         expect(senderExpiryFloorSeconds(50_000n, held)).toBe(50_000n);
+    });
+
+    it("leaves the keeper a whole critical window on a coin born at the floor", () => {
+        // A quote lives 180 s, so a coin quoted at the floor is born that much shorter.
+        const life = senderExpiryFloorSeconds(undefined, held) - 180n;
+        const dueWithLife = (remaining: bigint) =>
+            renewalDue(
+                advance({
+                    locktime: expiry * 2n,
+                    recoveryLocktime: { kind: "time", value: expiry * 2n },
+                }),
+                { expiry: { kind: "time", value: expiry }, createdAt: expiry - life },
+                expiry - remaining,
+                { beforeExpirySeconds: held.dueSeconds, guardSeconds: GUARD },
+            );
+        const firstPass = life / 2n;
+        expect(dueWithLife(firstPass + 1n)).toBe(false);
+        expect(dueWithLife(firstPass)).toBe(true);
+        expect(firstPass - held.criticalSeconds).toBeGreaterThanOrEqual(held.criticalSeconds / 2n);
     });
 
     it("changes nothing without an Executor, and leads from the window when it is the shorter", () => {

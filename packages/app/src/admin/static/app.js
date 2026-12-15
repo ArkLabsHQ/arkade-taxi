@@ -1719,9 +1719,9 @@ const CONFIG_MEANINGS = {
     recoveryCriticalSeconds:
         "This close to expiry, in seconds, a recovery deadline is critical and new payments pause.",
     senderMinExpirySeconds:
-        "The least a payer's own coin may have left, in seconds. It only raises the floor three critical windows already set; unset, that floor applies alone.",
+        "The least a payer's own coin may have left, in seconds. It only raises the floor four critical windows already set; unset, that floor applies alone.",
     renewalCriticalSeconds:
-        "The critical window the alarms run with, in seconds: the recovery one, held back to the Executor's handover when one renews. Three of these are the floor a payer's coin answers to.",
+        "The critical window the alarms run with, in seconds: the recovery one, held back to the Executor's handover when one renews. Four of these are the floor a payer's coin answers to.",
     vtxoRenewalThresholdSeconds:
         "This close to expiry, in seconds, the wallet renews a coin, and the Taxi lends none; keep it 12 hours below the network's VTXO lifetime.",
     reconcileIntervalMs:

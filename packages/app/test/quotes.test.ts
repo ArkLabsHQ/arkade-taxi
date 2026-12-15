@@ -666,7 +666,7 @@ describe("createQuote admission", () => {
         it("names the effective floor, not the inventory headroom, under it", async () => {
             await expect(createQuote(timeFunded(), twoHours())).rejects.toMatchObject({
                 code: "invalid_request",
-                message: expect.stringMatching(/input 0 expires within the 21600-second headroom/),
+                message: expect.stringMatching(/input 0 expires within the 28800-second headroom/),
             });
             expect(advances.rows.size).toBe(0);
         });

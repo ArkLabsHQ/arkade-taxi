@@ -57,18 +57,20 @@ critical < broadcast < minimum headroom. No conversion between units occurs.
 
 Those headrooms govern the Taxi's own coins. A coin the Taxi does not own — a
 payer's lockup or sponsored input, and the `fundingExpiry` a receive quote asks
-for — answers instead to the sender expiry floor: three times the critical
+for — answers instead to the sender expiry floor: four times the critical
 window the alarms actually run with, which `TAXI_SENDER_MIN_EXPIRY_SECONDS`
 raises but never lowers. A joint output inherits the earliest expiry of its
 inputs, so that floor is what keeps the covenant alive long enough to be
-renewed: it is first due at half its life, which leaves half a critical window
-before an unrenewed coin pauses quoting. In process the floor is 21600 seconds
-(six hours). With `TAXI_DELEGATEE_URL` set and the Executor registered, the
-critical window is held back to the handover, and the floor becomes 900 seconds
+renewed: it is first due at half its life, so at four windows that first pass
+lands on the Executor's handover and leaves a whole critical window before an
+unrenewed coin pauses quoting. A quote itself lives `quoteTtlSeconds`, so a coin
+quoted at the floor is born that much shorter and keeps that much less margin.
+In process the floor is 28800 seconds (eight hours). With `TAXI_DELEGATEE_URL` set and the Executor registered, the
+critical window is held back to the handover, and the floor becomes 1200 seconds
 at the default reserve. The effective value is logged once at startup as
 `sender funding expiry floor` and shown in the console as
 `renewalCriticalSeconds`. A refusal names it, for example
-`input 0 expires within the 900-second headroom`. A **height**-typed foreign
+`input 0 expires within the 1200-second headroom`. A **height**-typed foreign
 coin keeps `TAXI_MIN_EXPIRY_HEADROOM_BLOCKS`, because the keeper never renews a
 height expiry and nothing would shorten the wait.
 
