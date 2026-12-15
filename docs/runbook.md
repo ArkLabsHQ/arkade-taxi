@@ -246,19 +246,22 @@ half the coin's life, and the alarms use `TAXI_RECOVERY_BROADCAST_SECONDS` and
 
 ### Accepting shorter-lived payer coins
 
-A coin the Taxi does not own is refused below the sender expiry floor, three
+A coin the Taxi does not own is refused below the sender expiry floor, four
 times the critical window above. The refusal names it
 (`input 0 expires within the N-second headroom`) and startup logs the effective
-value once as `sender funding expiry floor`. Wallets renew their own coins about
-half an hour before expiry, so a Taxi renewing in process, where the floor is six
-hours, refuses a normal wallet's last day. `TAXI_SENDER_MIN_EXPIRY_SECONDS` only
-raises the floor; to go **lower**, lower the critical window itself, either way:
+value once as `sender funding expiry floor`. A wallet that delegates renewal to
+an Executor renews much closer to expiry than that, so a Taxi renewing in
+process, where the floor is eight hours, refuses such a wallet's coins in their
+last eight hours. `TAXI_SENDER_MIN_EXPIRY_SECONDS` only raises the floor, up to
+`TAXI_MIN_EXPIRY_HEADROOM_SECONDS`; to go **lower**, lower the critical window
+itself, either way:
 
 - register an Executor (`TAXI_DELEGATEE_URL`). Its handover holds the critical
   alarm back to half of `lead − lead/3`, which at the default 900 s reserve makes
   the floor 1200 s, and the Executor renews each covenant at `expiry − 900 s`;
 - or lower `TAXI_RECOVERY_CRITICAL_SECONDS`, keeping
-  critical < broadcast < `TAXI_MIN_EXPIRY_HEADROOM_SECONDS`. That also moves when
+  critical < broadcast < `TAXI_MIN_EXPIRY_HEADROOM_SECONDS` and four times it at
+  most `TAXI_MIN_EXPIRY_HEADROOM_SECONDS`. That also moves when
   an unrenewed covenant pauses quoting, so lower it only as far as a renewal
   reliably lands.
 

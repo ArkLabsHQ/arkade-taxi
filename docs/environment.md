@@ -31,7 +31,7 @@ deliberate — it refuses to guess a price.
 | `TAXI_LOG_LEVEL`                 | `info`              | no       | `trace`…`fatal`                                      |
 | `TAXI_PROCEEDS_MAX_FEE_SATS`     | `0`                 | no       | non-negative integer sats                            |
 | `TAXI_EXECUTOR_RESERVE_SECONDS`  | `900`               | no       | seconds, at least three `TAXI_RECONCILE_INTERVAL_MS` |
-| `TAXI_SENDER_MIN_EXPIRY_SECONDS` | —                   | no       | non-negative integer seconds                         |
+| `TAXI_SENDER_MIN_EXPIRY_SECONDS` | —                   | no       | seconds, at most `TAXI_MIN_EXPIRY_HEADROOM_SECONDS`  |
 
 A missing or malformed value raises `ConfigError` at boot, listing every
 offending variable at once rather than the first one.
@@ -53,7 +53,9 @@ Runtime budgets are positive decimal integers. Height budgets are
 `TAXI_RECOVERY_CRITICAL_BLOCKS=12`. Time budgets are
 `TAXI_MIN_EXPIRY_HEADROOM_SECONDS=86400`, `TAXI_RECOVERY_BROADCAST_SECONDS=43200`,
 and `TAXI_RECOVERY_CRITICAL_SECONDS=7200`. Each set independently requires
-critical < broadcast < minimum headroom. No conversion between units occurs.
+critical < broadcast < minimum headroom, and the time set also requires four
+times critical to be at most the minimum headroom, so that the sender expiry
+floor below never exceeds the Taxi's own. No conversion between units occurs.
 
 Those headrooms govern the Taxi's own coins. A coin the Taxi does not own — a
 payer's lockup or sponsored input, and the `fundingExpiry` a receive quote asks
