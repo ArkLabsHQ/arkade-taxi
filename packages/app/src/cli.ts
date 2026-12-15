@@ -14,6 +14,7 @@ import { createOperatorRuntime } from "./arkade/operatorWallet";
 import { SingleKey, arkade, networks } from "@arkade-os/sdk";
 import { advanceKind, computeReceivables, renewalWindows } from "@arkade-taxi/core";
 import { createSubmissionResumer, productionLockupSubmitter } from "./arkade/submit";
+import { senderExpiryFloor } from "./arkade/senderFunding";
 import { createLockupReconciler } from "./reconciler";
 import { custodySolvencyView } from "./custody";
 import { DelegateeClient, delegationRenewal } from "./delegatee";
@@ -29,8 +30,8 @@ import { unionReservedOutpoints } from "./arkade/reservedOutpoints";
 const seconds = () => Math.floor(Date.now() / 1000);
 
 async function runServe(): Promise<void> {
-    const config = await resolveRuntimeConfig(loadConfig(process.env));
-    const log = pino({ level: config.logLevel });
+    const loaded = await resolveRuntimeConfig(loadConfig(process.env));
+    const log = pino({ level: loaded.logLevel });
     const timed = <T>(phase: string, work: () => Promise<T>): Promise<T> => {
         if (!log.isLevelEnabled("debug")) return work();
         const started = performance.now();
@@ -55,6 +56,46 @@ async function runServe(): Promise<void> {
             throw error;
         }
     };
+
+    // Once, before the first sweep registers a covenant; idempotent on its derived id.
+    // Without it the keeper below renews in process until a restart retries. Ahead of
+    // the runtime because the windows it settles bound what sender coins are admitted.
+    const delegatee = loaded.delegateeUrl
+        ? await (async () => {
+              const client = new DelegateeClient({ baseUrl: loaded.delegateeUrl! });
+              try {
+                  const registration = await client.register();
+                  log.info({ ...registration }, "delegatee renewal template registered");
+                  return { client, registration };
+              } catch (error) {
+                  // Unsanitized: the remedy names the 64-hex template id the sanitizer redacts.
+                  log.error(
+                      { error: error instanceof Error ? error.message : String(error) },
+                      "delegatee unavailable, covenants renew in process",
+                  );
+                  return undefined;
+              }
+          })()
+        : undefined;
+    // One rule for the keeper and the alarms: while the Executor renews, both wait for it.
+    const windows = renewalWindows(
+        {
+            dueSeconds: loaded.renewalBeforeExpirySeconds,
+            warningSeconds: loaded.recoveryBroadcastSeconds,
+            criticalSeconds: loaded.recoveryCriticalSeconds,
+        },
+        delegatee ? { reserveSeconds: loaded.executorReserveSeconds } : undefined,
+    );
+    const config = { ...loaded, renewalCriticalSeconds: windows.criticalSeconds };
+    log.info(
+        {
+            senderExpiryFloorSeconds: senderExpiryFloor(config, "time").toString(),
+            configured: config.senderMinExpirySeconds?.toString(),
+            criticalSeconds: windows.criticalSeconds.toString(),
+            delegated: delegatee !== undefined,
+        },
+        "sender funding expiry floor",
+    );
 
     const store = openStore(config.dbPath, {
         custodyWindowSeconds: Number(config.custodyWindowSeconds),
@@ -135,25 +176,6 @@ async function runServe(): Promise<void> {
         onScanMetrics: (metrics) => log.debug(metrics, "watcher indexer round trips"),
     });
 
-    // Once, before the first sweep registers a covenant; idempotent on its derived id.
-    // Without it the keeper below renews in process until a restart retries.
-    const delegatee = config.delegateeUrl
-        ? await (async () => {
-              const client = new DelegateeClient({ baseUrl: config.delegateeUrl! });
-              try {
-                  const registration = await client.register();
-                  log.info({ ...registration }, "delegatee renewal template registered");
-                  return { client, registration };
-              } catch (error) {
-                  // Unsanitized: the remedy names the 64-hex template id the sanitizer redacts.
-                  log.error(
-                      { error: error instanceof Error ? error.message : String(error) },
-                      "delegatee unavailable, covenants renew in process",
-                  );
-                  return undefined;
-              }
-          })()
-        : undefined;
     const shutdown = new AbortController();
     const intervalSeconds = Math.max(1, Math.ceil(config.reconcileIntervalMs / 1000));
     const recovery = createRecoveryRunner({
@@ -167,15 +189,6 @@ async function runServe(): Promise<void> {
         leaseSeconds: Math.max(30, intervalSeconds * 2),
         backoffSeconds: intervalSeconds,
     });
-    // One rule for the keeper and the alarms: while the Executor renews, both wait for it.
-    const windows = renewalWindows(
-        {
-            dueSeconds: config.renewalBeforeExpirySeconds,
-            warningSeconds: config.recoveryBroadcastSeconds,
-            criticalSeconds: config.recoveryCriticalSeconds,
-        },
-        delegatee ? { reserveSeconds: config.executorReserveSeconds } : undefined,
-    );
     let renewalClient: Promise<arkade.Arkade> | undefined;
     const keeper = covenantKeeper({
         client: () =>

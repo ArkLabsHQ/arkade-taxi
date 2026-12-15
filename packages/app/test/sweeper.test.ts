@@ -484,6 +484,42 @@ describe("renewal race", () => {
         ]);
     });
 
+    it("holds the warning for a covenant born inside it until its renewal is due", async () => {
+        v2();
+        const onRenewalWarning = vi.fn();
+        const born = BigInt(NOW) - 600n;
+        const expiry = BigInt(NOW) + config().recoveryBroadcastSeconds - 1200n;
+        const sweeper = createSweeper({
+            ...deps(),
+            onRenewalWarning,
+            observed: () => ({
+                swept: false,
+                expiry: { kind: "time", value: expiry },
+                createdAt: born,
+            }),
+        });
+
+        await sweeper.tick(HEIGHT, BigInt(NOW));
+
+        expect(sweeper.status().deadlines).toEqual([
+            expect.objectContaining({
+                advanceId: "v2",
+                severity: "eligible",
+                code: "recovery_eligible",
+            }),
+        ]);
+        expect(onRenewalWarning).not.toHaveBeenCalled();
+        expect(paused).toBe(false);
+
+        await sweeper.tick(HEIGHT, expiry - (expiry - born) / 2n);
+
+        expect(sweeper.status().deadlines).toEqual([
+            expect.objectContaining({ severity: "warning", code: "covenant_renewal_missing" }),
+        ]);
+        expect(onRenewalWarning).toHaveBeenCalledOnce();
+        expect(paused).toBe(false);
+    });
+
     it.each([
         [undefined, "covenant_renewal_missing"],
         [1, "covenant_renewal_stopped"],

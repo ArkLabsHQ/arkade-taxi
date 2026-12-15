@@ -18,19 +18,20 @@ deliberate — it refuses to guess a price.
 
 ## Variables
 
-| Variable                        | Default             | Required | Shape                                                |
-| ------------------------------- | ------------------- | -------- | ---------------------------------------------------- |
-| `TAXI_DB_PATH`                  | `:memory:`          | no       | path                                                 |
-| `TAXI_HTTP_PORT`                | `8080`              | no       | 1–65535                                              |
-| `TAXI_ADMIN_PORT`               | —                   | no       | 1–65535                                              |
-| `TAXI_ADMIN_OPERATOR`           | —                   | no       | name, 1–128 characters                               |
-| `TAXI_ARKD_URL`                 | —                   | **yes**  | absolute URL                                         |
-| `TAXI_ESPLORA_URL`              | SDK network default | no       | absolute URL                                         |
-| `TAXI_PUBLIC_ARKD_URL`          | TAXI_ARKD_URL       | no       | absolute URL                                         |
-| `TAXI_OPERATOR_PRIVKEY`         | —                   | **yes**  | 64 hex (32-byte private key)                         |
-| `TAXI_LOG_LEVEL`                | `info`              | no       | `trace`…`fatal`                                      |
-| `TAXI_PROCEEDS_MAX_FEE_SATS`    | `0`                 | no       | non-negative integer sats                            |
-| `TAXI_EXECUTOR_RESERVE_SECONDS` | `900`               | no       | seconds, at least three `TAXI_RECONCILE_INTERVAL_MS` |
+| Variable                         | Default             | Required | Shape                                                |
+| -------------------------------- | ------------------- | -------- | ---------------------------------------------------- |
+| `TAXI_DB_PATH`                   | `:memory:`          | no       | path                                                 |
+| `TAXI_HTTP_PORT`                 | `8080`              | no       | 1–65535                                              |
+| `TAXI_ADMIN_PORT`                | —                   | no       | 1–65535                                              |
+| `TAXI_ADMIN_OPERATOR`            | —                   | no       | name, 1–128 characters                               |
+| `TAXI_ARKD_URL`                  | —                   | **yes**  | absolute URL                                         |
+| `TAXI_ESPLORA_URL`               | SDK network default | no       | absolute URL                                         |
+| `TAXI_PUBLIC_ARKD_URL`           | TAXI_ARKD_URL       | no       | absolute URL                                         |
+| `TAXI_OPERATOR_PRIVKEY`          | —                   | **yes**  | 64 hex (32-byte private key)                         |
+| `TAXI_LOG_LEVEL`                 | `info`              | no       | `trace`…`fatal`                                      |
+| `TAXI_PROCEEDS_MAX_FEE_SATS`     | `0`                 | no       | non-negative integer sats                            |
+| `TAXI_EXECUTOR_RESERVE_SECONDS`  | `900`               | no       | seconds, at least three `TAXI_RECONCILE_INTERVAL_MS` |
+| `TAXI_SENDER_MIN_EXPIRY_SECONDS` | —                   | no       | seconds, at most `TAXI_MIN_EXPIRY_HEADROOM_SECONDS`  |
 
 A missing or malformed value raises `ConfigError` at boot, listing every
 offending variable at once rather than the first one.
@@ -52,7 +53,29 @@ Runtime budgets are positive decimal integers. Height budgets are
 `TAXI_RECOVERY_CRITICAL_BLOCKS=12`. Time budgets are
 `TAXI_MIN_EXPIRY_HEADROOM_SECONDS=86400`, `TAXI_RECOVERY_BROADCAST_SECONDS=43200`,
 and `TAXI_RECOVERY_CRITICAL_SECONDS=7200`. Each set independently requires
-critical < broadcast < minimum headroom. No conversion between units occurs.
+critical < broadcast < minimum headroom, and the time set also requires four
+times critical to be at most the minimum headroom, so that the sender expiry
+floor below never exceeds the Taxi's own. No conversion between units occurs.
+
+Those headrooms govern the Taxi's own coins. A coin the Taxi does not own — a
+payer's lockup or sponsored input, and the `fundingExpiry` a receive quote asks
+for — answers instead to the sender expiry floor: four times the critical
+window the alarms actually run with, which `TAXI_SENDER_MIN_EXPIRY_SECONDS`
+raises but never lowers. A joint output inherits the earliest expiry of its
+inputs, so that floor is what keeps the covenant alive long enough to be
+renewed: it is first due at half its life, so at four windows that first pass
+lands on the Executor's handover and leaves a whole critical window before an
+unrenewed coin pauses quoting. A quote itself lives `quoteTtlSeconds`, so a coin
+quoted at the floor is born that much shorter and keeps that much less margin.
+In process the floor is 28800 seconds (eight hours). With `TAXI_DELEGATEE_URL` set and the Executor registered, the
+critical window is held back to the handover, and the floor becomes 1200 seconds
+at the default reserve. The effective value is logged once at startup as
+`sender funding expiry floor` and shown in the console as
+`renewalCriticalSeconds`. A refusal names it, for example
+`input 0 expires within the 1200-second headroom`. A **height**-typed foreign
+coin keeps `TAXI_MIN_EXPIRY_HEADROOM_BLOCKS`, because the keeper never renews a
+height expiry and nothing would shorten the wait.
+
 `TAXI_VTXO_RENEWAL_THRESHOLD_SECONDS=259200`, the SDK's own default, is how
 close to expiry an operator coin must be before the SDK renews it; it must
 exceed `TAXI_MIN_EXPIRY_HEADROOM_SECONDS`, so coins are renewed before they cost

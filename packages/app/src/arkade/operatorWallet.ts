@@ -150,6 +150,15 @@ export function createOperatorRuntime(
         const span = Math.floor((new Date(coin.expiresAt).getTime() - born) / 1000);
         return Number.isSafeInteger(span) && tooShort(BigInt(span));
     };
+    // A joint output inherits the earliest input expiry, so a short sender coin buys the
+    // Taxi a coin that never had the headroom. An unreadable birth is not one of these.
+    const bornShortSpan = (coin: ExtendedVirtualCoin): bigint | undefined => {
+        if (coin.expiresAt === undefined) return undefined;
+        const born = new Date(coin.createdAt).getTime();
+        const span = Math.floor((new Date(coin.expiresAt).getTime() - born) / 1000);
+        if (!Number.isSafeInteger(span) || span <= 0) return undefined;
+        return BigInt(span) < config.minExpiryHeadroomSeconds ? BigInt(span) : undefined;
+    };
     const advertisesShortLife = (info?: ArkadeInfo) =>
         info?.vtxoTreeExpiry !== undefined &&
         info.vtxoTreeExpiry >= 512n &&
@@ -534,7 +543,17 @@ export function createOperatorRuntime(
                             ? config.minExpiryHeadroomBlocks
                             : config.minExpiryHeadroomSeconds;
                     if (clock === null || expiry.value - clock < headroom) {
-                        result.blockers.push("vtxo_expiry_headroom");
+                        // Short by birth, not by a renewal falling behind: unlendable either
+                        // way, and no news until the SDK is late. Late is half its own life,
+                        // as `renewalDue` reads it, or its critical window, whichever is first.
+                        const span = expiry.kind === "time" ? bornShortSpan(coin) : undefined;
+                        const half = (span ?? 0n) / 2n;
+                        const late =
+                            half > config.renewalCriticalSeconds
+                                ? half
+                                : config.renewalCriticalSeconds;
+                        if (span === undefined || clock === null || expiry.value - clock <= late)
+                            result.blockers.push("vtxo_expiry_headroom");
                         continue;
                     }
                     if (isReserved) continue;

@@ -31,6 +31,36 @@ describe("loadConfig", () => {
                 /TAXI_PROCEEDS_MAX_FEE_SATS/,
             );
     });
+    it("leaves the sender expiry floor unset and derives the critical window from recovery", () => {
+        expect(loadConfig(env()).senderMinExpirySeconds).toBeUndefined();
+        expect(loadConfig(env()).renewalCriticalSeconds).toBe(7200n);
+        expect(
+            loadConfig(env({ TAXI_RECOVERY_CRITICAL_SECONDS: "60" })).renewalCriticalSeconds,
+        ).toBe(60n);
+        expect(
+            loadConfig(env({ TAXI_SENDER_MIN_EXPIRY_SECONDS: "0" })).senderMinExpirySeconds,
+        ).toBe(0n);
+        expect(
+            loadConfig(env({ TAXI_SENDER_MIN_EXPIRY_SECONDS: "1800" })).senderMinExpirySeconds,
+        ).toBe(1800n);
+        for (const value of ["-1", "0.5", "NaN", "1e3", ""])
+            expect(() => loadConfig(env({ TAXI_SENDER_MIN_EXPIRY_SECONDS: value }))).toThrow(
+                /TAXI_SENDER_MIN_EXPIRY_SECONDS/,
+            );
+    });
+    it("keeps the sender expiry floor within the inventory headroom", () => {
+        const windows = { TAXI_RECOVERY_BROADCAST_SECONDS: "43200" };
+        expect(() =>
+            loadConfig(env({ ...windows, TAXI_RECOVERY_CRITICAL_SECONDS: "21600" })),
+        ).not.toThrow();
+        expect(() =>
+            loadConfig(env({ ...windows, TAXI_RECOVERY_CRITICAL_SECONDS: "21601" })),
+        ).toThrow(/TAXI_RECOVERY_CRITICAL_SECONDS/);
+        expect(() => loadConfig(env({ TAXI_SENDER_MIN_EXPIRY_SECONDS: "86400" }))).not.toThrow();
+        expect(() => loadConfig(env({ TAXI_SENDER_MIN_EXPIRY_SECONDS: "86401" }))).toThrow(
+            /TAXI_SENDER_MIN_EXPIRY_SECONDS/,
+        );
+    });
     it("renews at the SDK's 3-day default, and only before admission headroom runs out", () => {
         expect(loadConfig(env()).vtxoRenewalThresholdSeconds).toBe(259200n);
         expect(() => loadConfig(env({ TAXI_VTXO_RENEWAL_THRESHOLD_SECONDS: "86400" }))).toThrow(

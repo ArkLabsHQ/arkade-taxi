@@ -123,8 +123,13 @@ const deps = (
 
 const sponsoredBody = (over: Record<string, unknown> = {}) => {
     const senderSats = (over.senderSats as string | undefined) ?? "1000";
+    const expiry = (over.senderExpiry as
+        { kind: "height" | "time"; value: string } | undefined) ?? {
+        kind: "height" as const,
+        value: "910000",
+    };
     const txid = "ab".repeat(32);
-    const vout = 2;
+    const vout = expiry.kind === "time" ? 3 : 2;
     registerSenderCoin(
         txid,
         vout,
@@ -133,7 +138,8 @@ const sponsoredBody = (over: Record<string, unknown> = {}) => {
             vout,
             value: Number(senderSats),
             script: bytesToHex(senderTree.pkScript),
-            expiresAtHeight: 910000,
+            expiresAtHeight: expiry.kind === "height" ? Number(expiry.value) : undefined,
+            ...(expiry.kind === "time" ? { expiresAt: new Date(Number(expiry.value) * 1000) } : {}),
             assets: [
                 {
                     assetId: asset.AssetId.create(USDT_DISPLAY, 0).toString(),
@@ -153,7 +159,7 @@ const sponsoredBody = (over: Record<string, unknown> = {}) => {
                 value: senderSats,
                 tapTree: bytesToHex(senderTree.encode()),
                 spendLeaf: bytesToHex(senderTree.scripts[0]),
-                expiry: { kind: "height", value: "910000" },
+                expiry,
                 assetPacket: asset.Packet.create([
                     asset.AssetGroup.create(
                         asset.AssetId.create(USDT_DISPLAY, 0),
@@ -222,6 +228,32 @@ beforeEach(() => {
 });
 
 describe("createSponsoredQuote", () => {
+    it("admits a sender coin two hours from expiry, and refuses one under the floor", async () => {
+        const far = (seconds: number) => ({
+            expiresAtHeight: undefined,
+            expiresAt: new Date((NOW + seconds) * 1000),
+        });
+        const timed = (): ReturnType<typeof deps> => ({
+            ...deps(),
+            config: config({ renewalCriticalSeconds: 300n }),
+            inventory: {
+                getSpendableVtxos: async () => [
+                    fundingCoin(far(10_000_000)),
+                    fundingCoin({ vout: 1, ...far(10_000_001) }),
+                ],
+                getLockedVtxoOutpoints: async () => [],
+            },
+        });
+        const at = (seconds: number) =>
+            sponsoredBody({ senderExpiry: { kind: "time", value: String(NOW + seconds) } });
+
+        expect((await createSponsoredQuote(timed(), at(7200))).transferId).toBe("adv-1");
+        await expect(createSponsoredQuote(timed(), at(899))).rejects.toMatchObject({
+            code: "invalid_request",
+            message: expect.stringMatching(/input 0 expires within the 1200-second headroom/),
+        });
+    });
+
     it("quotes a 200 USDT direct payment with a 1 USDT fare", async () => {
         const quote = await createSponsoredQuote(deps(), sponsoredBody());
         expect(quote.transferId).toBe("adv-1");

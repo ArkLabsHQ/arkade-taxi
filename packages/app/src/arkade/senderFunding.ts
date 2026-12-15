@@ -1,11 +1,21 @@
 import { VtxoScript, canSpendOffchain, type IndexerProvider } from "@arkade-os/sdk";
 import { hex } from "@scure/base";
+import { senderExpiryFloorSeconds, type ExpiryDeadline } from "@arkade-taxi/core";
 import type { FundingInputValue } from "@arkade-taxi/protocol";
 import type { RuntimeConfig } from "../config";
 import type { RuntimeSafety } from "./types";
 import { normalizeExpiry } from "./providers";
 import { inputAssets, toArkInput } from "./lockupBuilder";
 import { sanitizeOperationalError, ServiceError } from "../errors";
+
+/** The least life a coin the Taxi does not own may have. A height expiry keeps the
+ * inventory headroom: the keeper never renews one, so nothing would shorten the wait. */
+export const senderExpiryFloor = (config: RuntimeConfig, kind: ExpiryDeadline["kind"]): bigint =>
+    kind === "height"
+        ? config.minExpiryHeadroomBlocks
+        : senderExpiryFloorSeconds(config.senderMinExpirySeconds, {
+              criticalSeconds: config.renewalCriticalSeconds,
+          });
 
 export async function verifySenderFunding(
     inputs: FundingInputValue[],
@@ -38,10 +48,7 @@ export async function verifySenderFunding(
             const coin = matches[0];
             const expiry = normalizeExpiry(coin);
             const clock = expiry.kind === "height" ? safety.chainHeight : safety.chainTime;
-            const headroom =
-                expiry.kind === "height"
-                    ? config.minExpiryHeadroomBlocks
-                    : config.minExpiryHeadroomSeconds;
+            const headroom = senderExpiryFloor(config, expiry.kind);
             if (!Number.isSafeInteger(coin.value) || BigInt(coin.value) !== input.value)
                 throw reason("value differs from the indexer");
             if (coin.script !== hex.encode(VtxoScript.decode(input.tapTree).pkScript))

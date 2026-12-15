@@ -54,5 +54,6 @@ export {
     renewable,
     renewalDue,
     renewalWindows,
+    senderExpiryFloorSeconds,
     type RenewalWindows,
 } from "./renewal";

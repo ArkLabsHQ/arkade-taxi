@@ -1062,6 +1062,62 @@ describe("persistent operator runtime safety", () => {
         expect(state.inventory).toMatchObject({ usableSats: 0n, usableVtxos: 0 });
         expect(state.blockers).not.toContain("vtxo_expiry_headroom");
     });
+    it("blocks on a coin born short once its renewal is late", async () => {
+        const s = setup();
+        const T = 1789132000;
+        const born = (life: number, isPreconfirmed = true) => ({
+            isPreconfirmed,
+            createdAt: new Date(T * 1000),
+            expiresAtHeight: undefined,
+            expiresAt: new Date((T + life) * 1000),
+        });
+        const healthy = { vout: 9, value: 20000, ...born(400_000, false) };
+        const headroom = async (coin: Record<string, unknown>) => {
+            s.setCoins([healthy, { vout: 1, value: 500, ...coin }]);
+            return (await s.runtime.refresh()).blockers.includes("vtxo_expiry_headroom");
+        };
+
+        const aged = (ago: number, life: number) => ({
+            isPreconfirmed: true,
+            createdAt: new Date((T - ago) * 1000),
+            expiresAtHeight: undefined,
+            expiresAt: new Date((T - ago + life) * 1000),
+        });
+
+        expect(await headroom(born(21_600))).toBe(false);
+        expect(await headroom(born(7_200))).toBe(true);
+        // Half its life gone with no renewal: the SDK is late, whatever its birth.
+        expect(await headroom(aged(5_000, 40_000))).toBe(false);
+        expect(await headroom(aged(25_000, 40_000))).toBe(true);
+        // Long-lived and merely late: the renewal fell behind, which still alarms.
+        expect(
+            await headroom({
+                isPreconfirmed: false,
+                createdAt: new Date((T - 172_800) * 1000),
+                expiresAtHeight: undefined,
+                expiresAt: new Date((T + 21_600) * 1000),
+            }),
+        ).toBe(true);
+    });
+    it.each([
+        ["missing", {}],
+        ["at the epoch", { createdAt: new Date(0) }],
+        ["unreadable", { createdAt: new Date(NaN) }],
+    ])("never spares a coin whose birth is %s", async (_, birth) => {
+        const s = setup();
+        const T = 1789132000;
+        s.setCoins([
+            {
+                vout: 1,
+                value: 500,
+                isPreconfirmed: true,
+                expiresAtHeight: undefined,
+                expiresAt: new Date((T + 21_600) * 1000),
+                ...birth,
+            },
+        ]);
+        expect((await s.runtime.refresh()).blockers).toContain("vtxo_expiry_headroom");
+    });
     it("closes admission, not recovery, unless batch coins outlive the renewal threshold by 12 h", async () => {
         const s = setup();
         const flagged = async () =>

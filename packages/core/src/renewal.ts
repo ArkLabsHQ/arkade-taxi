@@ -66,3 +66,15 @@ export const renewalWindows = (
         criticalSeconds: min(windows.criticalSeconds, handover / 2n),
     };
 };
+
+/** The least life a foreign coin may have, which the setting raises but never lowers. A
+ * covenant born with R seconds is first due at R/2, so at four critical windows that
+ * first pass lands on the Executor's handover (2C) and the keeper still has a whole
+ * window in hand before an unrenewed coin latches the pause. */
+export const senderExpiryFloorSeconds = (
+    configured: bigint | undefined,
+    windows: Pick<RenewalWindows, "criticalSeconds">,
+): bigint => {
+    const bound = 4n * windows.criticalSeconds;
+    return configured !== undefined && configured > bound ? configured : bound;
+};

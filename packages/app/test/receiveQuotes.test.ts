@@ -229,6 +229,34 @@ describe("createReceiveQuote", () => {
         });
     });
 
+    it("measures a seconds ceiling against the sender floor, not the inventory headroom", async () => {
+        const far = (seconds: number) => ({
+            expiresAtHeight: undefined,
+            expiresAt: new Date((NOW + seconds) * 1000),
+        });
+        const timed: Partial<ReceiveQuoteDeps> = {
+            config: config({ vtxoMinAmount: 1n, renewalCriticalSeconds: 300n }),
+            inventory: {
+                getSpendableVtxos: async () => [
+                    fundingCoin(far(10_000_000)),
+                    fundingCoin({ vout: 1, ...far(10_000_001) }),
+                ],
+                getLockedVtxoOutpoints: async () => [],
+            },
+        };
+        await expect(
+            createReceiveQuote(
+                deps(timed),
+                body({ fundingExpiry: { kind: "time", value: String(NOW + 899) } }),
+            ),
+        ).rejects.toThrow(/headroom/);
+        const response = await createReceiveQuote(
+            deps(timed),
+            body({ fundingExpiry: { kind: "time", value: String(NOW + 7200) } }),
+        );
+        expect(response.inputExpiryFloor).toEqual({ kind: "time", value: String(NOW + 7200) });
+    });
+
     it.each([
         [{ kind: "time", value: String(NOW + 100_000) }, /domain/],
         [{ kind: "height", value: "700143" }, /headroom/],

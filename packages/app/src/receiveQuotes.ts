@@ -38,6 +38,7 @@ import {
     type AdvanceStore,
 } from "./quotes";
 import { assertFreshSafety, selectOperatorFunding } from "./arkade/inventory";
+import { senderExpiryFloor } from "./arkade/senderFunding";
 import { operatorFundingInput } from "./arkade/lockupBuilder";
 import { unionReservedOutpoints } from "./arkade/reservedOutpoints";
 import type { RuntimeGate, RuntimeSafety } from "./arkade/types";
@@ -457,16 +458,16 @@ function inputFloor(batch: ExpiryDeadline, hint?: ExpiryDeadline): ExpiryDeadlin
     return { kind: batch.kind, value: hint.value < batch.value ? hint.value : batch.value };
 }
 
-/** Funding liveness, independent of the deadline: the selection enforces this on
- * the operator's own coins, so a requester-supplied ceiling owes it too. */
+/** Funding liveness, independent of the deadline: the selection already enforces the
+ * inventory headroom on the operator's own coins, so only the requester's ceiling is
+ * measured here, against the floor every foreign expiry answers to. */
 function assertFloorHeadroom(
     floor: ExpiryDeadline,
     safety: RuntimeSafety,
     config: RuntimeConfig,
 ): void {
     const clock = floor.kind === "height" ? safety.chainHeight! : safety.chainTime!;
-    const headroom =
-        floor.kind === "height" ? config.minExpiryHeadroomBlocks : config.minExpiryHeadroomSeconds;
+    const headroom = senderExpiryFloor(config, floor.kind);
     if (floor.value - clock < headroom)
         throw new ServiceError(ErrorCode.NoLocktimeHeadroom, 503, "funding expiry lacks headroom");
 }

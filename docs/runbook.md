@@ -244,6 +244,38 @@ changes: the keeper renews at `TAXI_RENEWAL_BEFORE_EXPIRY_SECONDS`, capped at
 half the coin's life, and the alarms use `TAXI_RECOVERY_BROADCAST_SECONDS` and
 `TAXI_RECOVERY_CRITICAL_SECONDS`.
 
+### Accepting shorter-lived payer coins
+
+A coin the Taxi does not own is refused below the sender expiry floor, four
+times the critical window above. The refusal names it
+(`input 0 expires within the N-second headroom`) and startup logs the effective
+value once as `sender funding expiry floor`. A wallet that delegates renewal to
+an Executor renews much closer to expiry than that, so a Taxi renewing in
+process, where the floor is eight hours, refuses such a wallet's coins in their
+last eight hours. `TAXI_SENDER_MIN_EXPIRY_SECONDS` only raises the floor, up to
+`TAXI_MIN_EXPIRY_HEADROOM_SECONDS`; to go **lower**, lower the critical window
+itself, either way:
+
+- register an Executor (`TAXI_DELEGATEE_URL`). Its handover holds the critical
+  alarm back to half of `lead − lead/3`, which at the default 900 s reserve makes
+  the floor 1200 s, and the Executor renews each covenant at `expiry − 900 s`;
+- or lower `TAXI_RECOVERY_CRITICAL_SECONDS`, keeping
+  critical < broadcast < `TAXI_MIN_EXPIRY_HEADROOM_SECONDS` and four times it at
+  most `TAXI_MIN_EXPIRY_HEADROOM_SECONDS`. That also moves when
+  an unrenewed covenant pauses quoting, so lower it only as far as a renewal
+  reliably lands.
+
+Do not go below four times what a renewal actually takes: a covenant inherits
+its payer coin's expiry, is first due for renewal at half its life, and pauses
+quoting if nothing has landed one critical window before expiry. Lending is
+unaffected either way: the Taxi still commits no coin of its own inside
+`TAXI_MIN_EXPIRY_HEADROOM_SECONDS`. The Taxi's change from such a lockup inherits
+the short expiry too, and reports `vtxo_expiry_headroom` — closing admission —
+once half that coin's own life has passed with no renewal, or once it is inside
+the critical window, whichever comes first. A coin that was long-lived and has
+merely aged into the headroom still reports it immediately, and so does one whose
+birth or expiry the Taxi cannot read.
+
 ### Schema migrations
 
 Every start applies the pending migrations in `packages/db/src/migrations/` in
