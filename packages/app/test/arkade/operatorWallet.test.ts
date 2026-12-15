@@ -1062,10 +1062,9 @@ describe("persistent operator runtime safety", () => {
         expect(state.inventory).toMatchObject({ usableSats: 0n, usableVtxos: 0 });
         expect(state.blockers).not.toContain("vtxo_expiry_headroom");
     });
-    it("blocks on a coin born short only inside the critical window", async () => {
+    it("blocks on a coin born short once its renewal is late", async () => {
         const s = setup();
         const T = 1789132000;
-        // A joint output inherits the sender coin's expiry, so it never had the headroom.
         const born = (life: number, isPreconfirmed = true) => ({
             isPreconfirmed,
             createdAt: new Date(T * 1000),
