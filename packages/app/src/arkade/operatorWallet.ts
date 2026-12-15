@@ -152,11 +152,12 @@ export function createOperatorRuntime(
     };
     // A joint output inherits the earliest input expiry, so a short sender coin buys the
     // Taxi a coin that never had the headroom. An unreadable birth is not one of these.
-    const bornShort = (coin: ExtendedVirtualCoin) => {
-        if (coin.expiresAt === undefined) return false;
+    const bornShortSpan = (coin: ExtendedVirtualCoin): bigint | undefined => {
+        if (coin.expiresAt === undefined) return undefined;
         const born = new Date(coin.createdAt).getTime();
         const span = Math.floor((new Date(coin.expiresAt).getTime() - born) / 1000);
-        return Number.isSafeInteger(span) && BigInt(span) < config.minExpiryHeadroomSeconds;
+        if (!Number.isSafeInteger(span) || span <= 0) return undefined;
+        return BigInt(span) < config.minExpiryHeadroomSeconds ? BigInt(span) : undefined;
     };
     const advertisesShortLife = (info?: ArkadeInfo) =>
         info?.vtxoTreeExpiry !== undefined &&
@@ -543,13 +544,16 @@ export function createOperatorRuntime(
                             : config.minExpiryHeadroomSeconds;
                     if (clock === null || expiry.value - clock < headroom) {
                         // Short by birth, not by a renewal falling behind: unlendable either
-                        // way, and only its own critical window is news.
-                        const spared =
-                            clock !== null &&
-                            expiry.kind === "time" &&
-                            bornShort(coin) &&
-                            expiry.value - clock > config.renewalCriticalSeconds;
-                        if (!spared) result.blockers.push("vtxo_expiry_headroom");
+                        // way, and no news until the SDK is late. Late is half its own life,
+                        // as `renewalDue` reads it, or its critical window, whichever is first.
+                        const span = expiry.kind === "time" ? bornShortSpan(coin) : undefined;
+                        const half = (span ?? 0n) / 2n;
+                        const late =
+                            half > config.renewalCriticalSeconds
+                                ? half
+                                : config.renewalCriticalSeconds;
+                        if (span === undefined || clock === null || expiry.value - clock <= late)
+                            result.blockers.push("vtxo_expiry_headroom");
                         continue;
                     }
                     if (isReserved) continue;

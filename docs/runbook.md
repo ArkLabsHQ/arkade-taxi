@@ -264,9 +264,14 @@ raises the floor; to go **lower**, lower the critical window itself, either way:
 
 Do not go below four times what a renewal actually takes: a covenant inherits
 its payer coin's expiry, is first due for renewal at half its life, and pauses
-quoting if nothing has landed one critical window before expiry. Operator
-inventory is unaffected either way — it still lends no coin inside
-`TAXI_MIN_EXPIRY_HEADROOM_SECONDS`.
+quoting if nothing has landed one critical window before expiry. Lending is
+unaffected either way: the Taxi still commits no coin of its own inside
+`TAXI_MIN_EXPIRY_HEADROOM_SECONDS`. The Taxi's change from such a lockup inherits
+the short expiry too, and reports `vtxo_expiry_headroom` — closing admission —
+once half that coin's own life has passed with no renewal, or once it is inside
+the critical window, whichever comes first. A coin that was long-lived and has
+merely aged into the headroom still reports it immediately, and so does one whose
+birth or expiry the Taxi cannot read.
 
 ### Schema migrations
 
