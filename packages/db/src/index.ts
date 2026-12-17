@@ -13,6 +13,7 @@ export {
     type CustodyLiabilities,
     type CustodyRecord,
     type CustodyState,
+    type ReleaseCommitment,
 } from "./custody";
 export { DEFAULT_POLICY, PolicyRepository, type AuditRow, type PolicySnapshot } from "./policy";
 export {

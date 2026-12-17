@@ -168,7 +168,7 @@ function insertRawReceiveQuote(db: Database, overrides: Record<string, unknown> 
 describe("v1 schema initialization", () => {
     it("matches the canonical columns, indexes, foreign keys and constraints", () => {
         expect(schemaDigest(initialized())).toBe(
-            "1617f755e726bb6dc42bdaae31ad1e36b29bfb3f0b8d66cd60cc3732d1d43956",
+            "4f6cff00fcd267877287e0a9ab2f525a61fbb455323a137f99706c8661e1799e",
         );
     });
 

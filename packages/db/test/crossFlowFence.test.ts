@@ -245,13 +245,12 @@ describe("cross-flow reservation fence", () => {
             height: 700_000,
         });
         const custody = new CustodyRepository(db);
-        custody.claimRelease("reclaimed", "worker", "token", NOW, NOW + 60);
-        return custody.bindReleaseInputs(
+        return custody.beginRelease(
             "reclaimed",
             "worker",
             "token",
-            [COIN],
-            "dd".repeat(32),
+            NOW + 60,
+            { inputs: [COIN], txid: "dd".repeat(32), graph: "{}" },
             NOW,
         );
     };
@@ -266,7 +265,7 @@ describe("cross-flow reservation fence", () => {
         ],
         ["a receive quote", () => reserveReceive(), /reserved/],
     ] as const)("rejects %s when an in-flight release binds the coin", (_, take, refusal) => {
-        expect(bindRelease()).toBe(true);
+        expect(bindRelease().state).toBe("releasing");
         expect(take).toThrow(refusal);
     });
 
@@ -279,7 +278,10 @@ describe("cross-flow reservation fence", () => {
                 new ProceedsRepository(db).create("job", { inputs: [{ ...COIN }] }, 1);
             if (flow === "receive") reserveReceive();
             expect(bindRelease).toThrow(CustodyReleaseInputConflictError);
-            expect(new CustodyRepository(db).get("reclaimed")?.releaseInputs).toEqual([]);
+            expect(new CustodyRepository(db).get("reclaimed")).toMatchObject({
+                state: "held",
+                releaseInputs: [],
+            });
         },
     );
 
