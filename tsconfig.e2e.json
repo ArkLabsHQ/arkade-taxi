@@ -5,6 +5,7 @@
         "allowJs": true,
         "paths": {
             "@arkade-taxi/client": ["./packages/client/src/index.ts"],
+            "@arkade-taxi/client/wallet": ["./packages/client/src/wallet/index.ts"],
             "@arkade-taxi/core": ["./packages/core/src/index.ts"],
             "@arkade-taxi/covenant": ["./packages/covenant/src/index.ts"],
             "@arkade-taxi/db": ["./packages/db/src/index.ts"],

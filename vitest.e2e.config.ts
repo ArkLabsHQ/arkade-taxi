@@ -36,6 +36,9 @@ const src = (name: string) =>
     fileURLToPath(new URL(`./packages/${name}/src/index.ts`, import.meta.url));
 const clientEntry = process.env.TAXI_E2E_CLIENT_ENTRY || src("client");
 const consumerRequire = createRequire(process.env.TAXI_E2E_CONSUMER_PACKAGE || import.meta.url);
+const clientWalletEntry = process.env.TAXI_E2E_CLIENT_ENTRY
+    ? consumerRequire.resolve("@arkade-taxi/client/wallet")
+    : fileURLToPath(new URL("./packages/client/src/wallet/index.ts", import.meta.url));
 const swapEntry = consumerRequire.resolve("@arkade-os/swap");
 const swapProtocolEntry = consumerRequire.resolve("@arkade-os/swap/protocol");
 
@@ -66,6 +69,8 @@ export default defineConfig({
                 new URL("./packages/db/src/testing.ts", import.meta.url),
             ),
             "@arkade-taxi/db": src("db"),
+            // Before the package alias, which would otherwise take the subpath as a file under it.
+            "@arkade-taxi/client/wallet": clientWalletEntry,
             "@arkade-taxi/client": clientEntry,
             "@arkade-os/swap/protocol": swapProtocolEntry,
             "@arkade-os/swap": swapEntry,

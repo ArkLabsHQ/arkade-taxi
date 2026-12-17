@@ -49,6 +49,10 @@ export const SCENARIOS = [
         title: "a lost reclaim reply settles by observation, with one accepted submit and no finalize",
     },
     {
+        id: "sender-collects-held-sats",
+        title: "a reclaim leaves the sender's 329 sats with the Taxi, and the sender collects them beside a coin of its own",
+    },
+    {
         id: "exposure-cap-rejects-quote",
         title: "production HTTP exposure cap rejects another quote",
     },
@@ -138,7 +142,7 @@ export const SCENARIOS = [
     },
 ] as const;
 
-export const EXPECTED_TOTAL = 33;
+export const EXPECTED_TOTAL = 34;
 
 export function liveScenario(id: string, fn: () => void | Promise<void>): void {
     const scenario = SCENARIOS.find((item) => item.id === id);

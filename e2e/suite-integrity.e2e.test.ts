@@ -43,8 +43,8 @@ for (const file of readdirSync(here).filter(
     visit(source);
 }
 
-it("registers all thirty-three live scenarios exactly once", () => {
-    expect(EXPECTED_TOTAL).toBe(33);
+it("registers all thirty-four live scenarios exactly once", () => {
+    expect(EXPECTED_TOTAL).toBe(34);
     expect(SCENARIOS).toHaveLength(EXPECTED_TOTAL);
     expect(new Set(SCENARIOS.map(({ id }) => id)).size).toBe(EXPECTED_TOTAL);
     expect(registrations.sort()).toEqual(SCENARIOS.map(({ id }) => id).sort());
