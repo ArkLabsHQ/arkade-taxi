@@ -70,6 +70,8 @@ type AlicePolicy = Pick<
     mode: "recycle" | "purchase";
     maxTopupSats: bigint;
     minLocktime: bigint;
+    onStatus: (status: { transferId: string; state: string }) => void;
+    onError: (error: unknown) => void;
 };
 
 export async function sendUsdt(wallet: IWallet, policy: AlicePolicy) {
@@ -98,31 +100,34 @@ export async function sendUsdt(wallet: IWallet, policy: AlicePolicy) {
         },
     });
     const lockup = await taxi.prepareAndSubmitLockup(verified, wallet.identity);
-    return { verified, lockup };
+    const unsubscribe = taxi.subscribeTransfers({
+        transferIds: [verified.quote.transferId],
+        onSnapshot: ({ transfers }) => transfers.forEach(policy.onStatus),
+        onChanged: ({ transfers }) => transfers.forEach(policy.onStatus),
+        onError: policy.onError,
+    });
+    return { verified, lockup, unsubscribe };
 }
 ```
 
-`requestVerifiedQuote` derives the exact total sats from Alice's selected inputs;
-it is funding evidence, not an amount she can choose independently. Taxi advances
-one whole dust unit and the payment rides beside it. Sender change is
-`input total − paymentSats`; asset change needs at least the minimum hosting
-sats. The complete graph is verified before signing and submission in one call.
-Alice's application must reserve its selected inputs until the outcome is known.
+`requestVerifiedQuote` derives the exact total sats from Alice's selected inputs; it is funding
+evidence, not an amount she can choose independently. Taxi advances one whole dust unit and the
+payment rides beside it. Sender change is `input total − paymentSats`; asset change needs at least
+the minimum hosting sats. The complete graph is verified before signing and submission in one call.
+Alice's application must reserve its selected inputs until `subscribeTransfers` reports the outcome.
 
 ## Bob: subscribe, verify, claim
 
-Call this function with Bob's initialized wallet and the full addresses it owns.
-It uses one batched SSE subscription for up to 64 distinct addresses. Both
-snapshot and change events enter the same handler; only locked claims are
-eligible. The expected 200 USDT and trusted keys come from Bob's payment request
-and wallet configuration, independently of the inbox.
+Call this function with Bob's initialized wallet and the full addresses it owns. It uses one batched
+SSE subscription for up to 64 distinct addresses. Both snapshot and change events enter the same
+handler; only locked claims are eligible. The expected 200 USDT and trusted keys come from Bob's
+payment request and wallet configuration, independently of the inbox.
 
-Supply the [complete receiver coordinator](receiver-coordination-js.md) as `store`.
-Its `ReceiverCoordinator` contract atomically runs `claimOnce` and
-`reserveFunding`; `coordinateClaim` handles submission, ambiguity retention
-and exact observation. Separate transfers can progress concurrently. Duplicate
-events cannot repeat a claim or reuse its reserved input. `getSpendableVtxos`
-only lists candidates. Your trusted `observeSpend` confirms the exact spend;
+Supply the [complete receiver coordinator](receiver-coordination-js.md) as `store`. Its
+`ReceiverCoordinator` contract atomically runs `claimOnce` and `reserveFunding`; `coordinateClaim`
+handles submission, ambiguity retention and exact observation. Separate transfers can progress
+concurrently. Duplicate events cannot repeat a claim or reuse its reserved input.
+`getSpendableVtxos` only lists candidates. Your trusted `observeSpend` confirms the exact spend;
 closing the subscription does not cancel an operation already submitting.
 
 **Privacy: this inbox is unauthenticated. Anyone who knows an Arkade address
@@ -208,11 +213,10 @@ export function receiveUsdt(options: {
 }
 ```
 
-Bob verifies fresh Taxi and independent provider/indexer evidence; he needs no
-quote or PSBT from Alice. Use the signing identity for the reserved input's
-descriptor. Ordinary covenant-call errors occur before submission; ambiguous
-ones retain reservations until canonical observation. Observation/storage errors
-after submission also retain them.
+Bob verifies fresh Taxi and independent provider/indexer evidence; he needs no quote or PSBT from
+Alice. Use the signing identity for the reserved input's descriptor. Ordinary covenant-call errors
+occur before submission; ambiguous ones retain reservations until canonical observation.
+Observation/storage errors after submission also retain them.
 
 ## Who signs what?
 
@@ -232,25 +236,22 @@ a rejected quote. `TaxiError.code` identifies HTTP, transport, malformed-respons
 and service failures. Invalid addresses and incomplete funding evidence fail
 locally before a quote request. Input-conversion errors are ordinary errors.
 
-SSE decoding rejects a malformed batch as a whole and calls `onError`.
-Transport errors also reach that callback; the browser's EventSource reconnects
-and receives a fresh complete snapshot. There is no durable event replay log.
-Node needs a compatible `eventSourceFactory` when EventSource is unavailable.
-A UI replaces its active inbox on snapshots and applies changed records,
-including terminal ones, to remove completed claims.
+SSE decoding rejects a malformed batch as a whole and calls `onError`. Transport errors also reach
+that callback; the browser's EventSource reconnects and receives a fresh complete snapshot. There is
+no durable event replay log. Node needs a compatible `eventSourceFactory` when EventSource is
+unavailable. A UI replaces its active inbox on snapshots and applies changed records, including
+terminal ones, to remove completed claims. Each stream sends a `heartbeat` event every 15 seconds.
 
-`CovenantSpendAmbiguousError.expectedTxid` identifies a spend that may already
-have reached arkd. Persist it and observe that exact transaction and
-outpoint before recovery; do not blindly rebuild and resubmit. Apply the same
-discipline to an uncertain lockup submission. Capability replay guards are
-in-memory and do not replace the wallet's durable operation store.
+`CovenantSpendAmbiguousError.expectedTxid` identifies a spend that may already have reached arkd.
+Persist it and observe that exact transaction and outpoint before recovery; do not blindly rebuild
+and resubmit. Apply the same discipline to an uncertain lockup submission. Capability replay guards
+are in-memory and do not replace the wallet's durable operation store.
 
-If Bob stays offline, Taxi's persisted worker takes the reclaim leaf once the
-wall-clock locktime matures, which outlives the funding coins. `recovering` means
-an intent exists; `recovered` needs observation and opens a custody row.
-Alice can also verify her retained quote and lockup with `verifyTransfer`
-and use `refund(transfer, aliceIdentity)`. There are no Taxi claim/refund
-HTTP endpoints; covenant spends go directly through the public SDK providers.
+If Bob stays offline, Taxi's persisted worker takes the reclaim leaf once the wall-clock locktime
+matures, which outlives the funding coins. `recovering` means an intent exists; `recovered` needs
+observation and opens a custody row. Alice can also verify her retained quote and lockup with
+`verifyTransfer` and use `refund(transfer, aliceIdentity)`. There are no Taxi claim/refund HTTP
+endpoints; covenant spends go directly through the public SDK providers.
 
 ## Advanced reference and [caller-built fills](fills-js.md)
 
