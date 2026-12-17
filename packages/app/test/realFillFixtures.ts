@@ -12,7 +12,7 @@ import {
 import { buildOfferFillPlan } from "@arkade-os/swap";
 import { encodeOffer, offerVtxoScript } from "@arkade-os/swap/protocol";
 import { ArkAddress } from "@arkade-os/sdk";
-import { deriveJointInputs, deriveJointOutputs } from "../src/arkade/jointGraphDerivation";
+import { deriveJointInputs, deriveJointOutputs } from "@arkade-taxi/client";
 import { fundingCoin, serverKey, serverUnroll } from "./fixtures";
 import { insertReceiveQuote, WANTED_SWAP_ID, type InsertedReceiveQuote } from "./jointFillFixtures";
 import { asIndexed } from "./graphFixtures";

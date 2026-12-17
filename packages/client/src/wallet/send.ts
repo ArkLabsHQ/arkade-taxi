@@ -447,8 +447,12 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 ["locked", "recycled", "purchased", "recovered", "refunded"].includes(status.state)
             ) {
                 clearPending(record);
-                if (status.state === "refunded" || status.state === "recovered")
-                    throw new ReturnedDirectTaxi(record);
+                if (status.state === "refunded") throw new ReturnedDirectTaxi(record);
+                if (status.state === "recovered")
+                    throw new ReturnedDirectTaxi(
+                        record,
+                        "Taxi holds this payment for you; no new payment was sent.",
+                    );
                 return record.expectedTxid;
             }
             if (

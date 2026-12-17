@@ -99,6 +99,7 @@ export function allReservedOutpoints(db: Database): Outpoint[] {
              UNION ALL SELECT outpoint_txid, outpoint_vout FROM proceeds_inputs
              UNION ALL SELECT outpoint_txid, outpoint_vout FROM fill_reservations
              UNION ALL SELECT outpoint_txid, outpoint_vout FROM receive_quote_reservations
+             UNION ALL SELECT outpoint_txid, outpoint_vout FROM custody_release_inputs
              ORDER BY txid, vout`,
         )
         .safeIntegers(true)
@@ -209,6 +210,14 @@ export class ReservationRepository {
                         this.#db
                             .prepare(
                                 "SELECT 1 FROM fill_reservations WHERE outpoint_txid = ? AND outpoint_vout = ?",
+                            )
+                            .get(input.txid, input.vout)
+                    )
+                        throw new ReservationConflictError();
+                    if (
+                        this.#db
+                            .prepare(
+                                "SELECT 1 FROM custody_release_inputs WHERE outpoint_txid = ? AND outpoint_vout = ?",
                             )
                             .get(input.txid, input.vout)
                     )
@@ -362,7 +371,7 @@ export class ReservationRepository {
         return this.#db
             .prepare<unknown[], { txid: string; vout: bigint }>(
                 `SELECT outpoint_txid AS txid, outpoint_vout AS vout FROM operator_input_reservations
-             ${advanceId === undefined ? "UNION ALL SELECT outpoint_txid AS txid, outpoint_vout AS vout FROM proceeds_inputs" : "WHERE advance_id = ?"} ORDER BY txid, vout`,
+             ${advanceId === undefined ? "UNION ALL SELECT outpoint_txid AS txid, outpoint_vout AS vout FROM proceeds_inputs UNION ALL SELECT outpoint_txid, outpoint_vout FROM custody_release_inputs" : "WHERE advance_id = ?"} ORDER BY txid, vout`,
             )
             .safeIntegers(true)
             .all(...(advanceId === undefined ? [] : [advanceId]))

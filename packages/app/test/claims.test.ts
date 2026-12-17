@@ -4,12 +4,27 @@ import { base64 } from "@scure/base";
 import { DustCovenantScript, type ReceiverFare } from "@arkade-taxi/covenant";
 import { TERMINAL_STATES, type Advance } from "@arkade-taxi/core";
 import { bytesToHex } from "@arkade-taxi/protocol";
-import { ACTIVE_CLAIM_STATES, listReceiverClaims, parseReceiverAddresses } from "../src/claims";
+import {
+    ACTIVE_CLAIM_STATES,
+    listHeld,
+    listReceiverClaims,
+    parseClaimOwners,
+    parseReceiverAddresses,
+} from "../src/claims";
 import { ServiceError } from "../src/errors";
 import { buildLockupEnvelope } from "../src/arkade/lockupBuilder";
 import { decodeLockupEnvelope, encodeLockupEnvelope } from "../src/arkade/psbt";
 import { buildRequest, receiverPays, unroll } from "./arkade/lockupFixtures";
-import { config, MemoryAdvances, NOW, receiverKey, senderKey, serverKey } from "./fixtures";
+import {
+    config,
+    heldRecord,
+    MemoryAdvances,
+    memoryCustody,
+    NOW,
+    receiverKey,
+    senderKey,
+    serverKey,
+} from "./fixtures";
 import { createBoundJointFill } from "./jointFillFixtures";
 
 const cfg = config();
@@ -106,6 +121,125 @@ describe("parseReceiverAddresses", () => {
         expect(() => parseReceiverAddresses(addresses, cfg)).toThrow(
             expect.objectContaining({ code: "invalid_receiver_batch", status: 400 }),
         );
+    });
+});
+
+describe("parseClaimOwners", () => {
+    const query = (...pairs: [string, string][]) => new URLSearchParams(pairs);
+    const sender = bytesToHex(senderKey);
+
+    it("reads receivers alone as before, with no held opt-in", () => {
+        expect(parseClaimOwners(query(["receiver", bob.encode()]), cfg)).toEqual({
+            addresses: [bob.encode()],
+            receiverKeys: [receiverKey],
+        });
+    });
+
+    it("accepts unique senders alone and counts them with receivers toward 64", () => {
+        expect(parseClaimOwners(query(["sender", sender], ["sender", sender]), cfg)).toEqual({
+            addresses: [],
+            receiverKeys: [],
+            senderKeys: [senderKey],
+        });
+        const senders = Array.from({ length: 63 }, (_, i): [string, string] => [
+            "sender",
+            i.toString(16).padStart(64, "0"),
+        ]);
+        expect(
+            parseClaimOwners(query(...senders, ["receiver", bob.encode()]), cfg).senderKeys,
+        ).toHaveLength(63);
+        expect(() =>
+            parseClaimOwners(
+                query(...senders, ["sender", sender], ["receiver", bob.encode()]),
+                cfg,
+            ),
+        ).toThrow(expect.objectContaining({ code: "invalid_receiver_batch", status: 400 }));
+    });
+
+    it.each([
+        ["uppercase", sender.toUpperCase()],
+        ["short", sender.slice(2)],
+        ["compressed", `02${sender}`],
+    ])("rejects a %s sender key", (_name, value) => {
+        expect(() => parseClaimOwners(query(["sender", value]), cfg)).toThrow(
+            expect.objectContaining({ code: "invalid_receiver_batch", status: 400 }),
+        );
+    });
+});
+
+describe("listHeld", () => {
+    it("lists each owner's rows across both domains, oldest change first", () => {
+        const custody = memoryCustody([
+            heldRecord({ advanceId: "s", updatedAt: NOW + 2 }),
+            heldRecord({ advanceId: "r", owner: "receiver", ownerKey: receiverKey }),
+            heldRecord({ advanceId: "other", ownerKey: receiverKey }),
+        ]);
+        const terms = { state: "held", owedSats: "200", fareSats: "0", neededSats: "130" };
+        expect(
+            listHeld(
+                { config: cfg, custody },
+                { receiverKeys: [receiverKey], senderKeys: [senderKey] },
+            ),
+        ).toEqual([
+            {
+                transferId: "r",
+                owner: "receiver",
+                receiverAddress: bob.encode(),
+                ...terms,
+                collectable: true,
+                expiresAt: NOW + 8_640_000,
+                updatedAt: NOW,
+            },
+            {
+                transferId: "s",
+                owner: "sender",
+                ownerKey: bytesToHex(senderKey),
+                ...terms,
+                collectable: true,
+                expiresAt: NOW + 8_640_000,
+                updatedAt: NOW + 2,
+            },
+        ]);
+    });
+
+    it.each([
+        ["a fare that takes everything", { fare: { currency: "sats", units: 200n } as const }],
+        ["an in-flight release", { state: "releasing" } as const],
+        ["a payout", { state: "released", releaseTxid: "ab".repeat(32) } as const],
+    ])("offers no collect for %s", (_name, over) => {
+        const [entry] = listHeld(
+            { config: cfg, custody: memoryCustody([heldRecord(over)]) },
+            { receiverKeys: [], senderKeys: [senderKey] },
+        );
+        expect(entry).toMatchObject({ collectable: false });
+        expect(entry?.releaseTxid).toBe(heldRecord(over).releaseTxid);
+    });
+
+    it("projects the asset owed and its fare in units", () => {
+        const [entry] = listHeld(
+            {
+                config: cfg,
+                custody: memoryCustody([
+                    heldRecord({
+                        owedSats: 0n,
+                        assetId: { txid: new Uint8Array(32).fill(7), groupIndex: 1 },
+                        assetUnits: 50n,
+                        fare: { currency: "asset", units: 5n },
+                    }),
+                ]),
+            },
+            { receiverKeys: [], senderKeys: [senderKey] },
+        );
+        expect(entry).toMatchObject({
+            fareSats: "0",
+            neededSats: "330",
+            collectable: true,
+            asset: {
+                assetId: { txid: "07".repeat(32), groupIndex: 1 },
+                owedUnits: "50",
+                fareUnits: "5",
+            },
+        });
     });
 });
 

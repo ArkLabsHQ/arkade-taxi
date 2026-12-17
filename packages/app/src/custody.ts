@@ -1,18 +1,44 @@
-import { Transaction, verifyTapscriptSignatures, type VirtualCoin } from "@arkade-os/sdk";
+import {
+    asset,
+    buildOffchainTx,
+    Extension,
+    MultisigTapscript,
+    Transaction,
+    VtxoScript,
+    verifyTapscriptSignatures,
+    type ArkTxInput,
+    type CSVMultisigTapscript,
+    type VirtualCoin,
+} from "@arkade-os/sdk";
 import { assessSolvency, type CustodySolvency, type Outpoint } from "@arkade-taxi/core";
-import type { JointGraph } from "@arkade-taxi/client";
-import { CustodyError, CustodySweptError, type CustodyRecord } from "@arkade-taxi/db";
+import {
+    sealCustodyGraph,
+    type JointGraph,
+    deriveJointInputs,
+    JointGraphDerivationError,
+} from "@arkade-taxi/client";
+import {
+    CustodyError,
+    CustodyReleaseInputConflictError,
+    CustodySweptError,
+    type CustodyRecord,
+} from "@arkade-taxi/db";
 import type { CustodyLiabilities, CustodyRepository } from "@arkade-taxi/db";
 import { base64, hex } from "@scure/base";
 import { randomUUID } from "node:crypto";
-import { deriveJointInputs, JointGraphDerivationError } from "./arkade/jointGraphDerivation";
+import { assertOwnerServerLeaf } from "./arkade/lockupBuilder";
+import { withinVtxoMaxAmount } from "./arkade/providers";
 import { holdings, swapAssetId } from "./proceeds";
+
+const { AssetGroup, AssetId, AssetInput, AssetOutput, Packet } = asset;
 
 export type CustodyReleaseCode =
     | "custody_change_below_dust"
     | "custody_fare_exceeds_owed"
     | "custody_graph_mismatch"
+    | "custody_owner_coin_invalid"
     | "custody_owner_unsigned"
+    | "custody_release_stale"
     | "custody_release_unconfirmed";
 
 export class CustodyReleaseError extends Error {
@@ -46,7 +72,7 @@ export interface CustodyReleasePlan {
     /** What the Taxi's own inputs must cover: the net owed plus a dust change
      * floor, so a change output always exists to host any asset remainder. */
     fundingSats: bigint;
-    /** Net sats the owner receives beside their own input. */
+    /** Net sats the owner receives beside their own input; negative when they pay a sats fare from it. */
     netSats: bigint;
     /** Units the owner receives. */
     netUnits: bigint;
@@ -60,7 +86,6 @@ export interface CustodyReleasePlan {
 }
 
 const SIGHASH_DEFAULT = 0;
-const accountScript = (key: Uint8Array): Uint8Array => new Uint8Array([0x51, 0x20, ...key]);
 
 /**
  * The solvency view for one pass. `lendableSats` and `coins` must come from the
@@ -91,40 +116,58 @@ export function custodySolvencyView(args: {
  * the reclaim, and the fare is the one the covenant committed to — read off the
  * row, never re-quoted.
  */
-export function planCustodyRelease(args: {
-    row: CustodyRecord;
-    ownerCoinSats: bigint;
-    dust: bigint;
-    vtxoMinAmount: bigint;
-}): CustodyReleasePlan {
-    const { row, ownerCoinSats, dust, vtxoMinAmount } = args;
+/** What a row pays its owner, whatever coin they bring. */
+export function custodyTerms(row: CustodyRecord, limits: { dust: bigint; vtxoMinAmount: bigint }) {
     const satsFare = row.fare?.currency === "sats" ? row.fare.units : 0n;
     const assetFare = row.fare?.currency === "asset" ? row.fare.units : 0n;
     const netSats = row.owedSats - satsFare;
     const netUnits = (row.assetUnits ?? 0n) - assetFare;
-    if (netSats < 0n || netUnits < 0n)
+    const floor = limits.vtxoMinAmount > limits.dust ? limits.vtxoMinAmount : limits.dust;
+    return {
+        satsFare,
+        assetFare,
+        netSats,
+        netUnits,
+        floor,
+        neededSats: floor > netSats ? floor - netSats : 0n,
+        // A receiver-paid sats fare on an asset row is paid from the owner's own coin (spec 4).
+        payable: netUnits >= 0n && (netUnits > 0n || netSats > 0n),
+    };
+}
+
+export function planCustodyRelease(args: {
+    row: CustodyRecord;
+    ownerCoinSats: bigint;
+    ownerScript: Uint8Array;
+    dust: bigint;
+    vtxoMinAmount: bigint;
+}): CustodyReleasePlan {
+    const { row, ownerCoinSats, ownerScript, dust, vtxoMinAmount } = args;
+    const { assetFare, netSats, netUnits, floor, neededSats, payable } = custodyTerms(row, {
+        dust,
+        vtxoMinAmount,
+    });
+    if (!payable)
         throw new CustodyReleaseError(
             "custody_fare_exceeds_owed",
             `fare leaves ${netSats} sats and ${netUnits} units owed`,
         );
-    const floor = vtxoMinAmount > dust ? vtxoMinAmount : dust;
     const ownerAmount = ownerCoinSats + netSats;
-    const needed = floor - netSats;
     if (ownerAmount < floor)
         throw new CustodyReleaseError(
             "custody_change_below_dust",
-            `owner output ${ownerAmount} is below ${floor}; bring ${needed} sats`,
+            `owner output ${ownerAmount} is below ${floor}; bring ${neededSats} sats`,
         );
     return {
         // Funding the net plus dust guarantees a change output, which hosts the
         // asset remainder and keeps the selection's own change floor satisfiable.
-        fundingSats: netSats + dust,
+        fundingSats: (netSats > 0n ? netSats : 0n) + dust,
         netSats,
         netUnits,
         assetFare,
-        ownerScript: accountScript(row.ownerKey),
+        ownerScript,
         ownerAmount,
-        neededSats: needed > 0n ? needed : 0n,
+        neededSats,
     };
 }
 
@@ -146,6 +189,137 @@ const unsignedBytes = (tx: Transaction): Uint8Array => {
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean =>
     a.length === b.length && a.every((byte, i) => byte === b[i]);
 
+const unitsOf = (coin: CustodyCoin): Map<string, bigint> => {
+    const units = new Map<string, bigint>();
+    for (const { assetId, amount } of coin.assets)
+        units.set(assetId, (units.get(assetId) ?? 0n) + amount);
+    return units;
+};
+
+/**
+ * Spec 5.3's release: the Taxi's coins first and the owner's coin last, the
+ * Taxi's change at vout 0 and the owner's payout at vout 1 (D6). Every unit
+ * goes back to whoever brought it, except the row's `netUnits`, which the owner
+ * receives (D5, D7).
+ */
+export function buildCustodyReleaseGraph(args: {
+    plan: CustodyReleasePlan;
+    assetId: string | undefined;
+    taxiCoins: readonly CustodyCoin[];
+    ownerCoin: CustodyCoin;
+    taxiSignerKey: Uint8Array;
+    ownerSignerKey: Uint8Array;
+    serverKey: Uint8Array;
+    unroll: CSVMultisigTapscript.Type;
+    dust: bigint;
+    vtxoMaxAmount: bigint;
+}): JointGraph {
+    const { plan, taxiCoins, ownerCoin } = args;
+    const invalid = (detail: string): never => {
+        throw new Error(`custody release graph: ${detail}`);
+    };
+    if (!taxiCoins.length) invalid("no Taxi coin funds it");
+    const change = taxiCoins.reduce((sum, coin) => sum + coin.value, 0n) - plan.netSats;
+    if (change < args.dust) invalid(`the Taxi's change ${change} is below dust`);
+    for (const amount of [change, plan.ownerAmount])
+        if (!withinVtxoMaxAmount(amount, args.vtxoMaxAmount))
+            invalid(`output ${amount} exceeds vtxoMaxAmount ${args.vtxoMaxAmount}`);
+    const held = [...taxiCoins, ownerCoin].map(unitsOf);
+    const toOwner = unitsOf(ownerCoin);
+    if (plan.netUnits > 0n) {
+        const id = args.assetId ?? invalid("units are owed without an asset id");
+        toOwner.set(id, (toOwner.get(id) ?? 0n) + plan.netUnits);
+    }
+    const totals = new Map<string, bigint>();
+    for (const units of held)
+        for (const [id, amount] of units) totals.set(id, (totals.get(id) ?? 0n) + amount);
+    for (const id of toOwner.keys()) if (!totals.has(id)) invalid(`no input carries ${id}`);
+    const groups = [...totals]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([id, total]) => {
+            const owner = toOwner.get(id) ?? 0n;
+            const taxi = total - owner;
+            if (taxi < 0n) invalid(`the Taxi's coins carry too few units of ${id}`);
+            return AssetGroup.create(
+                AssetId.fromString(id),
+                null,
+                held.flatMap((units, vin) =>
+                    units.has(id) ? [AssetInput.create(vin, units.get(id)!)] : [],
+                ),
+                [
+                    ...(taxi ? [AssetOutput.create(0, taxi)] : []),
+                    ...(owner ? [AssetOutput.create(1, owner)] : []),
+                ],
+                [],
+            );
+        });
+    const outputs = [
+        { amount: change, script: VtxoScript.decode(taxiCoins[0]!.tapTree).pkScript },
+        { amount: plan.ownerAmount, script: plan.ownerScript },
+    ];
+    if (sameBytes(outputs[0]!.script, outputs[1]!.script))
+        invalid("the owner's script is the Taxi's");
+    if (groups.length) outputs.push(Extension.create([Packet.create(groups)]).txOut());
+    const input = (coin: CustodyCoin, signer: Uint8Array): ArkTxInput => {
+        assertOwnerServerLeaf(coin.spendLeaf, signer, args.serverKey);
+        return {
+            txid: coin.txid,
+            vout: coin.vout,
+            value: Number(coin.value),
+            tapTree: coin.tapTree,
+            tapLeafScript: VtxoScript.decode(coin.tapTree).findLeaf(hex.encode(coin.spendLeaf)),
+        };
+    };
+    const { arkTx, checkpoints } = buildOffchainTx(
+        [
+            ...taxiCoins.map((coin) => input(coin, args.taxiSignerKey)),
+            input(ownerCoin, args.ownerSignerKey),
+        ],
+        outputs,
+        args.unroll,
+    );
+    return sealCustodyGraph({
+        arkTx: base64.encode(arkTx.toPSBT()),
+        checkpoints: checkpoints.map((checkpoint) => base64.encode(checkpoint.toPSBT())),
+    });
+}
+
+/**
+ * The key that signs for the row's owner, and the script their payout returns to.
+ * A receiver row names the receiver's address key, so the coin must sit at that
+ * address; a sender row names the sender's signing identity, so the coin's leaf
+ * must name it. Either way the payout goes to the coin's own script (spec 3.1).
+ */
+export function entitleCustodyOwner(args: {
+    row: Pick<CustodyRecord, "owner" | "ownerKey">;
+    coin: { tapTree: Uint8Array; spendLeaf: Uint8Array };
+    serverKey: Uint8Array;
+}): { signerKey: Uint8Array; ownerScript: Uint8Array } {
+    const { row, coin, serverKey } = args;
+    const invalid = (detail: string): never => {
+        throw new CustodyReleaseError("custody_owner_coin_invalid", detail);
+    };
+    const leaf = (() => {
+        try {
+            const tree = VtxoScript.decode(coin.tapTree);
+            tree.findLeaf(hex.encode(coin.spendLeaf));
+            return { tree, keys: MultisigTapscript.decode(coin.spendLeaf).params.pubkeys };
+        } catch {
+            return invalid("the spend leaf is not a collaborative leaf of the coin's tree");
+        }
+    })();
+    const others = leaf.keys.filter((key) => !sameBytes(key, serverKey));
+    if (leaf.keys.length !== 2 || others.length !== 1)
+        invalid("the spend leaf must require exactly its owner and the Arkade Service");
+    const signerKey = others[0]!;
+    const entitled =
+        row.owner === "receiver"
+            ? sameBytes(leaf.tree.pkScript, new Uint8Array([0x51, 0x20, ...row.ownerKey]))
+            : sameBytes(signerKey, row.ownerKey);
+    if (!entitled) invalid(`the coin does not belong to this row's ${row.owner}`);
+    return { signerKey, ownerScript: leaf.tree.pkScript };
+}
+
 const sigKeys = (tx: Transaction, index: number): string[] =>
     (tx.getInput(index).tapScriptSig ?? []).map(([meta]) => hex.encode(meta.pubKey).toLowerCase());
 
@@ -153,15 +327,15 @@ const sigKeys = (tx: Transaction, index: number): string[] =>
  * Spec 5.2: the owner has to sign their own input regardless, so that signature
  * is the proof of key possession and there is no challenge protocol to build.
  * The owner's input is the last one; every input before it is the Taxi's and
- * must carry no client signature.
+ * must carry no client signature. `signerKey` comes from `entitleCustodyOwner`.
  */
 export function assertCustodyReleaseAuthorised(args: {
     signed: JointGraph;
     trusted: JointGraph;
-    ownerKey: Uint8Array;
+    signerKey: Uint8Array;
 }): void {
     const { signed, trusted } = args;
-    const owner = hex.encode(args.ownerKey).toLowerCase();
+    const owner = hex.encode(args.signerKey).toLowerCase();
     const mismatch = (detail: string): never => {
         throw new CustodyReleaseError("custody_graph_mismatch", detail);
     };
@@ -224,64 +398,130 @@ export interface CustodyPrepared {
     plan: CustodyReleasePlan;
     trusted: JointGraph;
     inputs: readonly Outpoint[];
+    signerKey: Uint8Array;
 }
 
-export interface CustodyReleaserDeps {
-    custody: CustodyRepository;
-    dust: bigint;
-    vtxoMinAmount: bigint;
-    /**
-     * Selects Taxi coins covering `requiredSats`, throwing when it cannot. The
-     * caller closes it over ONE chain tip for the whole pass, so the probe and
-     * the authoritative selection never disagree about "now".
-     */
-    selectFunding(requiredSats: bigint): readonly Outpoint[];
-    /** Builds the Taxi's own trusted graph from the coins just selected. */
-    build(args: {
-        row: CustodyRecord;
-        plan: CustodyReleasePlan;
+/** A coin as a release spends it: the ledger's value and units, and the leaf it spends under. */
+export interface CustodyCoin {
+    txid: string;
+    vout: number;
+    value: bigint;
+    tapTree: Uint8Array;
+    spendLeaf: Uint8Array;
+    assets: readonly { assetId: string; amount: bigint }[];
+}
+
+/** What the ledger says about a submitted release (`observeSubmission`). */
+export type CustodyOutcome = "finalized" | "absent" | "pending" | "conflict";
+
+/** Spec 5.3: the Taxi's change at vout 0, the owner's payout at vout 1. */
+export const CUSTODY_OWNER_VOUT = 1;
+
+interface CustodySubmitDeps {
+    /** One-shot `submitTx`: every checkpoint carries its owner's signature, so arkd accepts and
+     * finalizes in one step and `pending` is projection lag. The ledger decides the outcome. */
+    submit(graph: JointGraph): Promise<void>;
+    observe(release: {
+        txid: string;
+        vout: number;
         inputs: readonly Outpoint[];
-    }): Promise<JointGraph>;
-    /** Returns the txid the release landed under. */
-    submit(graph: JointGraph): Promise<string>;
+    }): Promise<CustodyOutcome>;
     now(): number;
     workerId: string;
     leaseSeconds: number;
 }
 
+export interface CustodyReleaserDeps extends CustodySubmitDeps {
+    custody: Pick<CustodyRepository, "get" | "beginRelease" | "recordReleased" | "abandonRelease">;
+    dust: bigint;
+    vtxoMinAmount: bigint;
+    serverKey: Uint8Array;
+    /** Selects Taxi coins for the plan (D8). Only `operator_inventory_insufficient` reads as
+     * awaiting liquidity (D10); any other failure is the caller's to see. */
+    selectFunding(request: {
+        row: CustodyRecord;
+        plan: CustodyReleasePlan;
+    }): Promise<readonly CustodyCoin[]>;
+    /** Builds the Taxi's own trusted graph from the coins just selected. */
+    build(args: {
+        row: CustodyRecord;
+        plan: CustodyReleasePlan;
+        taxiCoins: readonly CustodyCoin[];
+        ownerCoin: CustodyCoin;
+        signerKey: Uint8Array;
+    }): Promise<JointGraph>;
+    /** Throws when a selected Taxi coin can no longer be spent (D9). Runs after signing;
+     * `beginRelease` fences database reservations again in its own transaction. */
+    recheck(request: {
+        row: CustodyRecord;
+        plan: CustodyReleasePlan;
+        inputs: readonly Outpoint[];
+    }): Promise<void>;
+    /** Adds the Taxi's signatures and checks every input is signed by its owner. */
+    sign(args: {
+        trusted: JointGraph;
+        signed: JointGraph;
+        signerKey: Uint8Array;
+    }): Promise<JointGraph>;
+    maxPrepared?: number;
+    preparedTtlSeconds?: number;
+}
+
 export interface CustodyReleaser {
-    prepare(request: { advanceId: string; ownerCoinSats: bigint }): Promise<CustodyPrepared>;
+    /** Writes nothing: an abandoned request parks no coin and no row. */
+    prepare(request: { advanceId: string; ownerCoin: CustodyCoin }): Promise<CustodyPrepared>;
+    /** Only the owner's signatures come from the caller; the graph and signer are the Taxi's own. */
     complete(request: {
         advanceId: string;
-        trusted: JointGraph;
+        graphId: string;
         signed: JointGraph;
     }): Promise<{ txid: string }>;
     /** Rows whose release is waiting on liquidity, and since when. */
     waiting(): { advanceId: string; since: number }[];
 }
 
+const MAX_PREPARED = 1_024;
+const PREPARED_TTL_SECONDS = 600;
+
+const releaseInputs = (graph: JointGraph): Outpoint[] =>
+    deriveJointInputs(graph).map(({ txid, vout }) => ({ txid, vout }));
+
 /**
- * The payout path, in the shape of the recovery lease. `prepare` probes
- * liquidity before the compare-and-set, claims the row, and only then chooses
- * coins — the discipline the other joint builds use. `complete` verifies the
- * owner's signature against the txid the row committed to, and records the
- * payout only against the chain's own answer.
- *
- * A failure after `submit` deliberately leaves the row `releasing`: the coins
- * may be gone, so returning it to `held` would invite a second attempt against
- * evidence nobody has read yet.
+ * The payout path. `prepare` builds the graph and keeps it in memory, keyed by
+ * row and graphId: the owner coin is public, so a key without the graphId would
+ * let anyone replace the owner's graph. `complete` verifies the owner's signature
+ * against that graph and commits the row, its coins and the fully signed bytes in
+ * one transaction before it submits, so a crash leaves bytes the reconciler can
+ * resubmit unchanged.
  */
 export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyReleaser {
     const waitingSince = new Map<string, number>();
-    const fund = (advanceId: string, requiredSats: bigint): readonly Outpoint[] => {
+    const prepared = new Map<
+        string,
+        {
+            advanceId: string;
+            trusted: JointGraph;
+            signerKey: Uint8Array;
+            plan: CustodyReleasePlan;
+            inputs: readonly Outpoint[];
+            until: number;
+        }
+    >();
+    const ttl = deps.preparedTtlSeconds ?? PREPARED_TTL_SECONDS;
+    const cap = deps.maxPrepared ?? MAX_PREPARED;
+    const fund = async (
+        row: CustodyRecord,
+        plan: CustodyReleasePlan,
+    ): Promise<readonly CustodyCoin[]> => {
         try {
-            const inputs = deps.selectFunding(requiredSats);
-            if (!inputs.length) throw new Error("no coins selected");
-            waitingSince.delete(advanceId);
-            return inputs;
-        } catch {
-            if (!waitingSince.has(advanceId)) waitingSince.set(advanceId, deps.now());
-            throw new CustodyAwaitingLiquidityError(advanceId, requiredSats);
+            const coins = await deps.selectFunding({ row, plan });
+            waitingSince.delete(row.advanceId);
+            return coins;
+        } catch (cause) {
+            if ((cause as { code?: unknown }).code !== "operator_inventory_insufficient")
+                throw cause;
+            if (!waitingSince.has(row.advanceId)) waitingSince.set(row.advanceId, deps.now());
+            throw new CustodyAwaitingLiquidityError(row.advanceId, plan.fundingSats);
         }
     };
     const active = (advanceId: string): CustodyRecord => {
@@ -292,81 +532,215 @@ export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyRelease
         if (row.state === "released") throw new CustodyError("custody_released", advanceId);
         return row;
     };
+    const hold = (graphId: string, entry: Parameters<typeof prepared.set>[1]): void => {
+        const now = deps.now();
+        for (const [id, held] of prepared) if (held.until <= now) prepared.delete(id);
+        prepared.delete(graphId);
+        while (prepared.size >= cap) prepared.delete(prepared.keys().next().value!);
+        prepared.set(graphId, entry);
+    };
 
     return {
-        async prepare({ advanceId, ownerCoinSats }) {
+        async prepare({ advanceId, ownerCoin }) {
             const row = active(advanceId);
+            if (row.state !== "held")
+                throw new CustodyError("custody_release_in_progress", advanceId);
+            const { signerKey, ownerScript } = entitleCustodyOwner({
+                row,
+                coin: ownerCoin,
+                serverKey: deps.serverKey,
+            });
             const plan = planCustodyRelease({
                 row,
-                ownerCoinSats,
+                ownerCoinSats: ownerCoin.value,
+                ownerScript,
                 dust: deps.dust,
                 vtxoMinAmount: deps.vtxoMinAmount,
             });
-            // Probe before the compare-and-set: a dip must leave the row `held`.
-            fund(advanceId, plan.fundingSats);
+            const taxiCoins = await fund(row, plan);
+            const inputs = taxiCoins.map(({ txid, vout }) => ({ txid, vout }));
+            const trusted = await deps.build({ row, plan, taxiCoins, ownerCoin, signerKey });
+            hold(`${advanceId}:${trusted.graphId}`, {
+                advanceId,
+                trusted,
+                signerKey,
+                plan,
+                inputs,
+                until: deps.now() + ttl,
+            });
+            return { plan, trusted, inputs, signerKey };
+        },
+
+        async complete({ advanceId, graphId, signed }) {
+            const held = prepared.get(`${advanceId}:${graphId}`);
+            const stale = () =>
+                new CustodyReleaseError(
+                    "custody_release_stale",
+                    `no live release graph ${graphId} for ${advanceId}; request a new one`,
+                );
+            if (!held || held.until <= deps.now()) throw stale();
+            const row = active(advanceId);
+            const { trusted, signerKey, plan, inputs } = held;
+            assertCustodyReleaseAuthorised({ signed, trusted, signerKey });
+            const full = await deps.sign({ trusted, signed, signerKey });
+            const txid = decode(full.arkTx, "signed arkTx").id;
+            await deps.recheck({ row, plan, inputs });
+            const now = deps.now();
+            // Signing and the re-check take time: nothing commits past the graph's TTL.
+            if (held.until <= now) throw stale();
             const token = randomUUID();
-            const started = deps.now();
-            deps.custody.claimRelease(
+            deps.custody.beginRelease(
                 advanceId,
                 deps.workerId,
                 token,
-                started,
-                started + deps.leaseSeconds,
+                now + deps.leaseSeconds,
+                { inputs, txid, graph: JSON.stringify(full) },
+                now,
             );
-            try {
-                const inputs = fund(advanceId, plan.fundingSats);
-                const trusted = await deps.build({ row, plan, inputs });
-                const expectedTxid = decode(trusted.arkTx, "trusted arkTx").id;
-                if (
-                    !deps.custody.bindReleaseInputs(
-                        advanceId,
-                        deps.workerId,
-                        token,
-                        inputs,
-                        expectedTxid,
-                        deps.now(),
-                    )
-                )
-                    throw new CustodyError("custody_release_in_progress", advanceId);
-                return { plan, trusted, inputs };
-            } catch (cause) {
-                if (!(cause instanceof CustodyError))
-                    deps.custody.abandonRelease(advanceId, deps.workerId, token, deps.now());
-                throw cause;
+            prepared.delete(`${advanceId}:${graphId}`);
+            const outcome = await submitAndObserve(deps, full, txid);
+            if (outcome === "finalized") {
+                if (!deps.custody.recordReleased(advanceId, deps.workerId, token, txid, deps.now()))
+                    throw new CustodyReleaseError(
+                        "custody_release_unconfirmed",
+                        `release ${txid} landed but the lease was lost before it was recorded`,
+                    );
+                return { txid };
             }
-        },
-
-        async complete({ advanceId, trusted, signed }) {
-            const row = active(advanceId);
-            const lease = row.releaseLease;
-            if (row.state !== "releasing" || !lease)
-                throw new CustodyError("custody_release_in_progress", advanceId);
-            assertCustodyReleaseAuthorised({ signed, trusted, ownerKey: row.ownerKey });
-            const expectedTxid = decode(trusted.arkTx, "trusted arkTx").id;
-            // The persisted txid commits to the whole transaction, so a caller
-            // cannot substitute a different graph and still match it.
-            if (expectedTxid !== row.releaseExpectedTxid)
-                throw new CustodyReleaseError(
-                    "custody_release_unconfirmed",
-                    `graph ${expectedTxid} is not the one this row committed to`,
-                );
-            const txid = await deps.submit(signed);
-            if (txid !== expectedTxid)
-                throw new CustodyReleaseError(
-                    "custody_release_unconfirmed",
-                    `submission reported ${txid}, expected ${expectedTxid}`,
-                );
-            if (!deps.custody.recordReleased(advanceId, lease.owner, lease.token, txid, deps.now()))
-                throw new CustodyReleaseError(
-                    "custody_release_unconfirmed",
-                    `release ${txid} submitted but the lease was lost before it was recorded`,
-                );
-            return { txid };
+            if (outcome === "conflict" && (await neverLands(deps, full, txid))) {
+                deps.custody.abandonRelease(advanceId, deps.workerId, token, deps.now());
+                throw new CustodyReleaseInputConflictError();
+            }
+            throw new CustodyReleaseError(
+                "custody_release_unconfirmed",
+                `release ${txid} is ${outcome ?? "unobserved"}; the Taxi finishes it`,
+            );
         },
 
         waiting: () =>
             [...waitingSince]
                 .map(([advanceId, since]) => ({ advanceId, since }))
                 .sort((a, b) => a.since - b.since || (a.advanceId < b.advanceId ? -1 : 1)),
+    };
+}
+
+/** Submits, then reads the outcome back from the ledger; `undefined` when it cannot be read. */
+async function submitAndObserve(
+    deps: CustodySubmitDeps,
+    graph: JointGraph,
+    txid: string,
+): Promise<CustodyOutcome | undefined> {
+    try {
+        await deps.submit(graph);
+    } catch {
+        // No error decides anything; the ledger does.
+    }
+    try {
+        return await deps.observe({
+            txid,
+            vout: CUSTODY_OWNER_VOUT,
+            inputs: releaseInputs(graph),
+        });
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * A `conflict` alone does not free the row: only an input still unspent proves
+ * the graph can never land, since an Ark tx spends all of its inputs or none.
+ */
+async function neverLands(
+    deps: CustodySubmitDeps,
+    graph: JointGraph,
+    txid: string,
+): Promise<boolean> {
+    try {
+        for (const input of releaseInputs(graph))
+            if (
+                (await deps.observe({ txid, vout: CUSTODY_OWNER_VOUT, inputs: [input] })) ===
+                "absent"
+            )
+                return true;
+    } catch {
+        // An unreadable ledger proves nothing.
+    }
+    return false;
+}
+
+export interface CustodyReconciler {
+    tick(): Promise<void>;
+}
+
+/**
+ * Finishes releases a crash or a lost lease left `releasing`, from the stored
+ * bytes alone. It never abandons a release the ledger has not shown can no
+ * longer land: abandoning on `absent` would let a late submit and a second
+ * collect pay twice. `onUnresolved` hears of a `pending` or an unproven
+ * `conflict`, which only the ledger can end.
+ */
+export function createCustodyReconciler(
+    deps: CustodySubmitDeps & {
+        custody: Pick<
+            CustodyRepository,
+            | "lapsedReleases"
+            | "renewReleaseLease"
+            | "releaseGraph"
+            | "recordReleased"
+            | "abandonRelease"
+        >;
+        onUnresolved?(advanceId: string, txid: string, outcome: CustodyOutcome): void;
+    },
+): CustodyReconciler {
+    let pending: Promise<void> | undefined;
+    const reconcile = async (row: CustodyRecord): Promise<void> => {
+        const token = randomUUID();
+        const now = deps.now();
+        if (
+            !deps.custody.renewReleaseLease(
+                row.advanceId,
+                deps.workerId,
+                token,
+                now + deps.leaseSeconds,
+                now,
+            )
+        )
+            return;
+        const stored = deps.custody.releaseGraph(row.advanceId);
+        const txid = row.releaseExpectedTxid;
+        if (stored === undefined || txid === undefined) return;
+        const graph = JSON.parse(stored) as JointGraph;
+        let outcome: CustodyOutcome;
+        try {
+            outcome = await deps.observe({
+                txid,
+                vout: CUSTODY_OWNER_VOUT,
+                inputs: releaseInputs(graph),
+            });
+        } catch {
+            return;
+        }
+        if (outcome === "absent") outcome = (await submitAndObserve(deps, graph, txid)) ?? "absent";
+        if (outcome === "finalized")
+            deps.custody.recordReleased(row.advanceId, deps.workerId, token, txid, deps.now());
+        else if (outcome === "conflict" && (await neverLands(deps, graph, txid)))
+            deps.custody.abandonRelease(row.advanceId, deps.workerId, token, deps.now());
+        else if (outcome !== "absent") deps.onUnresolved?.(row.advanceId, txid, outcome);
+    };
+    return {
+        tick() {
+            pending ??= (async () => {
+                for (const row of deps.custody.lapsedReleases(deps.now())) {
+                    try {
+                        await reconcile(row);
+                    } catch {
+                        continue;
+                    }
+                }
+            })().finally(() => {
+                pending = undefined;
+            });
+            return pending;
+        },
     };
 }

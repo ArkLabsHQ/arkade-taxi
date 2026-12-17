@@ -29,7 +29,7 @@ import { createProviders, verifyProviders, normalizeExpiry, renewing } from "./p
 import { createOperatorStorage } from "./sqlExecutor";
 import type { RuntimeSafety } from "./types";
 
-const admissionOnlyBlockers = new Set([
+export const admissionOnlyBlockers: ReadonlySet<string> = new Set([
     "vtxo_expiry_headroom",
     "vtxo_expiry_unknown",
     "operator_reserve_low",

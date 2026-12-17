@@ -10,12 +10,11 @@ import {
     scriptFromTapLeafScript,
     type VirtualCoin,
 } from "@arkade-os/sdk";
-import { sealFillGraph } from "@arkade-taxi/client";
+import { sealFillGraph, deriveJointOutputs } from "@arkade-taxi/client";
 import { FillRepository, type Fill } from "@arkade-taxi/db";
 import type { Advance } from "@arkade-taxi/core";
 import { createFillReconciler } from "../src/fillReconciler";
 import { encodeFillSource, type FillFundingSource } from "../src/arkade/fundingSource";
-import { deriveJointOutputs } from "../src/arkade/jointGraphDerivation";
 import { insertReceiveQuote, WANTED_ASSET, WANTED_SWAP_ID } from "./jointFillFixtures";
 import { fundingCoin, NOW, operatorTree, serverUnroll } from "./fixtures";
 import { checkpointSpending } from "./graphFixtures";

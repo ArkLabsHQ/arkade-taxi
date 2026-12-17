@@ -11,7 +11,7 @@ import {
     deriveJointInputs,
     deriveJointOutputs,
     type DerivedJointOutput,
-} from "./arkade/jointGraphDerivation";
+} from "@arkade-taxi/client";
 
 export interface FillReconcilerStatus {
     lastTickAt: number | null;

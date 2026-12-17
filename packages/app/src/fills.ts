@@ -38,6 +38,10 @@ import {
     type JointGraph,
     type JointSignerBinding,
     type PreparedJointSubmission,
+    deriveJointInputs,
+    deriveJointOutputs,
+    JointGraphDerivationError,
+    type DerivedJointOutput,
 } from "@arkade-taxi/client";
 import type { FillRequestBody, FillStatusResponse } from "@arkade-taxi/protocol";
 import type { RuntimeConfig } from "./config";
@@ -47,12 +51,6 @@ import type { RuntimeGate } from "./arkade/types";
 import { assertFreshSafety } from "./arkade/inventory";
 import { buildRecoveryIntent } from "./arkade/recovery";
 import { encodeFillSource, type FillFundingSource } from "./arkade/fundingSource";
-import {
-    deriveJointInputs,
-    deriveJointOutputs,
-    JointGraphDerivationError,
-    type DerivedJointOutput,
-} from "./arkade/jointGraphDerivation";
 import { assertCheckpointForInput } from "./arkade/psbt";
 import { assertForeignInput, assertTaxiUnsigned } from "./arkade/fillForeignInputs";
 import { normalizeExpiry, withinVtxoMaxAmount } from "./arkade/providers";

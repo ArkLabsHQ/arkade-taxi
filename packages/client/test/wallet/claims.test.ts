@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ArkAddress } from "@arkade-os/sdk";
+import type { HeldWire } from "@arkade-taxi/protocol";
 import {
     watchReceiverClaims,
     type ClaimClient,
@@ -35,7 +36,9 @@ const setup = (over: Partial<ClaimWatch> = {}) => {
     const feeds: {
         url: string;
         addresses: readonly string[];
+        senderKeys?: readonly string[];
         snapshot: (...claims: ReceiverClaim[]) => void;
+        held: (held: HeldWire[], snapshot?: boolean) => void;
         closed: boolean;
     }[] = [];
     const verifications = new Map<string, () => void>();
@@ -47,11 +50,14 @@ const setup = (over: Partial<ClaimWatch> = {}) => {
         receiverAddresses: addresses,
         clientFor: (url) =>
             ({
-                subscribeClaims: ({ receiverAddresses, onSnapshot }) => {
+                subscribeClaims: ({ receiverAddresses, senderKeys, onSnapshot, onChanged }) => {
                     const feed = {
                         url,
                         addresses: receiverAddresses,
+                        senderKeys,
                         snapshot: (...claims: ReceiverClaim[]) => onSnapshot({ claims }),
+                        held: (held: HeldWire[], snapshot = true) =>
+                            (snapshot ? onSnapshot : onChanged)({ claims: [], held }),
                         closed: false,
                     };
                     feeds.push(feed);
@@ -98,6 +104,54 @@ describe("watchReceiverClaims", () => {
         expect(feeds.every((feed) => feed.closed)).toBe(true);
         expect(setup({ receiverAddresses: [] }).feeds).toEqual([]);
         expect(errors).toEqual([]);
+    });
+
+    it("adds the sender to every stream and reports what each Taxi holds, in full", () => {
+        const sender = "0c".repeat(32);
+        const reports: string[][] = [];
+        const { feeds } = setup({
+            senderKey: sender,
+            onHeld: (url, held) =>
+                reports.push(held.map((entry) => `${url} ${entry.transferId} ${entry.state}`)),
+        });
+        expect(feeds.map((feed) => [feed.addresses.length, feed.senderKeys])).toEqual([
+            [63, [sender]],
+            [2, [sender]],
+        ]);
+        const entry = (over: Partial<HeldWire>): HeldWire => ({
+            transferId: "mine",
+            owner: "sender",
+            ownerKey: sender,
+            state: "held",
+            owedSats: "200",
+            fareSats: "0",
+            neededSats: "130",
+            collectable: true,
+            expiresAt: 2,
+            updatedAt: 1,
+            ...over,
+        });
+        feeds[0].held([
+            entry({}),
+            entry({ transferId: "theirs", ownerKey: "0d".repeat(32) }),
+            entry({
+                transferId: "bob",
+                owner: "receiver",
+                ownerKey: undefined,
+                receiverAddress: addresses[0],
+            }),
+        ]);
+        feeds[1].held([entry({})]);
+        feeds[1].held([entry({ state: "released", updatedAt: 2 })], false);
+        feeds[0].held([entry({})]);
+        expect(reports.at(-1)).toEqual([`${TAXI} mine released`]);
+        expect(reports[0]).toEqual([`${TAXI} mine held`, `${TAXI} bob held`]);
+    });
+
+    it("opens one stream for a sender with no addresses", () => {
+        const sender = "0c".repeat(32);
+        const { feeds } = setup({ senderKey: sender, receiverAddresses: [] });
+        expect(feeds.map((feed) => [feed.addresses, feed.senderKeys])).toEqual([[[], [sender]]]);
     });
 
     it("reports and skips each address the Taxi would refuse, so the rest still stream", () => {

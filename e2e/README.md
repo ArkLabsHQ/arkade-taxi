@@ -3,7 +3,7 @@
 End-to-end scenarios against the production Taxi image and the current
 [`ArkLabsHQ/arkade-regtest`](https://github.com/ArkLabsHQ/arkade-regtest) `master`.
 
-Twenty-eight live scenarios in the main run, five isolated scenarios each on a
+Twenty-nine live scenarios in the main run, five isolated scenarios each on a
 stack of its own, and three integrity assertions must all pass. Skips,
 todos, missing registrations, duplicate registrations, and partial JSON results
 fail the run.
@@ -27,7 +27,7 @@ node e2e/assert-ran.mjs e2e-results.json
 
 For local direct Taxi testing without Solver or swap offers, use `pnpm e2e:stack
 --direct`. This explicit local mode requires
-23 named scenarios and the three integrity assertions plus the isolated runs below,
+24 named scenarios and the three integrity assertions plus the isolated runs below,
 stores each run in `e2e-artifacts/direct-<run>/`, and is rejected in CI.
 Wallet browser tests use the wallet repository's native harness, which owns its
 pinned solver, Taxi, regtest stack and Electrum endpoint. Run both browser lanes
@@ -151,7 +151,7 @@ having asserted nothing is worse than no suite.
   every declared scenario is registered exactly once. It rejects direct
   skipped, todo, focused, or bare test registrations in scenario files.
 - `assert-ran.mjs` validates Vitest's JSON report independently: the shared
-  run's twenty-eight scenarios and three integrity assertions, and each isolated
+  run's twenty-nine scenarios and three integrity assertions, and each isolated
   run's scenario, must pass with zero failures, skips, or todos.
 
 ## What the scenarios prove
@@ -191,7 +191,11 @@ alone.
 
 `dropped-recovery-submit-response` drops arkd's reply to the Taxi's reclaim: the
 advance still reaches `recovered`, through one accepted submit and no finalize
-call. In `unfinalized-recycle-stays-locked` the receiver submits a recycle
+call. In `sender-collects-held-sats` nobody claims a 329-sat payment, so the
+reclaim leaves it with the Taxi: the sender reads the held entry on a claims
+stream that names only its key, collects it with the packed client's
+`collectHeld` beside a fresh coin of its own, and sees the entry `released`
+with the txid whose vout 1 pays that coin's script its value plus 329 sats. In `unfinalized-recycle-stays-locked` the receiver submits a recycle
 two-step and stops before finalizing, so arkd counts the covenant spent while
 its output is absent. The transfer stays `locked` and readiness stays open until
 the receiver finalizes; then it is `recycled`.

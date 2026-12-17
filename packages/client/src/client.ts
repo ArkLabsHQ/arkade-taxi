@@ -5,6 +5,8 @@ import {
     type AssetIdValue,
     type ClaimsChangedEvent,
     type ClaimsSnapshotResponse,
+    type CollectCompletedResponse,
+    type CollectGraphResponse,
     type ErrorResponse,
     type InfoResponse,
     type LockupRequestBody,
@@ -28,6 +30,8 @@ import {
 import {
     decodeClaimsChanged,
     decodeClaimsSnapshot,
+    decodeCollectCompleted,
+    decodeCollectGraph,
     decodeTransfersChanged,
     decodeTransfersSnapshot,
     decodeInfo,
@@ -103,8 +107,13 @@ export interface EventSourceLike {
 
 export type ClaimSubscription = () => void;
 
-export interface SubscribeClaimsArgs {
+export interface ClaimOwners {
     receiverAddresses: readonly string[];
+    /** Lowercase hex x-only keys. Naming one adds `held` for every owner named. */
+    senderKeys?: readonly string[];
+}
+
+export interface SubscribeClaimsArgs extends ClaimOwners {
     onSnapshot: (snapshot: ClaimsSnapshotResponse) => void;
     onChanged: (event: ClaimsChangedEvent) => void;
     onError: (error: TaxiError) => void;
@@ -655,28 +664,45 @@ export class TaxiClient {
         return decodeStatus((await this.request("GET", path)) as TransferStatusResponse);
     }
 
-    async listClaims(args: {
-        receiverAddresses: readonly string[];
-    }): Promise<ClaimsSnapshotResponse> {
-        const receiverAddresses = this.claimReceiverAddresses(args.receiverAddresses);
-        return decodeClaimsSnapshot(
-            await this.request("GET", this.claimsPath("/v1/claims", receiverAddresses)),
-        );
+    /** The Taxi's unsigned payout of funds it holds for `transferId`, spending `ownerCoin` last. */
+    async prepareCollect(
+        transferId: string,
+        ownerCoin: { txid: string; vout: number; tapTree: Uint8Array; spendLeaf: Uint8Array },
+    ): Promise<CollectGraphResponse> {
+        const path = `/v1/claims/${encodeURIComponent(transferId)}/collect`;
+        const body = {
+            ownerCoin: {
+                txid: ownerCoin.txid,
+                vout: ownerCoin.vout,
+                tapTree: bytesToHex(ownerCoin.tapTree),
+                spendLeaf: bytesToHex(ownerCoin.spendLeaf),
+            },
+        };
+        return decodeCollectGraph(await this.request("POST", path, body));
+    }
+
+    async completeCollect(
+        transferId: string,
+        graphId: string,
+        signed: { arkTx: string; checkpoints: readonly string[] },
+    ): Promise<CollectCompletedResponse> {
+        const path = `/v1/claims/${encodeURIComponent(transferId)}/collect/${encodeURIComponent(graphId)}`;
+        const body = { arkTx: signed.arkTx, checkpoints: [...signed.checkpoints] };
+        return decodeCollectCompleted(await this.request("POST", path, body));
+    }
+
+    async listClaims(args: ClaimOwners): Promise<ClaimsSnapshotResponse> {
+        return decodeClaimsSnapshot(await this.request("GET", this.claimsPath("/v1/claims", args)));
     }
 
     subscribeClaims(args: SubscribeClaimsArgs): ClaimSubscription {
-        const receiverAddresses = this.claimReceiverAddresses(args.receiverAddresses);
+        const path = this.claimsPath("/v1/claims/events", args);
         const event = <T>(decode: (value: unknown) => T, callback: (value: T) => void) =>
             decoded("claim", args.onError, decode, callback);
-        return this.stream(
-            "claim",
-            this.claimsPath("/v1/claims/events", receiverAddresses),
-            args.onError,
-            [
-                ["claims-snapshot", event(decodeClaimsSnapshot, args.onSnapshot)],
-                ["claims-changed", event(decodeClaimsChanged, args.onChanged)],
-            ],
-        );
+        return this.stream("claim", path, args.onError, [
+            ["claims-snapshot", event(decodeClaimsSnapshot, args.onSnapshot)],
+            ["claims-changed", event(decodeClaimsChanged, args.onChanged)],
+        ]);
     }
 
     /** One stream of status changes for up to 64 transfers; returns its unsubscribe. */
@@ -840,21 +866,25 @@ export class TaxiClient {
         );
     }
 
-    private claimsPath(path: string, addresses: readonly string[]): string {
-        const query = new URLSearchParams();
-        for (const address of addresses) query.append("receiver", address);
-        return `${path}?${query.toString()}`;
-    }
-
-    private claimReceiverAddresses(addresses: readonly string[]): string[] {
-        const unique = [...new Set(addresses)];
-        if (unique.length === 0 || unique.length > MAX_RECEIVER_BATCH) {
+    private claimsPath(path: string, owners: ClaimOwners): string {
+        const receivers = [...new Set(owners.receiverAddresses)];
+        const senders = [...new Set(owners.senderKeys ?? [])];
+        const total = receivers.length + senders.length;
+        if (total === 0 || total > MAX_RECEIVER_BATCH)
             throw new TaxiError(
                 ClientErrorCode.InvalidReceiverBatch,
-                `taxi: receiver batch must contain between 1 and ${MAX_RECEIVER_BATCH} unique addresses`,
+                `taxi: claim batch must contain between 1 and ${MAX_RECEIVER_BATCH} unique receivers and senders`,
             );
-        }
-        return unique;
+        if (senders.some((key) => !/^[0-9a-f]{64}$/.test(key)))
+            throw new TaxiError(
+                ClientErrorCode.InvalidReceiverBatch,
+                "taxi: sender must be a lowercase x-only key",
+            );
+        const query = new URLSearchParams([
+            ...receivers.map((address) => ["receiver", address]),
+            ...senders.map((key) => ["sender", key]),
+        ]);
+        return `${path}?${query.toString()}`;
     }
 
     private async request(method: string, path: string, body?: unknown): Promise<unknown> {

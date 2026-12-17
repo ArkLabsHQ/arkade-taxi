@@ -137,7 +137,8 @@ export class ProceedsRepository {
                             `SELECT outpoint_txid AS txid, outpoint_vout AS vout FROM operator_input_reservations
                              UNION ALL SELECT outpoint_txid, outpoint_vout FROM proceeds_inputs
                              UNION ALL SELECT outpoint_txid, outpoint_vout FROM fill_reservations
-                             UNION ALL SELECT outpoint_txid, outpoint_vout FROM receive_quote_reservations`,
+                             UNION ALL SELECT outpoint_txid, outpoint_vout FROM receive_quote_reservations
+                             UNION ALL SELECT outpoint_txid, outpoint_vout FROM custody_release_inputs`,
                         )
                         .all();
                     const expected = new Set(expectedReserved.map((o) => `${o.txid}:${o.vout}`));
@@ -174,6 +175,14 @@ export class ProceedsRepository {
                         this.db
                             .prepare(
                                 "SELECT 1 FROM receive_quote_reservations WHERE outpoint_txid = ? AND outpoint_vout = ?",
+                            )
+                            .get(input.txid, input.vout)
+                    )
+                        throw new Error("proceeds input already reserved");
+                    if (
+                        this.db
+                            .prepare(
+                                "SELECT 1 FROM custody_release_inputs WHERE outpoint_txid = ? AND outpoint_vout = ?",
                             )
                             .get(input.txid, input.vout)
                     )

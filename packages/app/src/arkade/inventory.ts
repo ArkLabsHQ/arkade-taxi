@@ -47,14 +47,23 @@ export function selectOperatorFunding(options: {
     /** The floor the change this caller derives from `totalValue - requiredSats`
      * must clear; omitted where the operator's output is not that difference. */
     dustSats?: bigint;
+    /** Units the caller owes: coins carrying them are taken first, then plain coins
+     * top up the sats. Their other units are the caller's to return as change. */
+    asset?: { assetId: string; units: bigint };
 }): FundingSelection {
     const { safety, requiredSats, minReserveSats, dustSats } = options;
     assertFreshSafety(safety, options.nowMs, options.maxSnapshotAgeMs);
-    if (requiredSats <= 0n || minReserveSats < 0n || (dustSats !== undefined && dustSats <= 0n))
+    const owedUnits = options.asset?.units ?? 0n;
+    if (
+        requiredSats <= 0n ||
+        minReserveSats < 0n ||
+        (dustSats !== undefined && dustSats <= 0n) ||
+        (options.asset && owedUnits <= 0n)
+    )
         throw new Error("inventory: invalid funding requirement");
     const reserved = new Set(options.reserved.map(outpointKey));
     const seen = new Set<string>();
-    const candidates: { coin: ExtendedVirtualCoin; expiry: ExpiryDeadline }[] = [];
+    const candidates: { coin: ExtendedVirtualCoin; expiry: ExpiryDeadline; units: bigint }[] = [];
     for (const coin of options.spendable) {
         const key = outpointKey(coin);
         if (seen.has(key))
@@ -67,7 +76,9 @@ export function selectOperatorFunding(options: {
             coin.vout > 0xffff_ffff
         )
             continue;
-        if (reserved.has(key) || coin.assets?.length) continue;
+        const units =
+            coin.assets?.find(({ assetId }) => assetId === options.asset?.assetId)?.amount ?? 0n;
+        if (reserved.has(key) || (coin.assets?.length && units <= 0n)) continue;
         if (!Number.isSafeInteger(coin.value) || coin.value <= 0) continue;
         let expiry: ExpiryDeadline;
         try {
@@ -89,9 +100,12 @@ export function selectOperatorFunding(options: {
             })
         )
             continue;
-        candidates.push({ coin, expiry });
+        candidates.push({ coin, expiry, units });
     }
-    const available = candidates.reduce((sum, { coin }) => sum + BigInt(coin.value), 0n);
+    // The reserve protects lendable sats, which an asset coin's sats are not.
+    const available = candidates
+        .filter(({ units }) => units === 0n)
+        .reduce((sum, { coin }) => sum + BigInt(coin.value), 0n);
     // Change below dust pays a sub-dust script no collector of ours reaches, so
     // a selection settles the requirement exactly or leaves change worth keeping.
     const fundable = (totalValue: bigint) =>
@@ -112,16 +126,31 @@ export function selectOperatorFunding(options: {
             );
         const inputs: ExtendedVirtualCoin[] = [];
         let totalValue = 0n;
+        let plainValue = 0n;
+        let units = 0n;
         let batchExpiry: ExpiryDeadline | undefined;
-        for (const { coin, expiry } of group) {
-            const nextTotalValue = totalValue + BigInt(coin.value);
-            if (available - nextTotalValue < minReserveSats) continue;
+        const take = (coin: ExtendedVirtualCoin, expiry: ExpiryDeadline) => {
             inputs.push(coin);
-            totalValue = nextTotalValue;
-            batchExpiry ??= expiry;
-            if (fundable(totalValue)) break;
+            totalValue += BigInt(coin.value);
+            if (!batchExpiry || expiry.value < batchExpiry.value) batchExpiry = expiry;
+        };
+        for (const candidate of group)
+            if (candidate.units > 0n && units < owedUnits) {
+                take(candidate.coin, candidate.expiry);
+                units += candidate.units;
+            }
+        for (const { coin, expiry, units: carried } of group) {
+            if (carried > 0n || fundable(totalValue)) continue;
+            if (available - (plainValue + BigInt(coin.value)) < minReserveSats) continue;
+            take(coin, expiry);
+            plainValue += BigInt(coin.value);
         }
-        if (fundable(totalValue) && batchExpiry && available - totalValue >= minReserveSats)
+        if (
+            units >= owedUnits &&
+            fundable(totalValue) &&
+            batchExpiry &&
+            available - plainValue >= minReserveSats
+        )
             return { inputs, totalValue, batchExpiry };
     }
     throw new ServiceError(

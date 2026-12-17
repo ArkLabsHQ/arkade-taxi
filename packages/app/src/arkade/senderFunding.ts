@@ -10,7 +10,13 @@ import { sanitizeOperationalError, ServiceError } from "../errors";
 
 /** The least life a coin the Taxi does not own may have. A height expiry keeps the
  * inventory headroom: the keeper never renews one, so nothing would shorten the wait. */
-export const senderExpiryFloor = (config: RuntimeConfig, kind: ExpiryDeadline["kind"]): bigint =>
+export const senderExpiryFloor = (
+    config: Pick<
+        RuntimeConfig,
+        "minExpiryHeadroomBlocks" | "senderMinExpirySeconds" | "renewalCriticalSeconds"
+    >,
+    kind: ExpiryDeadline["kind"],
+): bigint =>
     kind === "height"
         ? config.minExpiryHeadroomBlocks
         : senderExpiryFloorSeconds(config.senderMinExpirySeconds, {

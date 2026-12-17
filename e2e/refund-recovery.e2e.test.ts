@@ -3,12 +3,15 @@ import { writeFileSync } from "node:fs";
 import { expect } from "vitest";
 import { RestArkProvider, Transaction } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
+import { collectHeld, CollectSent, heldCoin } from "@arkade-taxi/client/wallet";
 import type { Advance } from "@arkade-taxi/core";
 import { loanSats, lockupSats } from "@arkade-taxi/covenant";
+import type { HeldWire } from "@arkade-taxi/protocol";
 import { buildRecoveryIntent } from "../packages/app/src/arkade/recovery";
 import { loadConfig, resolveRuntimeConfig } from "../packages/app/src/config";
 import { mineBlocks } from "../scripts/e2e-mine.mjs";
 import { matchRecoveryEvidence, readOwnedRecoveryLogs } from "../scripts/lib/cltv-evidence.mjs";
+import { ownCleanup } from "../scripts/lib/scenario-cleanup.mjs";
 import { liveScenario } from "./scenarios";
 import {
     admin,
@@ -24,6 +27,7 @@ import {
     required,
     sizedSender,
     terminal,
+    transaction,
     walletBalance,
     walletInputOf,
 } from "./fixtures";
@@ -328,6 +332,103 @@ liveScenario("dropped-recovery-submit-response", async () => {
         expect(submits.filter((event: any) => event.responseStatus === 200)).toHaveLength(1);
         expect(await proxied(since, "/v1/tx/finalize")).toEqual([]);
     } finally {
+        await live.close();
+    }
+});
+
+const RETRYABLE = new Set([
+    "not_ready",
+    "runtime_unsafe",
+    "custody_release_awaiting_liquidity",
+    "database_busy",
+]);
+
+liveScenario("sender-collects-held-sats", async () => {
+    const live = await openLive();
+    const sender = live.actors.sender;
+    const senderKey = hex.encode(await sender.identity.xOnlyPublicKey());
+    const seen: HeldWire[] = [];
+    const errors: unknown[] = [];
+    const unsubscribe = live.client.subscribeClaims({
+        receiverAddresses: [],
+        senderKeys: [senderKey],
+        onSnapshot: (snapshot) => seen.push(...(snapshot.held ?? [])),
+        onChanged: (event) => seen.push(...(event.held ?? [])),
+        onError: (error) => errors.push(error),
+    });
+    const closeFeed = ownCleanup(async () => unsubscribe());
+    try {
+        const locked = await lock(
+            live,
+            await quoteFor(live, "receiverSats", await sizedSender(live)),
+        );
+        const id = locked.quote.transferId;
+        const streamed = (state: HeldWire["state"]) =>
+            poll(
+                `the sender's ${state} entry on its claims stream`,
+                async () => {
+                    if (errors.length) throw errors[0];
+                    return seen.find((entry) => entry.transferId === id && entry.state === state);
+                },
+                (entry) => entry !== undefined,
+                120_000,
+            ).then((entry) => entry!);
+        await jumpPast(BigInt(locked.quote.params.locktime));
+        const held = await streamed("held");
+        const owed = lockupSats(locked.verified.params) - loanSats(locked.verified.params);
+        expect(held).toMatchObject({
+            owner: "sender",
+            ownerKey: senderKey,
+            owedSats: owed.toString(),
+            fareSats: "0",
+            collectable: true,
+        });
+        const coin = heldCoin(
+            held,
+            await sender.wallet.getSpendableVtxos({ withRecoverable: false }),
+            senderKey,
+        );
+        expect(coin, "a sender coin on a leaf naming the sender").toBeDefined();
+        let refusal: unknown;
+        const txid = await poll(
+            "the Taxi builds a release the sender signs",
+            () =>
+                collectHeld({ client: live.client, held, coin: coin!, identity: sender.identity })
+                    // Raised before anything commits, so a wallet retries them too.
+                    .catch((error: unknown) => {
+                        const cause =
+                            error instanceof CollectSent && !error.mayHaveSubmitted
+                                ? error.reason
+                                : error;
+                        const code = (cause as { code?: string }).code ?? "";
+                        if (cause instanceof CollectSent || !RETRYABLE.has(code)) {
+                            refusal = undefined;
+                            throw error;
+                        }
+                        refusal = error;
+                        return undefined;
+                    }),
+            (value) => value !== undefined,
+        ).then(
+            (value) => value!,
+            (error: unknown) => {
+                throw refusal ?? error;
+            },
+        );
+        expect((await streamed("released")).releaseTxid).toBe(txid);
+        const tx = await transaction(live, txid);
+        expect(tx.getOutput(1).amount).toBe(BigInt(coin!.value) + owed);
+        expect(hex.encode(tx.getOutput(1).script!)).toBe(coin!.script);
+        await poll(
+            "the payout in the sender's wallet",
+            async () =>
+                (await sender.wallet.getSpendableVtxos({ withRecoverable: false })).find(
+                    (spendable) => spendable.txid === txid && spendable.vout === 1,
+                ),
+            (spendable) => spendable !== undefined,
+        );
+    } finally {
+        await closeFeed();
         await live.close();
     }
 });

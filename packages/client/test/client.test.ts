@@ -438,6 +438,29 @@ describe("receiver claims", () => {
         },
     );
 
+    it("names senders after receivers, and senders alone, in one batch of 64", async () => {
+        const sender = bytesToHex(senderKey);
+        const { taxi, fetch } = client(ok({ claims: [], held: [] }));
+        await taxi.listClaims({ receiverAddresses: [], senderKeys: [sender, sender] });
+        await taxi.listClaims({
+            receiverAddresses: [receiverAddress.encode()],
+            senderKeys: [sender],
+        });
+        expect(fetch.calls.map(({ url }) => url)).toEqual([
+            `${BASE}/v1/claims?sender=${sender}`,
+            `${BASE}/v1/claims?receiver=${encodeURIComponent(receiverAddress.encode())}&sender=${sender}`,
+        ]);
+        const receivers = Array.from({ length: 63 }, (_, index) => `receiver-${index}`);
+        for (const owners of [
+            { receiverAddresses: receivers, senderKeys: [sender, "ff".repeat(32)] },
+            { receiverAddresses: [], senderKeys: [sender.toUpperCase()] },
+        ])
+            await expect(taxi.listClaims(owners)).rejects.toMatchObject({
+                code: ClientErrorCode.InvalidReceiverBatch,
+            });
+        expect(fetch.calls).toHaveLength(2);
+    });
+
     it("rejects a malformed claims list response", async () => {
         const { taxi } = client(ok({ claims: [{ ...lockedClaim(), updatedAt: -1 }] }));
         await expect(

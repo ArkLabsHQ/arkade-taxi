@@ -13,6 +13,7 @@ import {
     type ReceiverClaimDescriptorWire,
 } from "@arkade-taxi/protocol";
 import {
+    decodeClaimsSnapshot,
     decodeInfo,
     decodeQuote,
     decodeReceiveQuote,
@@ -194,6 +195,14 @@ describe("decode", () => {
         ).toThrow(/assetId/);
     });
 
+    it("reads /v1/info features, none when the field is absent", () => {
+        expect(decodeInfo(infoWire()).features).toEqual([]);
+        expect(decodeInfo({ ...infoWire(), features: ["custody-release/1"] }).features).toEqual([
+            "custody-release/1",
+        ]);
+        expect(() => decodeInfo({ ...infoWire(), features: [1 as never] })).toThrow(/features/);
+    });
+
     it("ignores an unknown asset-rule field on /v1/info", () => {
         const info = {
             ...infoWire(),
@@ -237,5 +246,49 @@ describe.each([
         ["an unknown domain", { value: "512", type: "fortnights" }],
     ])("rejects %s", (_name, exitDelay) => {
         expect(() => decode({ ...paramsWire(), exitDelay })).toThrow(/params.exitDelay/);
+    });
+});
+
+describe("held entries", () => {
+    const held = (over: Record<string, unknown> = {}) => ({
+        transferId: "held-1",
+        owner: "sender",
+        ownerKey: senderKey,
+        state: "held",
+        owedSats: "200",
+        fareSats: "0",
+        neededSats: "130",
+        collectable: true,
+        expiresAt: 1_757_000_000,
+        updatedAt: 1_757_000_000,
+        ...over,
+    });
+
+    it("decodes them only where the snapshot carries them", () => {
+        expect(decodeClaimsSnapshot({ claims: [] })).toEqual({ claims: [] });
+        const released = held({
+            state: "released",
+            collectable: false,
+            releaseTxid: hex32("ab"),
+            asset: { assetId: anyAsset, owedUnits: "5", fareUnits: "0" },
+        });
+        expect(decodeClaimsSnapshot({ claims: [], held: [held(), released] })).toEqual({
+            claims: [],
+            held: [held(), released],
+        });
+    });
+
+    it.each([
+        ["an unknown owner", { owner: "taxi" }],
+        ["a sender entry with an address", { receiverAddress: "ark1" }],
+        ["a receiver entry with a key", { owner: "receiver", receiverAddress: "ark1" }],
+        ["a short owner key", { ownerKey: "ab" }],
+        ["a collectable release", { state: "releasing" }],
+        ["a payout without its txid", { state: "released", collectable: false }],
+        ["a txid before the payout", { releaseTxid: hex32("ab") }],
+        ["a negative amount", { neededSats: "-1" }],
+        ["an unknown field", { future: 1 }],
+    ])("rejects %s", (_name, over) => {
+        expect(() => decodeClaimsSnapshot({ claims: [], held: [held(over)] })).toThrow();
     });
 });

@@ -108,11 +108,17 @@ CREATE TABLE custody (
     release_lease_owner TEXT,
     release_lease_token TEXT,
     release_lease_until INTEGER,
-    release_expected_txid TEXT,
+    release_expected_txid TEXT CHECK (
+        release_expected_txid IS NULL OR (
+            length(release_expected_txid) = 64 AND release_expected_txid NOT GLOB '*[^0-9a-f]*'
+        )
+    ),
+    release_graph TEXT CHECK (release_graph IS NULL OR json_valid(release_graph)),
     release_txid TEXT,
     released_at INTEGER,
     swept_at INTEGER,
     swept_actor TEXT,
+    updated_at INTEGER NOT NULL,
     CHECK ((asset_txid IS NULL) = (asset_group_index IS NULL)),
     CHECK ((asset_txid IS NULL) = (asset_units IS NULL)),
     CHECK ((fare_currency IS NULL) = (fare_units IS NULL)),
@@ -120,8 +126,15 @@ CREATE TABLE custody (
     CHECK ((release_txid IS NULL) = (released_at IS NULL)),
     CHECK (state != 'forfeit' OR swept_at IS NOT NULL),
     CHECK (state != 'released' OR (release_txid IS NOT NULL AND swept_at IS NULL)),
-    CHECK (state != 'releasing' OR release_expected_txid IS NOT NULL),
-    CHECK (expires_at > held_at)
+    CHECK (
+        state != 'releasing' OR (
+            release_expected_txid IS NOT NULL AND release_graph IS NOT NULL
+            AND release_lease_owner IS NOT NULL AND release_lease_token IS NOT NULL
+            AND release_lease_until IS NOT NULL
+        )
+    ),
+    CHECK (expires_at > held_at),
+    CHECK (updated_at >= held_at)
 );
 
 CREATE TABLE custody_release_inputs (
@@ -289,6 +302,8 @@ CREATE INDEX advances_state_batch_expiry ON advances (state, batch_expiry_kind, 
 CREATE INDEX advances_state_locktime ON advances (state, locktime);
 CREATE INDEX custody_asset ON custody (asset_txid, asset_group_index) WHERE asset_txid IS NOT NULL;
 CREATE INDEX custody_owner ON custody (owner_key, held_at);
+CREATE UNIQUE INDEX custody_release_txid ON custody (release_expected_txid)
+    WHERE release_expected_txid IS NOT NULL;
 CREATE INDEX custody_release_inputs_advance ON custody_release_inputs (advance_id);
 CREATE INDEX custody_state_expiry ON custody (state, expires_at);
 CREATE INDEX fill_reservations_fill ON fill_reservations (fill_id);

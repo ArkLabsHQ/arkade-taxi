@@ -33,7 +33,8 @@ const coordinationGuide = readFileSync(
     new URL("../../../docs/receiver-coordination-js.md", import.meta.url),
     "utf8",
 );
-const examples = [integrationGuide, coordinationGuide].flatMap((guide) =>
+const heldGuide = readFileSync(new URL("../../../docs/held-js.md", import.meta.url), "utf8");
+const examples = [integrationGuide, coordinationGuide, heldGuide].flatMap((guide) =>
     [...guide.matchAll(/^```(?:ts|typescript)\s*\r?\n([\s\S]*?)^```\s*$/gm)].map(
         (match) => match[1],
     ),

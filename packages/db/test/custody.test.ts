@@ -79,11 +79,15 @@ function reclaim(row: Advance = v2(), at = HELD_AT): void {
     );
 }
 
-const claim = (token = "tok-1", at = 1_757_002_000) =>
-    custody.claimRelease("adv-1", "worker-1", token, at, at + 60);
+const SIGNED = JSON.stringify({ arkTx: "signed-ark", checkpoints: ["signed-checkpoint"] });
 
-const bind = (token = "tok-1", inputs = [COIN_A], graph = GRAPH) =>
-    custody.bindReleaseInputs("adv-1", "worker-1", token, inputs, graph, 1_757_002_001);
+const begin = (
+    token = "tok-1",
+    inputs = [COIN_A],
+    at = 1_757_002_000,
+    id = "adv-1",
+    txid = GRAPH,
+) => custody.beginRelease(id, "worker-1", token, at + 60, { inputs, txid, graph: SIGNED }, at);
 
 beforeEach(() => {
     db = new DatabaseCtor(":memory:");
@@ -99,6 +103,7 @@ describe("a reclaim opens the liability", () => {
         expect(custody.get("adv-1")).toEqual({
             advanceId: "adv-1",
             ownerKey: new Uint8Array(32).fill(0xa1),
+            owner: "receiver",
             assetId: ASSET,
             assetUnits: 7n,
             // The reclaim repaid the loaned dust; the payer's sats are the debt.
@@ -109,6 +114,7 @@ describe("a reclaim opens the liability", () => {
             heldAt: HELD_AT,
             expiresAt: DUE,
             releaseInputs: [],
+            updatedAt: HELD_AT,
         });
     });
 
@@ -116,6 +122,7 @@ describe("a reclaim opens the liability", () => {
         reclaim(senderPaid());
         expect(custody.get("sender-paid")).toMatchObject({
             ownerKey: new Uint8Array(32).fill(0xb2),
+            owner: "sender",
             owedSats: 1_000n,
         });
     });
@@ -123,6 +130,13 @@ describe("a reclaim opens the liability", () => {
     it("still owes a receiver-owned recovery to the receiver", () => {
         reclaim();
         expect(custody.get("adv-1")?.ownerKey).toEqual(new Uint8Array(32).fill(0xa1));
+    });
+
+    it("owes an explicitly sender-owned recovery to the sender", () => {
+        reclaim(v2({ recoveryRecipient: "sender" }));
+        expect(custody.byOwner(new Uint8Array(32).fill(0xb2))).toMatchObject([
+            { advanceId: "adv-1", owner: "sender" },
+        ]);
     });
 
     it("owes nothing in sats for a dust-unit covenant", () => {
@@ -189,8 +203,7 @@ describe("liabilities", () => {
 
     it("drops a released or written-off row from the totals", () => {
         reclaim();
-        claim();
-        bind();
+        begin();
         custody.recordReleased("adv-1", "worker-1", "tok-1", GRAPH, 1_757_002_010);
         expect(custody.liabilities()).toEqual({ owedSats: 0n, assets: [], rows: 0 });
 
@@ -201,47 +214,104 @@ describe("liabilities", () => {
 });
 
 describe("release", () => {
-    it("refuses a second release through the compare-and-set", () => {
+    it("refuses a second release through the compare-and-set and keeps the first", () => {
         reclaim();
-        expect(claim().state).toBe("releasing");
-        expect(() => claim("tok-2")).toThrow(CustodyError);
-        expect(() => claim("tok-2")).toThrow(/custody_release_in_progress/);
+        expect(begin().state).toBe("releasing");
+        expect(() => begin("tok-2", [COIN_B])).toThrow(CustodyError);
+        expect(() => begin("tok-2", [COIN_B])).toThrow(/custody_release_in_progress/);
+        expect(custody.get("adv-1")).toMatchObject({
+            releaseInputs: [COIN_A],
+            releaseLease: { token: "tok-1" },
+        });
     });
 
-    it("binds the coins the graph spends, and only against the lease", () => {
+    it("commits the coins, the txid and the signed graph in one step", () => {
         reclaim();
-        claim();
-        expect(bind("tok-9")).toBe(false);
-        expect(bind("tok-1", [COIN_A, COIN_B])).toBe(true);
+        begin("tok-1", [COIN_A, COIN_B]);
         expect(custody.get("adv-1")).toMatchObject({
             releaseExpectedTxid: GRAPH,
             releaseInputs: [COIN_A, COIN_B],
+            releaseLease: { owner: "worker-1", token: "tok-1", until: 1_757_002_060 },
         });
+        expect(custody.releaseGraph("adv-1")).toBe(SIGNED);
         expect(custody.listHeldOutpoints()).toEqual([COIN_A, COIN_B]);
     });
 
-    it("refuses to bind a coin another release already holds", () => {
+    it("refuses a coin another release already holds and leaves the row held", () => {
         reclaim();
         reclaim(v2({ id: "adv-2", outpoint: { txid: "ef".repeat(32), vout: 1 } }));
-        claim();
-        bind();
-        custody.claimRelease("adv-2", "worker-2", "tok-2", 1_757_002_000, 1_757_002_060);
+        begin();
         expect(() =>
-            custody.bindReleaseInputs(
-                "adv-2",
-                "worker-2",
-                "tok-2",
-                [COIN_A],
-                "cd".repeat(32),
-                1_757_002_002,
-            ),
+            begin("tok-2", [COIN_B, COIN_A], 1_757_002_002, "adv-2", "cd".repeat(32)),
         ).toThrow(CustodyReleaseInputConflictError);
+        expect(custody.get("adv-2")).toMatchObject({ state: "held", releaseInputs: [] });
+        expect(custody.releaseGraph("adv-2")).toBeUndefined();
+        expect(custody.listHeldOutpoints()).toEqual([COIN_A]);
+    });
+
+    it("binds a release txid to one row, even once that row is paid", () => {
+        reclaim();
+        reclaim(v2({ id: "adv-2", outpoint: { txid: "ef".repeat(32), vout: 1 } }));
+        begin();
+        expect(() => begin("tok-2", [COIN_B], 1_757_002_002, "adv-2")).toThrow(
+            CustodyReleaseInputConflictError,
+        );
+        expect(custody.recordReleased("adv-1", "worker-1", "tok-1", GRAPH, 1_757_002_010)).toBe(
+            true,
+        );
+        expect(() => begin("tok-2", [COIN_B], 1_757_002_011, "adv-2")).toThrow(
+            CustodyReleaseInputConflictError,
+        );
+        expect(custody.get("adv-2")).toMatchObject({ state: "held", releaseInputs: [] });
+    });
+
+    it.each([
+        ["no signed graph", "release_graph = NULL"],
+        ["a placeholder txid", "release_expected_txid = 'pending'"],
+        ["no lease", "release_lease_owner = NULL"],
+    ])("refuses a releasing row with %s at the schema", (_name, change) => {
+        reclaim();
+        begin();
+        expect(() =>
+            db.prepare(`UPDATE custody SET ${change} WHERE advance_id = 'adv-1'`).run(),
+        ).toThrow(/CHECK constraint failed/);
+    });
+
+    it("moves updatedAt on a state change, never on a lease renewal", () => {
+        reclaim();
+        begin("tok-1", [COIN_A], 1_757_002_000);
+        expect(custody.get("adv-1")?.updatedAt).toBe(1_757_002_000);
+        custody.renewReleaseLease("adv-1", "worker-2", "tok-2", 1_757_002_200, 1_757_002_061);
+        expect(custody.get("adv-1")?.updatedAt).toBe(1_757_002_000);
+        custody.abandonRelease("adv-1", "worker-2", "tok-2", 1_757_002_070);
+        expect(custody.get("adv-1")?.updatedAt).toBe(1_757_002_070);
+    });
+
+    it("lets another worker take over only a lapsed lease", () => {
+        reclaim();
+        begin("tok-1", [COIN_A], 1_757_002_000);
+        expect(custody.lapsedReleases(1_757_002_059)).toEqual([]);
+        expect(
+            custody.renewReleaseLease("adv-1", "worker-2", "tok-2", 1_757_002_200, 1_757_002_059),
+        ).toBe(false);
+        expect(custody.lapsedReleases(1_757_002_061).map((row) => row.advanceId)).toEqual([
+            "adv-1",
+        ]);
+        expect(
+            custody.renewReleaseLease("adv-1", "worker-2", "tok-2", 1_757_002_200, 1_757_002_061),
+        ).toBe(true);
+        expect(custody.lapsedReleases(1_757_002_061)).toEqual([]);
+        expect(custody.recordReleased("adv-1", "worker-1", "tok-1", GRAPH, 1_757_002_062)).toBe(
+            false,
+        );
+        expect(custody.recordReleased("adv-1", "worker-2", "tok-2", GRAPH, 1_757_002_062)).toBe(
+            true,
+        );
     });
 
     it("pays out only against the lease and the graph the owner signed", () => {
         reclaim();
-        claim();
-        bind();
+        begin();
         expect(custody.recordReleased("adv-1", "worker-2", "tok-1", GRAPH, 1)).toBe(false);
         expect(custody.recordReleased("adv-1", "worker-1", "tok-9", GRAPH, 1)).toBe(false);
         expect(custody.recordReleased("adv-1", "worker-1", "tok-1", "cd".repeat(32), 1)).toBe(
@@ -260,22 +330,21 @@ describe("release", () => {
         expect(custody.listHeldOutpoints()).toEqual([]);
     });
 
-    it("returns the row to held and frees its coins when abandoned", () => {
+    it("returns the row to held and frees its coins and graph when abandoned", () => {
         reclaim();
-        claim();
-        bind();
+        begin();
         custody.abandonRelease("adv-1", "worker-1", "tok-1", 1_757_002_005);
         expect(custody.get("adv-1")?.state).toBe("held");
+        expect(custody.releaseGraph("adv-1")).toBeUndefined();
         expect(custody.listHeldOutpoints()).toEqual([]);
-        expect(claim("tok-3").state).toBe("releasing");
+        expect(begin("tok-3").state).toBe("releasing");
     });
 
     it("releases a row past its window that has not been written off", () => {
         reclaim();
         const after = DUE + 1;
-        expect(custody.claimRelease("adv-1", "w", "t", after, after + 60).state).toBe("releasing");
-        expect(custody.bindReleaseInputs("adv-1", "w", "t", [COIN_A], GRAPH, after)).toBe(true);
-        expect(custody.recordReleased("adv-1", "w", "t", GRAPH, after)).toBe(true);
+        expect(begin("t", [COIN_A], after).state).toBe("releasing");
+        expect(custody.recordReleased("adv-1", "worker-1", "t", GRAPH, after)).toBe(true);
     });
 
     it("refuses a release after a write-off, naming the actor and the time", () => {
@@ -283,16 +352,17 @@ describe("release", () => {
         custody.writeOff("adv-1", "ops@example", DUE);
         let thrown: unknown;
         try {
-            custody.claimRelease("adv-1", "w", "t", DUE + 1, DUE + 61);
+            begin("t", [COIN_A], DUE + 1);
         } catch (error) {
             thrown = error;
         }
         expect(thrown).toBeInstanceOf(CustodySweptError);
         expect(thrown).toMatchObject({ code: "custody_swept", actor: "ops@example", at: DUE });
+        expect(custody.listHeldOutpoints()).toEqual([]);
     });
 
     it("refuses a release for an advance with no row", () => {
-        expect(() => claim()).toThrow(/custody_not_found/);
+        expect(() => begin()).toThrow(/custody_not_found/);
     });
 });
 
@@ -327,11 +397,10 @@ describe("the write-off is the only thing that forfeits", () => {
 
     it("refuses to write off a row mid-release or already released", () => {
         reclaim();
-        claim();
+        begin();
         expect(() => custody.writeOff("adv-1", "operator", DUE)).toThrow(
             /custody_release_in_progress/,
         );
-        bind();
         custody.recordReleased("adv-1", "worker-1", "tok-1", GRAPH, 1_757_002_010);
         expect(() => custody.writeOff("adv-1", "operator", DUE)).toThrow(/custody_released/);
     });
@@ -352,8 +421,7 @@ describe("segregation", () => {
 
     it("hands only an in-flight release to the settlement guard", () => {
         reclaim();
-        claim();
-        bind();
+        begin();
         expect(custody.listHeldOutpoints()).toEqual([COIN_A]);
     });
 });
@@ -365,6 +433,19 @@ describe("discovery and alarms", () => {
         expect(custody.byOwner(new Uint8Array(32).fill(0xff))).toEqual([]);
     });
 
+    it("finds each key's rows in its own owner domain only", () => {
+        reclaim();
+        reclaim(senderPaid({ outpoint: { txid: "ee".repeat(32), vout: 1 } }));
+        const receiverKey = new Uint8Array(32).fill(0xa1);
+        const senderKey = new Uint8Array(32).fill(0xb2);
+        const ids = (owner: "sender" | "receiver", keys: Uint8Array[]) =>
+            custody.byOwners(owner, keys).map((row) => row.advanceId);
+        expect(ids("receiver", [receiverKey, senderKey])).toEqual(["adv-1"]);
+        expect(ids("sender", [receiverKey, senderKey])).toEqual(["sender-paid"]);
+        expect(ids("sender", [receiverKey])).toEqual([]);
+        expect(ids("receiver", [])).toEqual([]);
+    });
+
     it("lists the rows nearing their window and nothing else", () => {
         reclaim();
         expect(custody.nearingWindow(DUE - 86_401, 86_400)).toEqual([]);
@@ -374,8 +455,7 @@ describe("discovery and alarms", () => {
     // The restart path: a second process reads the lease back and finishes it.
     it("exposes the lease so another process can complete a release", () => {
         reclaim();
-        claim();
-        bind();
+        begin();
         const reopened = new CustodyRepository(db).get("adv-1")!;
         expect(reopened.releaseLease).toEqual({
             owner: "worker-1",

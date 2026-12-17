@@ -182,3 +182,61 @@ describe("selectOperatorFunding", () => {
         expect(() => select({ spendable: [coin, coin], minReserveSats: 0n })).toThrow();
     });
 });
+
+describe("selectOperatorFunding for owed asset units", () => {
+    const ID = "ab".repeat(34);
+    const carrying = (units: bigint, over: Parameters<typeof fundingCoin>[0] = {}) =>
+        fundingCoin({ ...over, assets: [{ assetId: ID, amount: units }] });
+    const owe = (units: bigint, spendable: ReturnType<typeof fundingCoin>[], requiredSats = 330n) =>
+        select({ spendable, requiredSats, minReserveSats: 0n, asset: { assetId: ID, units } });
+
+    it("takes a coin carrying the owed units and counts its sats", () => {
+        const coin = carrying(7n, { value: 660 });
+        const selection = owe(5n, [coin, fundingCoin({ vout: 1, value: 10_000 })]);
+        expect(selection.inputs).toEqual([coin]);
+        expect(selection.totalValue).toBe(660n);
+    });
+
+    it("tops a sats-poor asset coin up with a plain coin", () => {
+        const coin = carrying(7n, { value: 330 });
+        const plain = fundingCoin({ vout: 1, value: 1_000 });
+        const selection = owe(5n, [plain, coin], 1_330n);
+        expect(selection.inputs).toEqual([coin, plain]);
+        expect(selection.totalValue).toBe(1_330n);
+    });
+
+    it("gathers the owed units across coins", () => {
+        const three = carrying(3n, { vout: 1, value: 400 });
+        const four = carrying(4n, { vout: 2, value: 400 });
+        expect(owe(5n, [three, four]).inputs).toEqual([three, four]);
+    });
+
+    it("keeps a coin that also carries another asset, whose units the change returns", () => {
+        const both = fundingCoin({
+            value: 660,
+            assets: [
+                { assetId: ID, amount: 7n },
+                { assetId: "cd".repeat(34), amount: 9n },
+            ],
+        });
+        expect(owe(5n, [both]).inputs).toEqual([both]);
+    });
+
+    it("refuses when the inventory does not hold the owed units", () => {
+        expect(() => owe(5n, [carrying(4n, { value: 10_000 })])).toThrow(/inventory/);
+    });
+
+    it("never takes a coin carrying only other assets", () => {
+        const other = fundingCoin({
+            value: 10_000,
+            assets: [{ assetId: "cd".repeat(34), amount: 9n }],
+        });
+        expect(() => owe(5n, [other])).toThrow(/inventory/);
+    });
+
+    it("still never funds a plain request from an asset coin", () => {
+        expect(() =>
+            select({ spendable: [carrying(7n, { value: 10_000 })], minReserveSats: 0n }),
+        ).toThrow(/inventory/);
+    });
+});

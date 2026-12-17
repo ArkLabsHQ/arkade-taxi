@@ -38,7 +38,7 @@ interface ResponseSpec {
 interface Parameter {
     name: string;
     in: "path" | "query";
-    required: true;
+    required: boolean;
     description: string;
     schema: Schema;
 }
@@ -190,24 +190,34 @@ const schemas: Record<string, Schema> = {
             unclaimedMode: constant("reclaim"),
         }),
     },
-    InfoResponse: object({
-        protocolVersion: { type: "integer", const: PROTOCOL_VERSION },
-        operatorKey: {
-            ...key32,
-            description: "Payout destination for every covenant repayment; never a signer.",
+    InfoResponse: object(
+        {
+            protocolVersion: { type: "integer", const: PROTOCOL_VERSION },
+            operatorKey: {
+                ...key32,
+                description: "Payout destination for every covenant repayment; never a signer.",
+            },
+            serverKey: {
+                ...key32,
+                description:
+                    "Arkade operator key. Every leaf but the emergency exit names it, tweaked by that leaf's Arkade Script. Check it against the arkd you already trust.",
+            },
+            arkdUrl: str,
+            dust: decimal,
+            vtxoMinAmount: decimal,
+            assetRules: { type: "array", items: ref("AssetRule") },
+            maxPerPaymentTopupSats: decimal,
+            paused: bool,
         },
-        serverKey: {
-            ...key32,
-            description:
-                "Arkade operator key. Every leaf but the emergency exit names it, tweaked by that leaf's Arkade Script. Check it against the arkd you already trust.",
+        {
+            features: {
+                type: "array",
+                items: str,
+                description:
+                    "Optional capabilities. `custody-release/1`: held funds can be collected.",
+            },
         },
-        arkdUrl: str,
-        dust: decimal,
-        vtxoMinAmount: decimal,
-        assetRules: { type: "array", items: ref("AssetRule") },
-        maxPerPaymentTopupSats: decimal,
-        paused: bool,
-    }),
+    ),
     FundingInput: {
         description: "A sender VTXO funding the transfer.",
         ...object(
@@ -576,7 +586,92 @@ const schemas: Record<string, Schema> = {
             { claim: ref("ClaimDescriptor"), spentTxid: txid, failureCode: text },
         ),
     },
-    ClaimsSnapshot: object({ claims: { type: "array", items: ref("ReceiverClaim") } }),
+    Held: {
+        description:
+            "Funds the Taxi holds for a transfer's owner. `receiverAddress` is present exactly when `owner` is `receiver`, `ownerKey` exactly when it is `sender`. Every state is listed, so a missed payout shows its `releaseTxid`.",
+        ...object(
+            {
+                transferId: text,
+                owner: oneOfStrings("receiver", "sender"),
+                state: oneOfStrings("held", "releasing", "released", "forfeit"),
+                owedSats: decimal,
+                fareSats: decimal,
+                neededSats: {
+                    ...decimal,
+                    description: "Sats the owner's coin must bring for the payout to clear dust.",
+                },
+                collectable: bool,
+                expiresAt: unixSeconds,
+                updatedAt: unixSeconds,
+            },
+            {
+                receiverAddress: str,
+                ownerKey: key32,
+                asset: object({ assetId: ref("AssetId"), owedUnits: decimal, fareUnits: decimal }),
+                releaseTxid: txid,
+            },
+        ),
+    },
+    ClaimsSnapshot: {
+        description: "`held` is present exactly when the request named a `sender`.",
+        ...object(
+            { claims: { type: "array", items: ref("ReceiverClaim") } },
+            { held: { type: "array", items: ref("Held") } },
+        ),
+    },
+    CollectRequest: object({
+        ownerCoin: {
+            description:
+                "An unspent coin the owner can spend: the payout's last input, and the script vout 1 pays. A receiver's coin sits at the receiver address; a sender's names the sender key in its spend leaf.",
+            ...object({ txid, vout, tapTree: hex, spendLeaf: hex }),
+        },
+    }),
+    CollectGraph: {
+        description:
+            "The Taxi's unsigned release graph. Check vout 1 pays your coin's script at least your coin's value plus what is owed, then sign your input and its checkpoint.",
+        ...object(
+            {
+                transferId: { ...text, maxLength: 128 },
+                graphId: { ...txid, description: "Digest of the graph; names it on completion." },
+                arkTx: {
+                    ...text,
+                    description:
+                        "base64 PSBT: the Taxi's inputs first, your coin last; the Taxi's change at vout 0, your payout at vout 1.",
+                },
+                checkpoints: {
+                    type: "array",
+                    items: text,
+                    minItems: 2,
+                    maxItems: 256,
+                    description: "base64 PSBTs, one per arkTx input, index-aligned.",
+                },
+                payoutSats: { ...positiveDecimal, description: "Sats vout 1 pays." },
+            },
+            {
+                units: {
+                    ...positiveDecimal,
+                    description: "Asset units vout 1 carries beyond your coin's own.",
+                },
+            },
+        ),
+    },
+    CollectSigned: object({
+        arkTx: {
+            ...text,
+            maxLength: 4000000,
+            description: "The graph's arkTx, your input signed.",
+        },
+        checkpoints: {
+            type: "array",
+            items: { ...text, maxLength: 4000000 },
+            minItems: 2,
+            maxItems: 256,
+            description: "The graph's checkpoints, yours signed.",
+        },
+    }),
+    CollectCompleted: object({
+        txid: { ...txid, description: "The release transaction; vout 1 is yours." },
+    }),
     TransfersSnapshot: object({ transfers: { type: "array", items: ref("TransferStatus") } }),
     RecoveryDeadline: object({
         advanceId: str,
@@ -722,6 +817,7 @@ const examples = {
         ],
         maxPerPaymentTopupSats: "1000",
         paused: false,
+        features: ["custody-release/1"],
     },
     quote: {
         transferId: "adv-1",
@@ -975,6 +1071,30 @@ const examples = {
                 },
             },
         ],
+        held: [
+            {
+                transferId: "adv-2",
+                owner: "sender",
+                ownerKey: "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+                state: "held",
+                owedSats: "200",
+                fareSats: "0",
+                neededSats: "130",
+                collectable: true,
+                expiresAt: 1759592000,
+                updatedAt: 1757000000,
+            },
+        ],
+    },
+    collectGraph: {
+        transferId: "adv-1",
+        graphId: "abababababababababababababababababababababababababababababababab",
+        arkTx: "cHNidP8BAH0CAAAAAQ==",
+        checkpoints: ["cHNidP8BAF4CAAAAAQ==", "cHNidP8BAF4CAAAAAg=="],
+        payoutSats: "1600",
+    },
+    collectCompleted: {
+        txid: "9f3c1f2e7a5b4d6c8e0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60",
     },
     claimsChanged: {
         claims: [
@@ -1109,14 +1229,22 @@ const transfers: Parameter[] = [
         schema: { type: "array", items: str, minItems: 1 },
     },
 ];
-const receivers: Parameter[] = [
+const owners: Parameter[] = [
     {
         name: "receiver",
         in: "query",
-        required: true,
+        required: false,
         description:
-            "Canonical Arkade address on this server's network and server key. Repeat for 1 to 64 unique addresses.",
-        schema: { type: "array", items: str, minItems: 1 },
+            "Canonical Arkade address on this server's network and server key. Repeat it; with `sender`, 1 to 64 unique values in all.",
+        schema: { type: "array", items: str },
+    },
+    {
+        name: "sender",
+        in: "query",
+        required: false,
+        description:
+            "A payer's x-only identity key in lowercase hex. Naming one adds `held` to the response, for both the receivers and the senders named.",
+        schema: { type: "array", items: key32 },
     },
 ];
 
@@ -1332,10 +1460,10 @@ export const openApiDocument: {
         "/v1/claims": {
             get: {
                 tags: ["Claims"],
-                summary: "Active claims for receivers",
+                summary: "Active claims, and funds held for you",
                 description:
-                    "Claims in `locking`, `locked` or `recovering` state. A `locked` claim carries its claim descriptor.",
-                parameters: receivers,
+                    "Claims in `locking`, `locked` or `recovering` state. A `locked` claim carries its claim descriptor. With a `sender`, `held` lists funds the Taxi holds for every receiver and sender named.",
+                parameters: owners,
                 responses: {
                     200: ok("ClaimsSnapshot", examples.claims),
                     400: error("`invalid_receiver_batch`."),
@@ -1344,13 +1472,68 @@ export const openApiDocument: {
                 },
             },
         },
+        "/v1/claims/{id}/collect": {
+            post: {
+                tags: ["Claims"],
+                summary: "Build the payout of funds the Taxi holds for you",
+                description:
+                    "Funds the Taxi holds for a transfer's owner are paid out in one Arkade transaction that also spends a coin of the owner's. Works while the Taxi is paused. Writes nothing: an abandoned graph expires.",
+                parameters: byId("`transferId` of the held funds."),
+                requestBody: body("CollectRequest"),
+                responses: {
+                    200: ok("CollectGraph", examples.collectGraph),
+                    400: error(
+                        "Codes include `invalid_custody_request` and `custody_owner_coin_invalid`.",
+                    ),
+                    404: error("`custody_not_found`."),
+                    409: error(
+                        "Codes include `custody_released`, `custody_swept`, `custody_release_in_progress`, `custody_fare_exceeds_owed` and `custody_change_below_dust`.",
+                    ),
+                    500: internal,
+                    503: error(
+                        "Codes include `not_ready`, `runtime_unsafe`, `custody_release_unavailable`, `custody_release_awaiting_liquidity`, `database_busy` and `shutting_down`.",
+                    ),
+                },
+            },
+        },
+        "/v1/claims/{id}/collect/{graphId}": {
+            post: {
+                tags: ["Claims"],
+                summary: "Sign and submit the payout",
+                parameters: [
+                    ...byId("`transferId` of the held funds."),
+                    {
+                        name: "graphId",
+                        in: "path",
+                        required: true,
+                        description: "`graphId` from the graph.",
+                        schema: txid,
+                    },
+                ],
+                requestBody: body("CollectSigned"),
+                responses: {
+                    200: ok("CollectCompleted", examples.collectCompleted, "Paid."),
+                    400: error(
+                        "Codes include `invalid_custody_request`, `custody_graph_mismatch` and `custody_owner_unsigned`.",
+                    ),
+                    404: error("`custody_not_found`."),
+                    409: error(
+                        "Codes include `custody_released`, `custody_swept`, `custody_release_in_progress`, `custody_release_input_conflict` and `custody_release_stale`. After the last two, request a new graph.",
+                    ),
+                    500: internal,
+                    503: error(
+                        "Codes include `not_ready`, `runtime_unsafe`, `custody_release_unavailable`, `database_busy` and `shutting_down`. `custody_release_unconfirmed` means the payout is committed and the Taxi finishes it: watch the claim rather than collect again.",
+                    ),
+                },
+            },
+        },
         "/v1/claims/events": {
             get: {
                 tags: ["Claims"],
                 summary: "Stream claim changes",
                 description:
-                    "Server-sent events. On connect one `claims-snapshot` event carries the active claims; each `claims-changed` event carries only the claims that changed since, including terminal transitions. Both `data` payloads are `ClaimsSnapshot` JSON. A `heartbeat` event with `{}` data follows every 15 seconds.",
-                parameters: receivers,
+                    "Server-sent events. On connect one `claims-snapshot` event carries the active claims, and `held` when a `sender` is named; each `claims-changed` event carries only the claims and held entries that changed since, including terminal transitions. Both `data` payloads are `ClaimsSnapshot` JSON. A `heartbeat` event with `{}` data follows every 15 seconds. Reconnect for a fresh snapshot: events missed while disconnected are not replayed.",
+                parameters: owners,
                 responses: {
                     200: {
                         description: "Event stream.",

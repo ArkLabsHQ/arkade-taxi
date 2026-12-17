@@ -63,6 +63,8 @@ export interface InfoResponse {
     assetRules: AssetRuleWire[];
     maxPerPaymentTopupSats: string;
     paused: boolean;
+    /** Optional capabilities, such as `custody-release/1`. */
+    features?: string[];
 }
 
 /** A fare on the wire. `assetId` is present exactly when currency is "asset". */
@@ -366,12 +368,68 @@ export interface ReceiverClaimWire {
     failureCode?: string;
 }
 
+export type HeldState = "held" | "releasing" | "released" | "forfeit";
+
+/** Funds the Taxi holds for a transfer's owner: an unclaimed payment it recovered. */
+export interface HeldWire {
+    transferId: string;
+    owner: "receiver" | "sender";
+    /** Receiver rows: the address the payment was for. */
+    receiverAddress?: string;
+    /** Sender rows: the payer's x-only identity key. */
+    ownerKey?: string;
+    state: HeldState;
+    /** Decimal sats owed before the fare. */
+    owedSats: string;
+    /** Decimal sats the fare takes from them. */
+    fareSats: string;
+    /** Decimal sats the owner's coin must bring for the payout to clear the dust floor. */
+    neededSats: string;
+    asset?: { assetId: AssetIdWire; owedUnits: string; fareUnits: string };
+    /** A collect would be accepted now. */
+    collectable: boolean;
+    /** Unix seconds: the end of the window the Taxi guarantees to keep it. */
+    expiresAt: number;
+    releaseTxid?: string;
+    updatedAt: number;
+}
+
+/** `held` is present only when the request named a `sender`. */
 export interface ClaimsSnapshotResponse {
     claims: ReceiverClaimWire[];
+    held?: HeldWire[];
 }
 
 export interface ClaimsChangedEvent {
     claims: ReceiverClaimWire[];
+    held?: HeldWire[];
+}
+
+/** `POST /v1/claims/{id}/collect`: the coin the owner adds as the payout's last input. */
+export interface CollectRequestBody {
+    ownerCoin: { txid: string; vout: number; tapTree: string; spendLeaf: string };
+}
+
+/** The Taxi's unsigned release graph: its change at vout 0, the owner's payout at vout 1. */
+export interface CollectGraphResponse {
+    transferId: string;
+    graphId: string;
+    arkTx: string;
+    checkpoints: string[];
+    /** Decimal sats vout 1 pays. */
+    payoutSats: string;
+    /** Decimal asset units vout 1 carries beyond the owner coin's own. */
+    units?: string;
+}
+
+/** `POST /v1/claims/{id}/collect/{graphId}`: the graph with the owner's input signed. */
+export interface CollectSignedBody {
+    arkTx: string;
+    checkpoints: string[];
+}
+
+export interface CollectCompletedResponse {
+    txid: string;
 }
 
 export interface TransferStatusResponse {

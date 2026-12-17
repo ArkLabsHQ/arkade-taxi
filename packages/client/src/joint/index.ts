@@ -33,6 +33,21 @@ export {
     type FillOwnerKeys,
 } from "./fillSigning";
 export {
+    CUSTODY_TEMPLATE,
+    prepareCustodySubmission,
+    sealCustodyGraph,
+    signCustodyGraph,
+    type CustodyOwner,
+    type CustodyOwnerKeys,
+} from "./custodySigning";
+export {
+    deriveJointInputs,
+    deriveJointOutputs,
+    JointGraphDerivationError,
+    type DerivedJointOutput,
+    type DerivedJointOutputAsset,
+} from "./jointGraphDerivation";
+export {
     createOperatorSubmitter,
     observeSubmission,
     submitToOperator,

@@ -26,6 +26,8 @@ import type {
 import {
     decodeClaimsChanged,
     decodeClaimsSnapshot,
+    decodeCollectCompleted,
+    decodeCollectGraph,
     decodeInfo,
     decodeLockup,
     decodeQuote,
@@ -37,6 +39,7 @@ import {
 } from "@arkade-taxi/client";
 import { openApiDocument, type Schema } from "../src/openapi";
 import { createRoutes, operationalSnapshot, type RouteDeps } from "../src/routes";
+import type { CollectDeps } from "../src/collect";
 import { FakeLockupBuilder } from "../src/quotes";
 import { FakeSponsoredLockupBuilder } from "../src/sponsoredQuotes";
 import { ServiceError } from "../src/errors";
@@ -52,7 +55,9 @@ import {
     config,
     EXPIRY_HEIGHT,
     fundingCoin,
+    heldRecord,
     MemoryAdvances,
+    memoryCustody,
     NOW,
     operatorKey,
     policy as basePolicy,
@@ -357,6 +362,72 @@ describe("receiver claim routes", () => {
         });
         expect(reads).toHaveBeenCalledTimes(1);
         expect(reads.mock.calls[0]![0]).toHaveLength(2);
+    });
+
+    it("adds held funds for every owner named once a sender opts in", async () => {
+        const router = createRoutes({
+            ...deps(),
+            custody: memoryCustody([
+                heldRecord({ advanceId: "mine" }),
+                heldRecord({ advanceId: "for-bob", owner: "receiver", ownerKey: receiverKey }),
+            ]),
+        });
+        const owners = new URLSearchParams([
+            ["receiver", receiverAddress],
+            ["sender", bytesToHex(senderKey)],
+        ]);
+        const body = (await (await router.request(`/v1/claims?${owners}`)).json()) as {
+            held: { transferId: string }[];
+        };
+        expect(body.held.map(({ transferId }) => transferId)).toEqual(["for-bob", "mine"]);
+        expect(await (await router.request(claimsUrl("/v1/claims"))).json()).toEqual({
+            claims: [],
+        });
+    });
+
+    it("streams a payout on the claim stream a sender opened alone", async () => {
+        const rows = [heldRecord()];
+        const controller = new AbortController();
+        const response = await createRoutes({ ...deps(), custody: memoryCustody(rows) }).request(
+            `/v1/claims/events?sender=${bytesToHex(senderKey)}`,
+            { signal: controller.signal },
+        );
+        const reader = response.body!.getReader();
+        const read = async () => new TextDecoder().decode((await reader.read()).value);
+        try {
+            expect(await read()).toContain('"held":[{"transferId":"held-1"');
+            rows[0] = heldRecord({ state: "released", releaseTxid: "ab".repeat(32) });
+            const next = read();
+            await vi.advanceTimersByTimeAsync(250);
+            expect(await next).toContain(
+                `event: claims-changed\ndata: {"claims":[],"held":[{"transferId":"held-1"`,
+            );
+        } finally {
+            controller.abort();
+            await reader.cancel();
+        }
+    });
+
+    it("drops the claim subscription when the held one cannot start", async () => {
+        const off = vi.fn();
+        const router = createRoutes({
+            ...deps(),
+            claimFeed: { subscribe: () => off },
+            heldFeed: {
+                subscribe: () => {
+                    throw new Error("held feed is closed");
+                },
+            },
+            custody: memoryCustody([]),
+        });
+        const owners = new URLSearchParams([
+            ["receiver", receiverAddress],
+            ["sender", bytesToHex(senderKey)],
+        ]);
+        const reader = (await router.request(`/v1/claims/events?${owners}`)).body!.getReader();
+        await reader.read();
+        expect(await reader.read()).toEqual({ done: true, value: undefined });
+        expect(off).toHaveBeenCalledOnce();
     });
 
     it("returns an empty snapshot when the receiver has no active claims", async () => {
@@ -1074,6 +1145,14 @@ describe("GET /v1/info", () => {
             arkdUrl: "http://localhost:7070",
         });
         expect(Object.keys(body).filter((key) => /emulator/i.test(key))).toEqual([]);
+    });
+
+    it("advertises custody release only where a releaser is wired", async () => {
+        const collect = { releaser: {} } as unknown as CollectDeps;
+        const info = (await (
+            await createRoutes({ ...deps(), collect }).request("/v1/info")
+        ).json()) as InfoResponse;
+        expect(info.features).toEqual(["custody-release/1"]);
     });
 
     it("advertises no rules when the operator has stated none", async () => {
@@ -2519,6 +2598,54 @@ describe("exposure cap across flows", () => {
     });
 });
 
+describe("collect routes", () => {
+    const collectApp = (blockers: string[], collect?: CollectDeps) => {
+        const d = deps({ paused: true });
+        return createRoutes({
+            ...d,
+            ...(collect ? { collect } : {}),
+            runtime: { ...d.runtime, safety: () => ({ ...d.runtime.safety(), blockers }) },
+        });
+    };
+    const collect = { releaser: { prepare: vi.fn(), complete: vi.fn() } } as unknown as CollectDeps;
+    const send = async (router: ReturnType<typeof createRoutes>, path: string) => {
+        const res = await router.request(path, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: "{}",
+        });
+        return { status: res.status, code: ((await res.json()) as ErrorResponse).code };
+    };
+
+    it("pays out while paused and short of reserve: those gate only new business (D2)", async () => {
+        const router = collectApp(["operator_reserve_low", "vtxo_expiry_headroom"], collect);
+        for (const path of [
+            "/v1/claims/adv-1/collect",
+            `/v1/claims/adv-1/collect/${"ab".repeat(32)}`,
+        ])
+            expect(await send(router, path)).toEqual({
+                status: 400,
+                code: "invalid_custody_request",
+            });
+    });
+
+    it("refuses while the Taxi cannot see its own state", async () => {
+        expect(
+            await send(collectApp(["runtime_stopped"], collect), "/v1/claims/adv-1/collect"),
+        ).toEqual({
+            status: 503,
+            code: "not_ready",
+        });
+    });
+
+    it("answers custody_release_unavailable where no releaser is wired", async () => {
+        expect(await send(collectApp([]), "/v1/claims/adv-1/collect")).toEqual({
+            status: 503,
+            code: "custody_release_unavailable",
+        });
+    });
+});
+
 describe("API documentation", () => {
     const mismatches = (value: unknown, schema: Schema, at = "$"): string[] => {
         if (schema.$ref)
@@ -2614,6 +2741,8 @@ describe("API documentation", () => {
             "GET /v1/claims 200": decodeClaimsSnapshot,
             "GET /v1/claims/events 200 claims-snapshot": decodeClaimsSnapshot,
             "GET /v1/claims/events 200 claims-changed": decodeClaimsChanged,
+            "POST /v1/claims/{id}/collect 200": decodeCollectGraph,
+            "POST /v1/claims/{id}/collect/{graphId} 200": decodeCollectCompleted,
         };
         const eventSchemas: Record<string, Schema> = {
             "claims-snapshot": { $ref: "#/components/schemas/ClaimsSnapshot" },

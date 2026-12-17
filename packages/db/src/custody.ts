@@ -18,6 +18,9 @@ export type CustodyState = "held" | "releasing" | "released" | "forfeit";
 export interface CustodyRecord {
     advanceId: string;
     ownerKey: Uint8Array;
+    /** Which recovery owner `ownerKey` names: the receiver's address key, or the
+     * sender's signing identity. An advance with no recovery term is the sender's. */
+    owner: "sender" | "receiver";
     assetId?: AssetIdRef;
     /** Units owed, before the covenant's committed fare. */
     assetUnits?: bigint;
@@ -40,6 +43,8 @@ export interface CustodyRecord {
     /** A write-off: the time and the operator who did it, never a transaction. */
     sweptAt?: number;
     sweptActor?: string;
+    /** The last state change; a lease renewal is not one. */
+    updatedAt: number;
 }
 
 /** Owed totals, for the operator surface and the lending gate. */
@@ -89,9 +94,25 @@ export class CustodyReleaseInputConflictError extends Error {
     }
 }
 
+/** What a release commits to once the owner has signed. */
+export interface ReleaseCommitment {
+    inputs: readonly Outpoint[];
+    txid: string;
+    /** The fully signed graph as JSON, resubmitted unchanged after a crash. */
+    graph: string;
+}
+
+const FENCED_TABLES = [
+    "operator_input_reservations",
+    "receive_quote_reservations",
+    "proceeds_inputs",
+    "fill_reservations",
+] as const;
+
 interface Row {
     advance_id: string;
     owner_key: Buffer;
+    recovery_recipient: "sender" | "receiver" | null;
     asset_txid: Buffer | null;
     asset_group_index: bigint | null;
     asset_units: bigint | null;
@@ -110,12 +131,15 @@ interface Row {
     released_at: bigint | null;
     swept_at: bigint | null;
     swept_actor: string | null;
+    updated_at: bigint;
 }
 
-const COLUMNS = `advance_id, owner_key, asset_txid, asset_group_index, asset_units, owed_sats,
+const COLUMNS = `advance_id, owner_key,
+    (SELECT recovery_recipient FROM advances WHERE advances.id = custody.advance_id)
+        AS recovery_recipient, asset_txid, asset_group_index, asset_units, owed_sats,
     loan_sats, fare_currency, fare_units, state, held_at, expires_at, release_expected_txid,
     release_lease_owner, release_lease_token, release_lease_until, release_txid, released_at,
-    swept_at, swept_actor`;
+    swept_at, swept_actor, updated_at`;
 
 const txid = (value: string, what: string): string => {
     if (!/^[0-9a-f]{64}$/.test(value)) throw new Error(`custody: invalid ${what}`);
@@ -154,8 +178,8 @@ export function openCustodyRow(
     db.prepare(
         `INSERT OR IGNORE INTO custody (advance_id, owner_key, asset_txid, asset_group_index,
             asset_units, owed_sats, loan_sats, fare_currency, fare_units, state, held_at,
-            expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?)`,
+            expires_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?, ?)`,
     ).run(
         advance.id,
         advance.recoveryRecipient === "receiver" ? advance.receiverKey : advance.senderKey,
@@ -170,6 +194,7 @@ export function openCustodyRow(
         advance.receiverFare?.units ?? null,
         clock(at, "reclaim clock"),
         clock(at, "reclaim clock") + windowSeconds,
+        at,
     );
 }
 
@@ -205,6 +230,21 @@ export class CustodyRepository {
             .map((row) => this.#decode(row));
     }
 
+    /** Rows each key owns in its own domain: a receiver's address key never finds a sender row. */
+    byOwners(owner: CustodyRecord["owner"], keys: readonly Uint8Array[]): CustodyRecord[] {
+        assertNativeAccess(this.db);
+        if (!keys.length) return [];
+        return this.db
+            .prepare<Uint8Array[], Row>(
+                `SELECT ${COLUMNS} FROM custody WHERE owner_key IN (${keys.map(() => "?").join(", ")})
+                 ORDER BY updated_at, advance_id`,
+            )
+            .safeIntegers(true)
+            .all(...keys)
+            .map((row) => this.#decode(row))
+            .filter((row) => row.owner === owner);
+    }
+
     listActive(): CustodyRecord[] {
         assertNativeAccess(this.db);
         return this.db
@@ -220,7 +260,7 @@ export class CustodyRepository {
     /**
      * Only the coins an in-flight release graph spends. A `held` row binds no
      * coin at all — it is a claim on inventory, which the SDK must stay free to
-     * renew — so this feeds the settlement guard and never the funding selector.
+     * renew — so nothing else is withheld from settlement or the other flows.
      */
     listHeldOutpoints(): Outpoint[] {
         assertNativeAccess(this.db);
@@ -261,21 +301,27 @@ export class CustodyRepository {
     }
 
     /**
-     * The single compare-and-set before any payout, and before any coin is
-     * chosen: nothing else moves a row out of `held`, so two concurrent
-     * releases cannot both reach the funding selector. A refusal does not
-     * consume the row (spec 5.5).
+     * The single compare-and-set before any payout, run only once the owner has
+     * signed: it claims the row, fences its coins from every other flow, binds
+     * them and stores the fully signed graph, all in one transaction. Nothing is
+     * written earlier, so an abandoned request parks no coin, and a refusal does
+     * not consume the row (spec 5.5). The outpoint primary key fences two
+     * releases apart; the selection-layer union cannot close either race.
      */
-    claimRelease(
+    beginRelease(
         advanceId: string,
         owner: string,
         token: string,
-        now: number,
         until: number,
+        commitment: ReleaseCommitment,
+        now: number,
     ): CustodyRecord {
         assertNativeAccess(this.db);
         clock(now, "release clock");
         clock(until, "release lease deadline");
+        txid(commitment.txid, "expected release txid");
+        const bound = commitment.inputs.map((input) => point(input, "release input"));
+        if (!bound.length) throw new Error("custody: release binds no input");
         return this.db
             .transaction(() => {
                 const current = this.get(advanceId);
@@ -284,67 +330,102 @@ export class CustodyRepository {
                     throw new CustodySweptError(advanceId, current.sweptActor!, current.sweptAt);
                 if (current.state === "released")
                     throw new CustodyError("custody_released", advanceId);
-                // 'pending' holds the CHECK until the graph exists: the coins are
-                // chosen only after this row is won.
+                if (current.state !== "held")
+                    throw new CustodyError("custody_release_in_progress", advanceId);
+                for (const input of bound)
+                    for (const table of FENCED_TABLES)
+                        if (
+                            this.db
+                                .prepare(
+                                    `SELECT 1 FROM ${table} WHERE outpoint_txid = ? AND outpoint_vout = ?`,
+                                )
+                                .get(input.txid, input.vout)
+                        )
+                            throw new CustodyReleaseInputConflictError();
+                // A paid row keeps its txid, so equal rows can never both claim one payout.
+                if (
+                    this.db
+                        .prepare("SELECT 1 FROM custody WHERE release_expected_txid = ?")
+                        .get(commitment.txid)
+                )
+                    throw new CustodyReleaseInputConflictError();
                 const changed = this.db
                     .prepare(
                         `UPDATE custody SET state = 'releasing', release_lease_owner = ?,
                          release_lease_token = ?, release_lease_until = ?,
-                         release_expected_txid = 'pending'
-                         WHERE advance_id = ? AND state = 'held' AND swept_at IS NULL
-                         AND (release_lease_until IS NULL OR release_lease_until < ?)`,
+                         release_expected_txid = ?, release_graph = ?, updated_at = ?
+                         WHERE advance_id = ? AND state = 'held' AND swept_at IS NULL`,
                     )
-                    .run(owner, token, until, advanceId, now).changes;
+                    .run(
+                        owner,
+                        token,
+                        until,
+                        commitment.txid,
+                        commitment.graph,
+                        now,
+                        advanceId,
+                    ).changes;
                 if (changed !== 1) throw new CustodyError("custody_release_in_progress", advanceId);
-                return this.get(advanceId)!;
-            })
-            .immediate();
-    }
-
-    /**
-     * Binds the coins the release graph spends, once selected. The outpoint
-     * primary key is the fence: two releases cannot bind one coin, and the
-     * selection-layer union cannot close that race.
-     */
-    bindReleaseInputs(
-        advanceId: string,
-        owner: string,
-        token: string,
-        inputs: readonly Outpoint[],
-        expectedTxid: string,
-        at: number,
-    ): boolean {
-        assertNativeAccess(this.db);
-        txid(expectedTxid, "expected release txid");
-        clock(at, "release clock");
-        const bound = inputs.map((input) => point(input, "release input"));
-        if (!bound.length) throw new Error("custody: release binds no input");
-        return this.db
-            .transaction(() => {
-                const changed = this.db
-                    .prepare(
-                        `UPDATE custody SET release_expected_txid = ?
-                         WHERE advance_id = ? AND state = 'releasing' AND release_lease_owner = ?
-                         AND release_lease_token = ? AND swept_at IS NULL`,
-                    )
-                    .run(expectedTxid, advanceId, owner, token).changes;
-                if (changed !== 1) return false;
-                this.db
-                    .prepare("DELETE FROM custody_release_inputs WHERE advance_id = ?")
-                    .run(advanceId);
                 const insert = this.db.prepare(
                     "INSERT INTO custody_release_inputs VALUES (?, ?, ?, ?)",
                 );
                 for (const input of bound) {
                     try {
-                        insert.run(input.txid, input.vout, advanceId, at);
+                        insert.run(input.txid, input.vout, advanceId, now);
                     } catch {
                         throw new CustodyReleaseInputConflictError();
                     }
                 }
-                return true;
+                return this.get(advanceId)!;
             })
             .immediate();
+    }
+
+    /** The graph a release committed to, byte for byte, for resubmission. */
+    releaseGraph(advanceId: string): string | undefined {
+        assertNativeAccess(this.db);
+        return (
+            this.db
+                .prepare<[string], { release_graph: string | null }>(
+                    "SELECT release_graph FROM custody WHERE advance_id = ? AND state = 'releasing'",
+                )
+                .get(advanceId)?.release_graph ?? undefined
+        );
+    }
+
+    /** `releasing` rows no live lease holds: a crash or a lost lease left them. */
+    lapsedReleases(now: number): CustodyRecord[] {
+        assertNativeAccess(this.db);
+        return this.db
+            .prepare<[number], Row>(
+                `SELECT ${COLUMNS} FROM custody WHERE state = 'releasing'
+                 AND release_lease_until < ? ORDER BY release_lease_until, advance_id`,
+            )
+            .safeIntegers(true)
+            .all(clock(now, "release clock"))
+            .map((row) => this.#decode(row));
+    }
+
+    /** Takes over a lapsed lease, so another worker can finish the release. */
+    renewReleaseLease(
+        advanceId: string,
+        owner: string,
+        token: string,
+        until: number,
+        now: number,
+    ): boolean {
+        assertNativeAccess(this.db);
+        clock(now, "release clock");
+        clock(until, "release lease deadline");
+        return (
+            this.db
+                .prepare(
+                    `UPDATE custody SET release_lease_owner = ?, release_lease_token = ?,
+                     release_lease_until = ?
+                     WHERE advance_id = ? AND state = 'releasing' AND release_lease_until < ?`,
+                )
+                .run(owner, token, until, advanceId, now).changes === 1
+        );
     }
 
     /** Records the payout, and only against the lease and the exact graph the
@@ -365,12 +446,12 @@ export class CustodyRepository {
                     .prepare(
                         `UPDATE custody SET state = 'released', release_txid = ?, released_at = ?,
                          release_lease_owner = NULL, release_lease_token = NULL,
-                         release_lease_until = NULL
+                         release_lease_until = NULL, updated_at = ?
                          WHERE advance_id = ? AND state = 'releasing' AND release_lease_owner = ?
                          AND release_lease_token = ? AND release_expected_txid = ?
                          AND swept_at IS NULL`,
                     )
-                    .run(releaseTxid, at, advanceId, owner, token, releaseTxid).changes;
+                    .run(releaseTxid, at, at, advanceId, owner, token, releaseTxid).changes;
                 if (changed !== 1) return false;
                 this.db
                     .prepare("DELETE FROM custody_release_inputs WHERE advance_id = ?")
@@ -390,11 +471,11 @@ export class CustodyRepository {
                     .prepare(
                         `UPDATE custody SET state = 'held', release_lease_owner = NULL,
                          release_lease_token = NULL, release_lease_until = NULL,
-                         release_expected_txid = NULL
+                         release_expected_txid = NULL, release_graph = NULL, updated_at = ?
                          WHERE advance_id = ? AND state = 'releasing' AND release_lease_owner = ?
                          AND release_lease_token = ?`,
                     )
-                    .run(advanceId, owner, token).changes;
+                    .run(at, advanceId, owner, token).changes;
                 if (changed === 1)
                     this.db
                         .prepare("DELETE FROM custody_release_inputs WHERE advance_id = ?")
@@ -427,10 +508,11 @@ export class CustodyRepository {
                     throw new CustodyError("custody_window_open", advanceId);
                 const changed = this.db
                     .prepare(
-                        `UPDATE custody SET state = 'forfeit', swept_actor = ?, swept_at = ?
+                        `UPDATE custody SET state = 'forfeit', swept_actor = ?, swept_at = ?,
+                         updated_at = ?
                          WHERE advance_id = ? AND state = 'held' AND swept_at IS NULL`,
                     )
-                    .run(actor, at, advanceId).changes;
+                    .run(actor, at, at, advanceId).changes;
                 if (changed !== 1) throw new CustodyError("custody_release_in_progress", advanceId);
                 this.#policy.recordOperation("custody-write-off", actor);
             })
@@ -465,6 +547,7 @@ export class CustodyRepository {
         return {
             advanceId: r.advance_id,
             ownerKey: Uint8Array.from(r.owner_key),
+            owner: r.recovery_recipient === "receiver" ? "receiver" : "sender",
             ...(r.asset_txid !== null
                 ? {
                       assetId: {
@@ -501,6 +584,7 @@ export class CustodyRepository {
             ...(r.swept_actor !== null
                 ? { sweptActor: r.swept_actor, sweptAt: Number(r.swept_at) }
                 : {}),
+            updatedAt: Number(r.updated_at),
         };
     }
 }
