@@ -13,7 +13,7 @@ import {
     type TaxiClient,
 } from "../index";
 import { hex } from "@scure/base";
-import { FIRST_RETRY_MS, MAX_RETRY_MS, feedClosed } from "../client";
+import { FIRST_RETRY_MS, MAX_RECEIVER_BATCH, MAX_RETRY_MS, feedClosed } from "../client";
 import { taxiClient, boundedFetch, type ArkadeContext } from "./context";
 import type { RememberedTaxi, TaxiActivity } from "./activity";
 
@@ -121,11 +121,11 @@ type Skip =
 const triage = (
     claim: ReceiverClaim,
     taxis: readonly RememberedTaxi[],
-    receiverAddress: string,
+    receiverAddresses: ReadonlySet<string>,
 ): Skip | RememberedTaxi => {
     const descriptor = claim.claim;
     if (claim.state !== "locked" || !claim.claimable || !descriptor) return "not-claimable";
-    if (claim.receiverAddress !== receiverAddress) return "not-this-wallet";
+    if (!receiverAddresses.has(claim.receiverAddress)) return "not-this-wallet";
     const taxi = taxis.find(({ operatorKey }) => operatorKey === descriptor.params.operatorKey);
     if (!taxi) return "other-operator";
     const { receiverFare, claimMode, recoveryRecipient } = descriptor.params;
@@ -201,7 +201,7 @@ export const taxiActivityFromOffer = ({
 export interface ClaimWatch {
     initialOffers?: readonly VerifiedClaim[];
     taxis: readonly RememberedTaxi[];
-    receiverAddress: string;
+    receiverAddresses: readonly string[];
     clientFor: (url: string) => ClaimClient;
     /** The running context's keys; the operator key is the remembered Taxi's, never its feed's. */
     trust: Omit<IncomingClaimTrust, "operatorKey">;
@@ -212,14 +212,15 @@ export interface ClaimWatch {
     onError?: (error: unknown, message?: string) => void;
 }
 
-/** Subscribe to each Taxi's claims for this wallet, one stream per URL; returns the unsubscribe. */
+/** Subscribe to each Taxi's claims for these addresses, 64 a stream; returns the unsubscribe. */
 export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
     const reportError = watch.onError ?? console.error;
+    const addresses = new Set(watch.receiverAddresses);
     const verified = new Map<string, VerifiedClaim>(
         (watch.initialOffers ?? [])
             .filter(
                 (offer) =>
-                    offer.claim.receiverAddress === watch.receiverAddress &&
+                    addresses.has(offer.claim.receiverAddress) &&
                     watch.taxis.some(
                         (taxi) =>
                             taxi.url === offer.taxi.url &&
@@ -229,7 +230,8 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
             )
             .map((offer) => [offerKey(offer), offer]),
     );
-    const verifying = new Set<string>();
+    // Keyed like `verified`, to the claim's address: a snapshot sweeps only its own stream's.
+    const verifying = new Map<string, string>();
     const withdrawnDuringVerification = new Set<string>();
     let stopped = false;
 
@@ -242,7 +244,7 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
         if (stopped) return;
         const id = claim.transferId;
         const key = claimKey(url, id);
-        const taxi = triage(claim, taxis, watch.receiverAddress);
+        const taxi = triage(claim, taxis, addresses);
         if (taxi === "not-claimable") {
             if (verifying.has(key)) withdrawnDuringVerification.add(key);
             if (verified.delete(key)) watch.onGone(key);
@@ -260,7 +262,7 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
         if (known) return watch.onOffer(known);
         if (verifying.has(key)) return;
         withdrawnDuringVerification.delete(key);
-        verifying.add(key);
+        verifying.set(key, claim.receiverAddress);
         let transfer: CovenantTransfer;
         try {
             transfer = await client.verifyIncomingClaim(
@@ -280,8 +282,13 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
         watch.onOffer(offer);
     };
 
-    const follow = (url: string, taxis: readonly RememberedTaxi[]): (() => void) => {
+    const follow = (
+        url: string,
+        taxis: readonly RememberedTaxi[],
+        receiverAddresses: readonly string[],
+    ): (() => void) => {
         const client = watch.clientFor(url);
+        const own = new Set(receiverAddresses);
         const onClaims = ({ claims }: { claims: ReceiverClaim[] }) => {
             if (stopped) return;
             for (const claim of claims) consider(url, taxis, client, claim).catch(reportError);
@@ -293,20 +300,25 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
         const subscribe = () => {
             try {
                 unsubscribe = client.subscribeClaims({
-                    receiverAddresses: [watch.receiverAddress],
+                    receiverAddresses,
                     onSnapshot: (snapshot) => {
                         if (stopped) return;
                         outage = false;
                         delay = FIRST_RETRY_MS;
-                        // A snapshot is every active claim, so a verified one it leaves out ended while the feed was down.
+                        // A snapshot is every active claim of its addresses, so a verified one it leaves out ended while the feed was down.
                         const listed = new Set(
                             snapshot.claims.map((claim) => claimKey(url, claim.transferId)),
                         );
-                        for (const key of verifying)
-                            if (key.startsWith(`${url} `) && !listed.has(key))
+                        for (const [key, address] of verifying)
+                            if (own.has(address) && key.startsWith(`${url} `) && !listed.has(key))
                                 withdrawnDuringVerification.add(key);
                         for (const [key, offer] of verified)
-                            if (offer.taxi.url === url && !listed.has(key) && verified.delete(key))
+                            if (
+                                offer.taxi.url === url &&
+                                own.has(offer.claim.receiverAddress) &&
+                                !listed.has(key) &&
+                                verified.delete(key)
+                            )
                                 watch.onGone(key);
                         onClaims(snapshot);
                     },
@@ -337,7 +349,11 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
 
     const byUrl = new Map<string, RememberedTaxi[]>();
     for (const taxi of watch.taxis) byUrl.set(taxi.url, [...(byUrl.get(taxi.url) ?? []), taxi]);
-    const stops = [...byUrl].map(([url, taxis]) => follow(url, taxis));
+    const batched = [...addresses];
+    const stops: (() => void)[] = [];
+    for (const [url, taxis] of byUrl)
+        for (let i = 0; i < batched.length; i += MAX_RECEIVER_BATCH)
+            stops.push(follow(url, taxis, batched.slice(i, i + MAX_RECEIVER_BATCH)));
 
     return () => {
         stopped = true;
@@ -466,7 +482,7 @@ export const createClaimWatch = (args: {
     serverUnrollScript: string;
     fetch?: typeof fetch;
     taxis: readonly RememberedTaxi[];
-    receiverAddress: string;
+    receiverAddresses: readonly string[];
     initialOffers?: ClaimWatch["initialOffers"];
     onOffer: ClaimWatch["onOffer"];
     onGone: ClaimWatch["onGone"];

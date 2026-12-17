@@ -181,7 +181,7 @@ describe("Taxi exact sub-dust payment on arkade-regtest", () => {
                 arkdUrl: ARK_URL,
                 serverUnrollScript: hex.encode(sender.serverUnrollScript.script),
                 taxis: [{ network, url: TAXI_URL, operatorKey: info.operatorKey }],
-                receiverAddress: await receiver.getAddress(),
+                receiverAddresses: [await receiver.getAddress()],
                 onOffer: (verified) => {
                     offer = verified;
                 },
