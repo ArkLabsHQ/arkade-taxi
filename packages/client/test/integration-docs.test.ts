@@ -138,6 +138,14 @@ describe("JavaScript integration guide", () => {
         );
     });
 
+    it("opens Alice's status stream before her lockup can move funds", () => {
+        const alice = examples.find((code) => code.includes("function sendUsdt"))!;
+        expect(alice.indexOf("subscribeTransfers(")).toBeGreaterThan(0);
+        expect(alice.indexOf("subscribeTransfers(")).toBeLessThan(
+            alice.indexOf("prepareAndSubmitLockup("),
+        );
+    });
+
     it("keeps the primary flows compact and links the complete durable adapter", () => {
         expect(integrationGuide.trimEnd().split(/\r?\n/).length).toBeLessThanOrEqual(320);
         const bob = examples.find((code) => code.startsWith("// receiver.ts"))!;

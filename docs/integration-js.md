@@ -99,14 +99,15 @@ export async function sendUsdt(wallet: IWallet, { onStatus, onError, ...policy }
             minLocktime: policy.minLocktime,
         },
     });
-    const lockup = await taxi.prepareAndSubmitLockup(verified, wallet.identity);
     const unsubscribe = taxi.subscribeTransfers({
         transferIds: [verified.quote.transferId],
         onSnapshot: ({ transfers }) => transfers.forEach(onStatus),
         onChanged: ({ transfers }) => transfers.forEach(onStatus),
         onError,
     });
-    return { verified, lockup, unsubscribe };
+    const lockup = taxi.prepareAndSubmitLockup(verified, wallet.identity);
+    lockup.catch(unsubscribe);
+    return { verified, lockup: await lockup, unsubscribe };
 }
 ```
 
@@ -236,11 +237,11 @@ a rejected quote. `TaxiError.code` identifies HTTP, transport, malformed-respons
 and service failures. Invalid addresses and incomplete funding evidence fail
 locally before a quote request. Input-conversion errors are ordinary errors.
 
-SSE decoding rejects a malformed batch as a whole and calls `onError`. Transport errors also reach
-that callback; the browser's EventSource reconnects and receives a fresh complete snapshot. There is
-no durable event replay log. Node needs a compatible `eventSourceFactory` when EventSource is
-unavailable. A UI replaces its active inbox on snapshots and applies changed records, including
-terminal ones, to remove completed claims. Each stream sends a `heartbeat` event every 15 seconds.
+SSE decoding rejects a malformed batch as a whole and calls `onError`, as do transport errors. There
+is no replay log: EventSource reconnects a dropped stream, which resends a full snapshot, but a
+refused one (a non-200, such as a proxy's 502) stays closed until you subscribe again. Node needs an
+`eventSourceFactory` without a global EventSource. A UI replaces its inbox on snapshots and applies
+changed records, terminal ones too. Streams send a `heartbeat` every 15 seconds.
 
 `CovenantSpendAmbiguousError.expectedTxid` identifies a spend that may already have reached arkd.
 Persist it and observe that exact transaction and outpoint before recovery; do not blindly rebuild
@@ -257,10 +258,9 @@ endpoints; covenant spends go directly through the public SDK providers.
 
 ### Trust facts
 
-Obtain the Arkade operator key independently from the arkd your wallet already
-trusts, or a pinned deployment configuration. Decode its compressed
-`signerPubkey` to the 32-byte x-only form. Never copy Taxi's `/v1/info`
-keys into the trusted fields. Bob also pins Taxi's operator repayment key.
+Obtain the Arkade operator key independently from the arkd your wallet already trusts, or a pinned
+deployment configuration. Decode its compressed `signerPubkey` to the 32-byte x-only form. Never
+copy Taxi's `/v1/info` keys into the trusted fields. Bob also pins Taxi's operator repayment key.
 The address HRP and embedded server key must agree with these trusted facts.
 
 Validate the trusted service's `checkpointTapscript` using
