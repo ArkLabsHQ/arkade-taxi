@@ -1,4 +1,10 @@
-import { Transaction, verifyTapscriptSignatures, type VirtualCoin } from "@arkade-os/sdk";
+import {
+    MultisigTapscript,
+    Transaction,
+    VtxoScript,
+    verifyTapscriptSignatures,
+    type VirtualCoin,
+} from "@arkade-os/sdk";
 import { assessSolvency, type CustodySolvency, type Outpoint } from "@arkade-taxi/core";
 import type { JointGraph } from "@arkade-taxi/client";
 import { CustodyError, CustodySweptError, type CustodyRecord } from "@arkade-taxi/db";
@@ -12,6 +18,7 @@ export type CustodyReleaseCode =
     | "custody_change_below_dust"
     | "custody_fare_exceeds_owed"
     | "custody_graph_mismatch"
+    | "custody_owner_coin_invalid"
     | "custody_owner_unsigned"
     | "custody_release_unconfirmed";
 
@@ -46,7 +53,7 @@ export interface CustodyReleasePlan {
     /** What the Taxi's own inputs must cover: the net owed plus a dust change
      * floor, so a change output always exists to host any asset remainder. */
     fundingSats: bigint;
-    /** Net sats the owner receives beside their own input. */
+    /** Net sats the owner receives beside their own input; negative when they pay a sats fare from it. */
     netSats: bigint;
     /** Units the owner receives. */
     netUnits: bigint;
@@ -60,7 +67,6 @@ export interface CustodyReleasePlan {
 }
 
 const SIGHASH_DEFAULT = 0;
-const accountScript = (key: Uint8Array): Uint8Array => new Uint8Array([0x51, 0x20, ...key]);
 
 /**
  * The solvency view for one pass. `lendableSats` and `coins` must come from the
@@ -94,15 +100,17 @@ export function custodySolvencyView(args: {
 export function planCustodyRelease(args: {
     row: CustodyRecord;
     ownerCoinSats: bigint;
+    ownerScript: Uint8Array;
     dust: bigint;
     vtxoMinAmount: bigint;
 }): CustodyReleasePlan {
-    const { row, ownerCoinSats, dust, vtxoMinAmount } = args;
+    const { row, ownerCoinSats, ownerScript, dust, vtxoMinAmount } = args;
     const satsFare = row.fare?.currency === "sats" ? row.fare.units : 0n;
     const assetFare = row.fare?.currency === "asset" ? row.fare.units : 0n;
     const netSats = row.owedSats - satsFare;
     const netUnits = (row.assetUnits ?? 0n) - assetFare;
-    if (netSats < 0n || netUnits < 0n)
+    // A receiver-paid sats fare on an asset row is paid from the owner's own coin (spec 4).
+    if (netUnits < 0n || (netUnits === 0n && netSats <= 0n))
         throw new CustodyReleaseError(
             "custody_fare_exceeds_owed",
             `fare leaves ${netSats} sats and ${netUnits} units owed`,
@@ -118,11 +126,11 @@ export function planCustodyRelease(args: {
     return {
         // Funding the net plus dust guarantees a change output, which hosts the
         // asset remainder and keeps the selection's own change floor satisfiable.
-        fundingSats: netSats + dust,
+        fundingSats: (netSats > 0n ? netSats : 0n) + dust,
         netSats,
         netUnits,
         assetFare,
-        ownerScript: accountScript(row.ownerKey),
+        ownerScript,
         ownerAmount,
         neededSats: needed > 0n ? needed : 0n,
     };
@@ -146,6 +154,42 @@ const unsignedBytes = (tx: Transaction): Uint8Array => {
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean =>
     a.length === b.length && a.every((byte, i) => byte === b[i]);
 
+/**
+ * The key that signs for the row's owner, and the script their payout returns to.
+ * A receiver row names the receiver's address key, so the coin must sit at that
+ * address; a sender row names the sender's signing identity, so the coin's leaf
+ * must name it. Either way the payout goes to the coin's own script (spec 3.1).
+ */
+export function entitleCustodyOwner(args: {
+    row: Pick<CustodyRecord, "owner" | "ownerKey">;
+    coin: { tapTree: Uint8Array; spendLeaf: Uint8Array };
+    serverKey: Uint8Array;
+}): { signerKey: Uint8Array; ownerScript: Uint8Array } {
+    const { row, coin, serverKey } = args;
+    const invalid = (detail: string): never => {
+        throw new CustodyReleaseError("custody_owner_coin_invalid", detail);
+    };
+    const leaf = (() => {
+        try {
+            const tree = VtxoScript.decode(coin.tapTree);
+            tree.findLeaf(hex.encode(coin.spendLeaf));
+            return { tree, keys: MultisigTapscript.decode(coin.spendLeaf).params.pubkeys };
+        } catch {
+            return invalid("the spend leaf is not a collaborative leaf of the coin's tree");
+        }
+    })();
+    const others = leaf.keys.filter((key) => !sameBytes(key, serverKey));
+    if (leaf.keys.length !== 2 || others.length !== 1)
+        invalid("the spend leaf must require exactly its owner and the Arkade Service");
+    const signerKey = others[0]!;
+    const entitled =
+        row.owner === "receiver"
+            ? sameBytes(leaf.tree.pkScript, new Uint8Array([0x51, 0x20, ...row.ownerKey]))
+            : sameBytes(signerKey, row.ownerKey);
+    if (!entitled) invalid(`the coin does not belong to this row's ${row.owner}`);
+    return { signerKey, ownerScript: leaf.tree.pkScript };
+}
+
 const sigKeys = (tx: Transaction, index: number): string[] =>
     (tx.getInput(index).tapScriptSig ?? []).map(([meta]) => hex.encode(meta.pubKey).toLowerCase());
 
@@ -153,15 +197,15 @@ const sigKeys = (tx: Transaction, index: number): string[] =>
  * Spec 5.2: the owner has to sign their own input regardless, so that signature
  * is the proof of key possession and there is no challenge protocol to build.
  * The owner's input is the last one; every input before it is the Taxi's and
- * must carry no client signature.
+ * must carry no client signature. `signerKey` comes from `entitleCustodyOwner`.
  */
 export function assertCustodyReleaseAuthorised(args: {
     signed: JointGraph;
     trusted: JointGraph;
-    ownerKey: Uint8Array;
+    signerKey: Uint8Array;
 }): void {
     const { signed, trusted } = args;
-    const owner = hex.encode(args.ownerKey).toLowerCase();
+    const owner = hex.encode(args.signerKey).toLowerCase();
     const mismatch = (detail: string): never => {
         throw new CustodyReleaseError("custody_graph_mismatch", detail);
     };
@@ -224,12 +268,20 @@ export interface CustodyPrepared {
     plan: CustodyReleasePlan;
     trusted: JointGraph;
     inputs: readonly Outpoint[];
+    signerKey: Uint8Array;
+}
+
+export interface CustodyOwnerCoin {
+    value: bigint;
+    tapTree: Uint8Array;
+    spendLeaf: Uint8Array;
 }
 
 export interface CustodyReleaserDeps {
     custody: CustodyRepository;
     dust: bigint;
     vtxoMinAmount: bigint;
+    serverKey: Uint8Array;
     /**
      * Selects Taxi coins covering `requiredSats`, throwing when it cannot. The
      * caller closes it over ONE chain tip for the whole pass, so the probe and
@@ -250,11 +302,12 @@ export interface CustodyReleaserDeps {
 }
 
 export interface CustodyReleaser {
-    prepare(request: { advanceId: string; ownerCoinSats: bigint }): Promise<CustodyPrepared>;
+    prepare(request: { advanceId: string; ownerCoin: CustodyOwnerCoin }): Promise<CustodyPrepared>;
     complete(request: {
         advanceId: string;
         trusted: JointGraph;
         signed: JointGraph;
+        signerKey: Uint8Array;
     }): Promise<{ txid: string }>;
     /** Rows whose release is waiting on liquidity, and since when. */
     waiting(): { advanceId: string; since: number }[];
@@ -294,11 +347,17 @@ export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyRelease
     };
 
     return {
-        async prepare({ advanceId, ownerCoinSats }) {
+        async prepare({ advanceId, ownerCoin }) {
             const row = active(advanceId);
+            const { signerKey, ownerScript } = entitleCustodyOwner({
+                row,
+                coin: ownerCoin,
+                serverKey: deps.serverKey,
+            });
             const plan = planCustodyRelease({
                 row,
-                ownerCoinSats,
+                ownerCoinSats: ownerCoin.value,
+                ownerScript,
                 dust: deps.dust,
                 vtxoMinAmount: deps.vtxoMinAmount,
             });
@@ -328,7 +387,7 @@ export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyRelease
                     )
                 )
                     throw new CustodyError("custody_release_in_progress", advanceId);
-                return { plan, trusted, inputs };
+                return { plan, trusted, inputs, signerKey };
             } catch (cause) {
                 if (!(cause instanceof CustodyError))
                     deps.custody.abandonRelease(advanceId, deps.workerId, token, deps.now());
@@ -336,12 +395,12 @@ export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyRelease
             }
         },
 
-        async complete({ advanceId, trusted, signed }) {
+        async complete({ advanceId, trusted, signed, signerKey }) {
             const row = active(advanceId);
             const lease = row.releaseLease;
             if (row.state !== "releasing" || !lease)
                 throw new CustodyError("custody_release_in_progress", advanceId);
-            assertCustodyReleaseAuthorised({ signed, trusted, ownerKey: row.ownerKey });
+            assertCustodyReleaseAuthorised({ signed, trusted, signerKey });
             const expectedTxid = decode(trusted.arkTx, "trusted arkTx").id;
             // The persisted txid commits to the whole transaction, so a caller
             // cannot substitute a different graph and still match it.

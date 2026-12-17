@@ -99,6 +99,7 @@ describe("a reclaim opens the liability", () => {
         expect(custody.get("adv-1")).toEqual({
             advanceId: "adv-1",
             ownerKey: new Uint8Array(32).fill(0xa1),
+            owner: "receiver",
             assetId: ASSET,
             assetUnits: 7n,
             // The reclaim repaid the loaned dust; the payer's sats are the debt.
@@ -116,6 +117,7 @@ describe("a reclaim opens the liability", () => {
         reclaim(senderPaid());
         expect(custody.get("sender-paid")).toMatchObject({
             ownerKey: new Uint8Array(32).fill(0xb2),
+            owner: "sender",
             owedSats: 1_000n,
         });
     });
@@ -123,6 +125,13 @@ describe("a reclaim opens the liability", () => {
     it("still owes a receiver-owned recovery to the receiver", () => {
         reclaim();
         expect(custody.get("adv-1")?.ownerKey).toEqual(new Uint8Array(32).fill(0xa1));
+    });
+
+    it("owes an explicitly sender-owned recovery to the sender", () => {
+        reclaim(v2({ recoveryRecipient: "sender" }));
+        expect(custody.byOwner(new Uint8Array(32).fill(0xb2))).toMatchObject([
+            { advanceId: "adv-1", owner: "sender" },
+        ]);
     });
 
     it("owes nothing in sats for a dust-unit covenant", () => {

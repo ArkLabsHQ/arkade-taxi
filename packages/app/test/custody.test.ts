@@ -17,6 +17,7 @@ import {
     createCustodyReleaser,
     custodySolvencyView,
     CustodyAwaitingLiquidityError,
+    entitleCustodyOwner,
     planCustodyRelease,
 } from "../src/custody";
 import { swapAssetId } from "../src/proceeds";
@@ -37,7 +38,15 @@ const ownerX = schnorr.getPublicKey(OWNER_SEED);
 const serverX = schnorr.getPublicKey(SERVER_SEED);
 const ASSET = { txid: new Uint8Array(32).fill(9), groupIndex: 0 };
 
-const tree = new VtxoScript([MultisigTapscript.encode({ pubkeys: [ownerX, serverX] }).script]);
+const strangerX = schnorr.getPublicKey(STRANGER_SEED);
+const tree = new VtxoScript([
+    MultisigTapscript.encode({ pubkeys: [ownerX, serverX] }).script,
+    CSVMultisigTapscript.encode({ timelock: { type: "blocks", value: 144n }, pubkeys: [ownerX] })
+        .script,
+]);
+const strangerTree = new VtxoScript([
+    MultisigTapscript.encode({ pubkeys: [strangerX, serverX] }).script,
+]);
 const unroll = CSVMultisigTapscript.encode({
     timelock: { type: "blocks", value: 10n },
     pubkeys: [serverX],
@@ -52,13 +61,14 @@ const coin = (txid: string, value: number) => ({
 
 const TAXI_COIN = { txid: "a1".repeat(32), vout: 0 };
 const OWNER_COIN_SATS = 600n;
+const OWNER_COIN = { value: OWNER_COIN_SATS, tapTree: tree.encode(), spendLeaf: tree.scripts[0]! };
 
 /** Taxi inputs first, the owner's last — the shape the authoriser pins. */
 const releaseGraph = async (
     seed: Uint8Array | null,
     outputs = [
         { script: new Uint8Array([0x51, 0x20, ...new Uint8Array(32).fill(0xc3)]), amount: 330n },
-        { script: new Uint8Array([0x51, 0x20, ...ownerX]), amount: 1_600n },
+        { script: tree.pkScript, amount: 1_600n },
     ],
 ): Promise<JointGraph> => {
     const { arkTx, checkpoints } = buildOffchainTx(
@@ -85,7 +95,7 @@ function advance(overrides: Partial<Advance> = {}): Advance {
     const result: Advance = {
         id: "adv-1",
         state: "locked",
-        receiverKey: ownerX,
+        receiverKey: tree.tweakedPublicKey,
         senderKey: new Uint8Array(32).fill(0xb2),
         operatorKey: new Uint8Array(32).fill(0xc3),
         operatorSignerKey: new Uint8Array(32).fill(0xd4),
@@ -135,6 +145,7 @@ describe("planCustodyRelease", () => {
         planCustodyRelease({
             row: custody.get("adv-1")!,
             ownerCoinSats: OWNER_COIN_SATS,
+            ownerScript: tree.pkScript,
             dust: DUST,
             vtxoMinAmount: DUST,
             ...over,
@@ -147,7 +158,7 @@ describe("planCustodyRelease", () => {
             assetFare: 2n,
             ownerAmount: OWNER_COIN_SATS + 1_000n,
             neededSats: 0n,
-            ownerScript: new Uint8Array([0x51, 0x20, ...ownerX]),
+            ownerScript: tree.pkScript,
         });
     });
 
@@ -166,14 +177,27 @@ describe("planCustodyRelease", () => {
         expect(plan({ row })).toMatchObject({ netSats: 960n, assetFare: 0n, netUnits: 7n });
     });
 
-    it("refuses a fare larger than the debt", () => {
-        const row = {
-            ...custody.get("adv-1")!,
-            fare: { currency: "sats", units: 2_000n } as const,
-        };
-        expect(() => plan({ row })).toThrow(/custody_fare_exceeds_owed/);
+    it("refuses a fare that leaves the owner nothing", () => {
         const units = { ...custody.get("adv-1")!, fare: { currency: "asset", units: 9n } as const };
         expect(() => plan({ row: units })).toThrow(/custody_fare_exceeds_owed/);
+        const { assetId: _, assetUnits: __, ...sats } = custody.get("adv-1")!;
+        const satsOnly = { ...sats, fare: { currency: "sats", units: 1_000n } as const };
+        expect(() => plan({ row: satsOnly })).toThrow(/custody_fare_exceeds_owed/);
+    });
+
+    it("lets the owner pay a receiver-paid sats fare out of their own coin", () => {
+        const row = {
+            ...custody.get("adv-1")!,
+            owedSats: 0n,
+            fare: { currency: "sats", units: 7n } as const,
+        };
+        expect(plan({ row })).toMatchObject({
+            netSats: -7n,
+            netUnits: 7n,
+            ownerAmount: OWNER_COIN_SATS - 7n,
+            fundingSats: DUST,
+            neededSats: DUST + 7n,
+        });
     });
 
     it("refuses an owner output below dust and says what to bring", () => {
@@ -183,19 +207,57 @@ describe("planCustodyRelease", () => {
     });
 });
 
+describe("entitleCustodyOwner", () => {
+    const receiver = { owner: "receiver", ownerKey: tree.tweakedPublicKey } as const;
+    const sender = { owner: "sender", ownerKey: ownerX } as const;
+    const entitle = (
+        row: { owner: "sender" | "receiver"; ownerKey: Uint8Array },
+        coinTree = tree,
+        spendLeaf = tree.scripts[0]!,
+    ) =>
+        entitleCustodyOwner({
+            row,
+            coin: { tapTree: coinTree.encode(), spendLeaf },
+            serverKey: serverX,
+        });
+
+    it("names the identity behind a receiver's address and pays that address", () => {
+        expect(entitle(receiver)).toEqual({ signerKey: ownerX, ownerScript: tree.pkScript });
+    });
+
+    it("pays a sender at their coin's own script, not at 0x5120||senderKey", () => {
+        expect(entitle(sender)).toEqual({ signerKey: ownerX, ownerScript: tree.pkScript });
+        expect(tree.pkScript).not.toEqual(new Uint8Array([0x51, 0x20, ...ownerX]));
+    });
+
+    it.each([
+        ["a receiver's coin at another address", receiver, strangerTree, strangerTree.scripts[0]!],
+        [
+            "a sender's coin whose leaf names another key",
+            sender,
+            strangerTree,
+            strangerTree.scripts[0]!,
+        ],
+        ["a unilateral exit leaf", sender, tree, tree.scripts[1]!],
+        ["a leaf its tree does not contain", sender, strangerTree, tree.scripts[0]!],
+    ])("refuses %s", (_, row, coinTree, spendLeaf) => {
+        expect(() => entitle(row, coinTree, spendLeaf)).toThrow(/custody_owner_coin_invalid/);
+    });
+});
+
 describe("assertCustodyReleaseAuthorised", () => {
     it("accepts a graph the owner really signed", async () => {
         const trusted = await releaseGraph(null);
         const signed = await releaseGraph(OWNER_SEED);
         expect(() =>
-            assertCustodyReleaseAuthorised({ signed, trusted, ownerKey: ownerX }),
+            assertCustodyReleaseAuthorised({ signed, trusted, signerKey: ownerX }),
         ).not.toThrow();
     });
 
     it("refuses a release the owner did not sign", async () => {
         const trusted = await releaseGraph(null);
         expect(() =>
-            assertCustodyReleaseAuthorised({ signed: trusted, trusted, ownerKey: ownerX }),
+            assertCustodyReleaseAuthorised({ signed: trusted, trusted, signerKey: ownerX }),
         ).toThrow(/custody_owner_unsigned/);
     });
 
@@ -212,7 +274,7 @@ describe("assertCustodyReleaseAuthorised", () => {
             assertCustodyReleaseAuthorised({
                 signed: { ...signed, arkTx: base64.encode(tx.toPSBT()) },
                 trusted,
-                ownerKey: ownerX,
+                signerKey: ownerX,
             }),
         ).toThrow(/custody_owner_unsigned/);
     });
@@ -230,7 +292,7 @@ describe("assertCustodyReleaseAuthorised", () => {
             assertCustodyReleaseAuthorised({
                 signed: { ...signed, arkTx: base64.encode(tx.toPSBT()) },
                 trusted,
-                ownerKey: ownerX,
+                signerKey: ownerX,
             }),
         ).toThrow(/custody_owner_unsigned/);
     });
@@ -242,11 +304,11 @@ describe("assertCustodyReleaseAuthorised", () => {
                 script: new Uint8Array([0x51, 0x20, ...new Uint8Array(32).fill(0xc3)]),
                 amount: 330n,
             },
-            { script: new Uint8Array([0x51, 0x20, ...ownerX]), amount: 1_599n },
+            { script: tree.pkScript, amount: 1_599n },
         ]);
-        expect(() => assertCustodyReleaseAuthorised({ signed, trusted, ownerKey: ownerX })).toThrow(
-            /custody_graph_mismatch/,
-        );
+        expect(() =>
+            assertCustodyReleaseAuthorised({ signed, trusted, signerKey: ownerX }),
+        ).toThrow(/custody_graph_mismatch/);
     });
 });
 
@@ -265,6 +327,7 @@ describe("the releaser", () => {
             custody,
             dust: DUST,
             vtxoMinAmount: DUST,
+            serverKey: serverX,
             selectFunding: over.select ?? (() => [TAXI_COIN]),
             build: async () => over.trusted ?? (await releaseGraph(null)),
             submit: over.submit ?? (async (g) => txidOf(g)),
@@ -284,7 +347,7 @@ describe("the releaser", () => {
         });
         const prepared = await release.prepare({
             advanceId: "adv-1",
-            ownerCoinSats: OWNER_COIN_SATS,
+            ownerCoin: OWNER_COIN,
         });
         // Probe while still `held`, then the authoritative pass once claimed.
         expect(order).toEqual([`select:1330:held`, `select:1330:releasing`]);
@@ -304,7 +367,7 @@ describe("the releaser", () => {
         });
         const release = releaser({ select });
         await expect(
-            release.prepare({ advanceId: "adv-1", ownerCoinSats: OWNER_COIN_SATS }),
+            release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN }),
         ).rejects.toThrow(CustodyAwaitingLiquidityError);
         expect(custody.get("adv-1")?.state).toBe("held");
         expect(select).toHaveBeenCalledTimes(1);
@@ -321,9 +384,26 @@ describe("the releaser", () => {
             },
         });
         await expect(
-            release.prepare({ advanceId: "adv-1", ownerCoinSats: OWNER_COIN_SATS }),
+            release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN }),
         ).rejects.toThrow(/custody_release_awaiting_liquidity/);
         expect(custody.get("adv-1")?.state).toBe("held");
+    });
+
+    it("pays a receiver who signs with the identity behind their address", async () => {
+        reclaim();
+        const trusted = await releaseGraph(null);
+        const release = releaser({ trusted });
+        const prepared = await release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN });
+        expect(prepared.signerKey).toEqual(ownerX);
+        expect(prepared.plan.ownerScript).toEqual(tree.pkScript);
+        await expect(
+            release.complete({
+                advanceId: "adv-1",
+                trusted,
+                signed: await releaseGraph(OWNER_SEED),
+                signerKey: prepared.signerKey,
+            }),
+        ).resolves.toEqual({ txid: txidOf(trusted) });
     });
 
     it("pays out once and records the chain txid", async () => {
@@ -332,8 +412,10 @@ describe("the releaser", () => {
         const signed = await releaseGraph(OWNER_SEED);
         const submit = vi.fn(async () => txidOf(trusted));
         const release = releaser({ trusted, submit });
-        await release.prepare({ advanceId: "adv-1", ownerCoinSats: OWNER_COIN_SATS });
-        expect(await release.complete({ advanceId: "adv-1", trusted, signed })).toEqual({
+        await release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN });
+        expect(
+            await release.complete({ advanceId: "adv-1", trusted, signed, signerKey: ownerX }),
+        ).toEqual({
             txid: txidOf(trusted),
         });
         expect(custody.get("adv-1")).toMatchObject({
@@ -347,9 +429,9 @@ describe("the releaser", () => {
     it("refuses a second release through the compare-and-set", async () => {
         reclaim();
         const release = releaser();
-        await release.prepare({ advanceId: "adv-1", ownerCoinSats: OWNER_COIN_SATS });
+        await release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN });
         await expect(
-            release.prepare({ advanceId: "adv-1", ownerCoinSats: OWNER_COIN_SATS }),
+            release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN }),
         ).rejects.toThrow(/custody_release_in_progress/);
     });
 
@@ -358,9 +440,9 @@ describe("the releaser", () => {
         const trusted = await releaseGraph(null);
         const submit = vi.fn(async () => txidOf(trusted));
         const release = releaser({ trusted, submit });
-        await release.prepare({ advanceId: "adv-1", ownerCoinSats: OWNER_COIN_SATS });
+        await release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN });
         await expect(
-            release.complete({ advanceId: "adv-1", trusted, signed: trusted }),
+            release.complete({ advanceId: "adv-1", trusted, signed: trusted, signerKey: ownerX }),
         ).rejects.toThrow(/custody_owner_unsigned/);
         expect(submit).not.toHaveBeenCalled();
     });
@@ -369,23 +451,28 @@ describe("the releaser", () => {
         reclaim();
         const trusted = await releaseGraph(null);
         const release = releaser({ trusted });
-        await release.prepare({ advanceId: "adv-1", ownerCoinSats: OWNER_COIN_SATS });
+        await release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN });
         const other = await releaseGraph(null, [
             {
                 script: new Uint8Array([0x51, 0x20, ...new Uint8Array(32).fill(0xc3)]),
                 amount: 331n,
             },
-            { script: new Uint8Array([0x51, 0x20, ...ownerX]), amount: 1_599n },
+            { script: tree.pkScript, amount: 1_599n },
         ]);
         const signedOther = await releaseGraph(OWNER_SEED, [
             {
                 script: new Uint8Array([0x51, 0x20, ...new Uint8Array(32).fill(0xc3)]),
                 amount: 331n,
             },
-            { script: new Uint8Array([0x51, 0x20, ...ownerX]), amount: 1_599n },
+            { script: tree.pkScript, amount: 1_599n },
         ]);
         await expect(
-            release.complete({ advanceId: "adv-1", trusted: other, signed: signedOther }),
+            release.complete({
+                advanceId: "adv-1",
+                trusted: other,
+                signed: signedOther,
+                signerKey: ownerX,
+            }),
         ).rejects.toThrow(/custody_release_unconfirmed/);
     });
 
@@ -394,8 +481,10 @@ describe("the releaser", () => {
         const trusted = await releaseGraph(null);
         const signed = await releaseGraph(OWNER_SEED);
         const release = releaser({ trusted, now: () => DUE + 1 });
-        await release.prepare({ advanceId: "adv-1", ownerCoinSats: OWNER_COIN_SATS });
-        await expect(release.complete({ advanceId: "adv-1", trusted, signed })).resolves.toEqual({
+        await release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN });
+        await expect(
+            release.complete({ advanceId: "adv-1", trusted, signed, signerKey: ownerX }),
+        ).resolves.toEqual({
             txid: txidOf(trusted),
         });
     });
@@ -408,7 +497,7 @@ describe("the releaser", () => {
         try {
             await releaser({ select, now: () => DUE + 1 }).prepare({
                 advanceId: "adv-1",
-                ownerCoinSats: OWNER_COIN_SATS,
+                ownerCoin: OWNER_COIN,
             });
         } catch (error) {
             thrown = error;
@@ -427,16 +516,16 @@ describe("the releaser", () => {
                 throw new Error("provider timed out");
             },
         });
-        await release.prepare({ advanceId: "adv-1", ownerCoinSats: OWNER_COIN_SATS });
-        await expect(release.complete({ advanceId: "adv-1", trusted, signed })).rejects.toThrow(
-            /provider timed out/,
-        );
+        await release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN });
+        await expect(
+            release.complete({ advanceId: "adv-1", trusted, signed, signerKey: ownerX }),
+        ).rejects.toThrow(/provider timed out/);
         expect(custody.get("adv-1")?.state).toBe("releasing");
     });
 
     it("refuses a release for an advance with no row", async () => {
         await expect(
-            releaser().prepare({ advanceId: "missing", ownerCoinSats: OWNER_COIN_SATS }),
+            releaser().prepare({ advanceId: "missing", ownerCoin: OWNER_COIN }),
         ).rejects.toThrow(/custody_not_found/);
     });
 });

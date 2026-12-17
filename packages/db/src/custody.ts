@@ -18,6 +18,9 @@ export type CustodyState = "held" | "releasing" | "released" | "forfeit";
 export interface CustodyRecord {
     advanceId: string;
     ownerKey: Uint8Array;
+    /** Which recovery owner `ownerKey` names: the receiver's address key, or the
+     * sender's signing identity. An advance with no recovery term is the sender's. */
+    owner: "sender" | "receiver";
     assetId?: AssetIdRef;
     /** Units owed, before the covenant's committed fare. */
     assetUnits?: bigint;
@@ -92,6 +95,7 @@ export class CustodyReleaseInputConflictError extends Error {
 interface Row {
     advance_id: string;
     owner_key: Buffer;
+    recovery_recipient: "sender" | "receiver" | null;
     asset_txid: Buffer | null;
     asset_group_index: bigint | null;
     asset_units: bigint | null;
@@ -112,7 +116,9 @@ interface Row {
     swept_actor: string | null;
 }
 
-const COLUMNS = `advance_id, owner_key, asset_txid, asset_group_index, asset_units, owed_sats,
+const COLUMNS = `advance_id, owner_key,
+    (SELECT recovery_recipient FROM advances WHERE advances.id = custody.advance_id)
+        AS recovery_recipient, asset_txid, asset_group_index, asset_units, owed_sats,
     loan_sats, fare_currency, fare_units, state, held_at, expires_at, release_expected_txid,
     release_lease_owner, release_lease_token, release_lease_until, release_txid, released_at,
     swept_at, swept_actor`;
@@ -465,6 +471,7 @@ export class CustodyRepository {
         return {
             advanceId: r.advance_id,
             ownerKey: Uint8Array.from(r.owner_key),
+            owner: r.recovery_recipient === "receiver" ? "receiver" : "sender",
             ...(r.asset_txid !== null
                 ? {
                       assetId: {
