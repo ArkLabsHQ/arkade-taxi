@@ -1,4 +1,4 @@
-import { VtxoScript, type ExtendedVirtualCoin, type Identity } from "@arkade-os/sdk";
+import { ArkAddress, VtxoScript, type ExtendedVirtualCoin, type Identity } from "@arkade-os/sdk";
 import {
     ClientErrorCode,
     CovenantSpendAmbiguousError,
@@ -212,10 +212,31 @@ export interface ClaimWatch {
     onError?: (error: unknown, message?: string) => void;
 }
 
+/** A Taxi refuses a whole claim stream over one address that fails these checks. */
+const servedBy = (value: string, { hrp, serverKey }: ClaimWatch["trust"]): boolean => {
+    try {
+        const address = ArkAddress.decode(value);
+        return (
+            address.encode() === value &&
+            address.hrp === hrp &&
+            hex.encode(address.serverPubKey) === hex.encode(serverKey)
+        );
+    } catch {
+        return false;
+    }
+};
+
 /** Subscribe to each Taxi's claims for these addresses, 64 a stream; returns the unsubscribe. */
 export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
     const reportError = watch.onError ?? console.error;
-    const addresses = new Set(watch.receiverAddresses);
+    const addresses = new Set<string>();
+    for (const address of watch.receiverAddresses)
+        if (servedBy(address, watch.trust)) addresses.add(address);
+        else
+            reportError(
+                address,
+                "not watching Taxi claims at an address this Arkade server does not serve",
+            );
     const verified = new Map<string, VerifiedClaim>(
         (watch.initialOffers ?? [])
             .filter(

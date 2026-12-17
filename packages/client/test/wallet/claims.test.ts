@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ArkAddress } from "@arkade-os/sdk";
 import {
     watchReceiverClaims,
     type ClaimClient,
@@ -12,7 +13,10 @@ const TAXI = "https://taxi.example";
 const OTHER = "https://other.example";
 const OPERATOR = "02".repeat(32);
 const remembered: RememberedTaxi = { network: "regtest", url: TAXI, operatorKey: OPERATOR };
-const addresses = Array.from({ length: 65 }, (_, i) => `ark1receiver${i}`);
+const SERVER = new Uint8Array(32).fill(0xaa);
+const address = (i: number, server = SERVER, hrp = "ark") =>
+    new ArkAddress(server, new Uint8Array(32).fill(i), hrp).encode();
+const addresses = Array.from({ length: 65 }, (_, i) => address(i));
 const claim = (transferId: string, receiverAddress: string, claimable = true) =>
     ({
         transferId,
@@ -58,7 +62,7 @@ const setup = (over: Partial<ClaimWatch> = {}) => {
                         verifications.set(transferId, () => resolve({} as never)),
                     ),
             }) as Partial<ClaimClient> as ClaimClient,
-        trust: {} as ClaimWatch["trust"],
+        trust: { serverKey: SERVER, hrp: "ark", vtxoMinAmount: 0n },
         spendConfig: async () => ({}) as never,
         onOffer: ({ claim }) => offers.push(claim.transferId),
         onGone: (key) => gone.push(key),
@@ -94,6 +98,18 @@ describe("watchReceiverClaims", () => {
         expect(feeds.every((feed) => feed.closed)).toBe(true);
         expect(setup({ receiverAddresses: [] }).feeds).toEqual([]);
         expect(errors).toEqual([]);
+    });
+
+    it("reports and skips each address the Taxi would refuse, so the rest still stream", () => {
+        const refused = [
+            "ark1notanaddress",
+            addresses[1].toUpperCase(),
+            address(2, SERVER, "tark"),
+            address(3, new Uint8Array(32).fill(0xbb)),
+        ];
+        const { feeds, errors } = setup({ receiverAddresses: [...refused, addresses[0]] });
+        expect(feeds.map((feed) => feed.addresses)).toEqual([[addresses[0]]]);
+        expect(errors).toEqual(refused);
     });
 
     it("offers a claim to any watched address and sweeps only the snapshot's own stream", async () => {
