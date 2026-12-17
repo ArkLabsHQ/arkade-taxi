@@ -13,10 +13,11 @@ import {
 } from "@arkade-os/sdk";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { base64, hex } from "@scure/base";
-import type { HeldWire } from "@arkade-taxi/protocol";
+import { assetIdToWire, type HeldWire } from "@arkade-taxi/protocol";
 import { sealCustodyGraph } from "../../src/joint/index";
-import { collectHeld, heldCoin, isFreeHeld } from "../../src/wallet/index";
-import { ClientErrorCode } from "../../src/errors";
+import { collectHeld, CollectSent, heldCoin, isFreeHeld } from "../../src/wallet/index";
+import { ClientErrorCode, TaxiError } from "../../src/errors";
+import { taxiAssetId } from "../../src/lockup";
 
 const SERVER = new Uint8Array(32).fill(0x61);
 const TAXI = new Uint8Array(32).fill(0x62);
@@ -33,7 +34,8 @@ const treeOf = (seed: Uint8Array) =>
     ]);
 const ownerTree = treeOf(OWNER);
 const taxiTree = treeOf(TAXI);
-const UNITS = asset.AssetId.create("12".repeat(32), 0).toString();
+// Not a palindrome, so a txid read in the wrong byte order names another asset.
+const UNITS = asset.AssetId.create(`${"12".repeat(31)}34`, 0).toString();
 
 const coin = (over: Partial<ExtendedVirtualCoin> = {}, tree = ownerTree): ExtendedVirtualCoin =>
     ({
@@ -73,7 +75,12 @@ const held = (over: Partial<HeldWire> = {}): HeldWire => ({
 /** What a Taxi would build: its coin first, then the owner's, and the payout at vout 1. */
 const release = (
     owner: ExtendedVirtualCoin,
-    payout: { sats?: bigint; script?: Uint8Array; units?: [number, bigint][] } = {},
+    payout: {
+        sats?: bigint;
+        script?: Uint8Array;
+        units?: [number, bigint][];
+        unitsIn?: number;
+    } = {},
     ownerFirst = false,
 ) => {
     const input = (c: { txid: string; vout: number; value: number }, tree: VtxoScript) => ({
@@ -99,7 +106,12 @@ const release = (
                     asset.AssetGroup.create(
                         asset.AssetId.fromString(UNITS),
                         null,
-                        [asset.AssetInput.create(ownerFirst ? 0 : 1, 5n)],
+                        [
+                            asset.AssetInput.create(
+                                payout.unitsIn ?? (ownerFirst ? 0 : 1),
+                                payout.units.reduce((sum, [, units]) => sum + units, 0n),
+                            ),
+                        ],
                         payout.units.map(([vout, units]) => asset.AssetOutput.create(vout, units)),
                         [],
                     ),
@@ -188,6 +200,55 @@ describe("collectHeld", () => {
             /carries 0 of 5 units/,
         );
         expect(client.completeCollect).not.toHaveBeenCalled();
+    });
+
+    it("pays units the Taxi holds net of their fare, read from the wire's byte order", async () => {
+        const entry = held({
+            asset: { assetId: assetIdToWire(taxiAssetId(UNITS)), owedUnits: "7", fareUnits: "2" },
+        });
+        const client = taxi(
+            release(coin(), {
+                units: [
+                    [0, 2n],
+                    [1, 5n],
+                ],
+                unitsIn: 0,
+            }),
+        );
+        await collectHeld({ client, held: entry, coin: coin(), identity });
+        expect(client.completeCollect).toHaveBeenCalledOnce();
+
+        const short = taxi(
+            release(coin(), {
+                units: [
+                    [0, 3n],
+                    [1, 4n],
+                ],
+                unitsIn: 0,
+            }),
+        );
+        await expect(
+            collectHeld({ client: short, held: entry, coin: coin(), identity }),
+        ).rejects.toThrow(/carries 4 of 5 units/);
+    });
+
+    it.each([
+        ["custody_release_unconfirmed", new TaxiError("custody_release_unconfirmed", "x"), true],
+        ["a lost reply", new TaxiError(ClientErrorCode.Network, "x"), true],
+        ["custody_release_stale", new TaxiError("custody_release_stale", "x"), false],
+        [
+            "custody_release_input_conflict",
+            new TaxiError("custody_release_input_conflict", "x"),
+            false,
+        ],
+    ])("after %s, says whether the payout may still land", async (_name, error, may) => {
+        const client = taxi(release(coin()));
+        client.completeCollect.mockRejectedValueOnce(error);
+        const thrown = await collectHeld({ client, held: held(), coin: coin(), identity }).catch(
+            (e: unknown) => e,
+        );
+        expect(thrown).toBeInstanceOf(CollectSent);
+        expect((thrown as CollectSent).mayHaveSubmitted).toBe(may);
     });
 
     it("asks nothing of the Taxi for an entry it cannot collect", async () => {

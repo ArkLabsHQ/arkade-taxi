@@ -148,6 +148,12 @@ describe("watchReceiverClaims", () => {
         expect(reports[0]).toEqual([`${TAXI} mine held`, `${TAXI} bob held`]);
     });
 
+    it("opens one stream for a sender with no addresses", () => {
+        const sender = "0c".repeat(32);
+        const { feeds } = setup({ senderKey: sender, receiverAddresses: [] });
+        expect(feeds.map((feed) => [feed.addresses, feed.senderKeys])).toEqual([[[], [sender]]]);
+    });
+
     it("reports and skips each address the Taxi would refuse, so the rest still stream", () => {
         const refused = [
             "ark1notanaddress",

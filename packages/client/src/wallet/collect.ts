@@ -16,6 +16,30 @@ const refuse = (detail: string): never => {
     throw new TaxiError(ClientErrorCode.CollectRefused, `taxi: not collecting: ${detail}`);
 };
 
+// Raised before the Taxi commits the signed release, or once it proves the release cannot land.
+const NOT_LANDING = new Set([
+    "invalid_custody_request",
+    "custody_not_found",
+    "custody_swept",
+    "custody_released",
+    "custody_release_in_progress",
+    "custody_release_stale",
+    "custody_graph_mismatch",
+    "custody_owner_unsigned",
+    "custody_release_input_conflict",
+]);
+
+/** The signed release reached the Taxi and failed; keep its coin reserved while `mayHaveSubmitted`. */
+export class CollectSent extends Error {
+    readonly mayHaveSubmitted: boolean;
+
+    constructor(readonly reason: unknown) {
+        super(reason instanceof Error ? reason.message : String(reason), { cause: reason });
+        this.name = "CollectSent";
+        this.mayHaveSubmitted = !(reason instanceof TaxiError && NOT_LANDING.has(reason.code));
+    }
+}
+
 /** Free to its owner: no sats fare, and any asset fare is zero. */
 export const isFreeHeld = (held: HeldWire): boolean =>
     held.fareSats === "0" && (held.asset?.fareUnits ?? "0") === "0";
@@ -107,5 +131,9 @@ export async function collectHeld(args: {
         expected: sealed,
         bindings: [{ inputIndex: last, identity }],
     });
-    return (await client.completeCollect(held.transferId, graph.graphId, signed)).txid;
+    try {
+        return (await client.completeCollect(held.transferId, graph.graphId, signed)).txid;
+    } catch (error) {
+        throw new CollectSent(error);
+    }
 }

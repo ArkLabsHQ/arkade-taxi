@@ -411,7 +411,8 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
     const perStream = MAX_RECEIVER_BATCH - senderKeys.length;
     const stops: (() => void)[] = [];
     for (const [url, taxis] of byUrl)
-        for (let i = 0; i < batched.length; i += perStream)
+        // A sender with no addresses still needs one stream.
+        for (let i = 0; i < Math.max(batched.length, senderKeys.length); i += perStream)
             stops.push(follow(url, taxis, batched.slice(i, i + perStream)));
 
     return () => {

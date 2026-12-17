@@ -38,7 +38,9 @@ export async function collectFreeHeld(options: {
 
 `collectHeld` checks the release before signing: your coin is the last input, and vout 1 pays your
 coin's own script its sats and units plus what `held` says is owed net of the fare. It signs only
-your coin and its checkpoint; a failed check throws `COLLECT_REFUSED`. After
-`custody_release_unconfirmed` the payout is committed and the Taxi finishes it: watch `held` for
-its `releaseTxid` instead of collecting again. A fare above zero is the owner's call, so show
+your coin and its checkpoint; a failed check throws `COLLECT_REFUSED` before anything is sent. A
+failure after the signed release is sent throws `CollectSent`: while its `mayHaveSubmitted` is
+true the payout may still land, so keep the coin reserved and watch `held` for its `releaseTxid`
+instead of collecting again. Give `heldCoin` only coins nothing else is spending, without any the
+Taxi refused as `custody_owner_coin_invalid`. A fare above zero is the owner's call, so show
 `fareSats` and collect only on request.

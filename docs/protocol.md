@@ -240,9 +240,10 @@ not a durable event replay or terminal-state proof.
 
 Both discovery endpoints are unauthenticated. Anyone who knows a receiver
 address can discover its Taxi transfer metadata, amounts and public claim
-descriptors; putting multiple addresses in one query can also correlate them
-in server, proxy or access logs. Treat receiver addresses and discovery URLs as
-privacy-sensitive. Discovery neither authenticates a receiver nor authorizes
+descriptors, and anyone who knows a sender key can read what the Taxi holds for
+it; putting multiple addresses or keys in one query can also correlate them in
+server, proxy or access logs. Treat receiver addresses, sender keys and
+discovery URLs as privacy-sensitive. Discovery neither authenticates a receiver nor authorizes
 a payment or spend.
 
 The client must run `verifyIncomingClaim` with independently trusted provider
