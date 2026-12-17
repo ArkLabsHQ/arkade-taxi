@@ -1,10 +1,15 @@
 import { Extension, Transaction, VtxoScript, asset } from "@arkade-os/sdk";
 import { createHash } from "node:crypto";
-import { FILL_TEMPLATE, verifyJointGraph, type JointGraph } from "@arkade-taxi/client";
+import {
+    FILL_TEMPLATE,
+    verifyJointGraph,
+    type JointGraph,
+    deriveJointInputs,
+    deriveJointOutputs,
+} from "@arkade-taxi/client";
 
 const sealedGraph = (graph: JointGraph): boolean => verifyJointGraph(graph, FILL_TEMPLATE);
 import { base64, hex } from "@scure/base";
-import { deriveJointInputs, deriveJointOutputs } from "./jointGraphDerivation";
 
 export interface FillFundingSource {
     tag: "fill";

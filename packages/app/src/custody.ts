@@ -11,7 +11,12 @@ import {
     type VirtualCoin,
 } from "@arkade-os/sdk";
 import { assessSolvency, type CustodySolvency, type Outpoint } from "@arkade-taxi/core";
-import { sealCustodyGraph, type JointGraph } from "@arkade-taxi/client";
+import {
+    sealCustodyGraph,
+    type JointGraph,
+    deriveJointInputs,
+    JointGraphDerivationError,
+} from "@arkade-taxi/client";
 import {
     CustodyError,
     CustodyReleaseInputConflictError,
@@ -21,7 +26,6 @@ import {
 import type { CustodyLiabilities, CustodyRepository } from "@arkade-taxi/db";
 import { base64, hex } from "@scure/base";
 import { randomUUID } from "node:crypto";
-import { deriveJointInputs, JointGraphDerivationError } from "./arkade/jointGraphDerivation";
 import { assertOwnerServerLeaf } from "./arkade/lockupBuilder";
 import { withinVtxoMaxAmount } from "./arkade/providers";
 import { holdings, swapAssetId } from "./proceeds";

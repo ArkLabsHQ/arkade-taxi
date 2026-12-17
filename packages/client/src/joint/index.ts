@@ -41,6 +41,13 @@ export {
     type CustodyOwnerKeys,
 } from "./custodySigning";
 export {
+    deriveJointInputs,
+    deriveJointOutputs,
+    JointGraphDerivationError,
+    type DerivedJointOutput,
+    type DerivedJointOutputAsset,
+} from "./jointGraphDerivation";
+export {
     createOperatorSubmitter,
     observeSubmission,
     submitToOperator,

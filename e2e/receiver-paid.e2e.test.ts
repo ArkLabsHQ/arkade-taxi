@@ -11,9 +11,8 @@ import {
 } from "@arkade-os/sdk";
 import { buildOfferFillPlan } from "@arkade-os/swap";
 import { createOffer, decodeOffer } from "@arkade-os/swap/protocol";
-import { type JointGraph } from "@arkade-taxi/client";
+import { type JointGraph, deriveJointOutputs } from "@arkade-taxi/client";
 import { signJointGraphForOwner } from "./offerSigning";
-import { deriveJointOutputs } from "../packages/app/src/arkade/jointGraphDerivation";
 import { hex } from "@scure/base";
 import { loadConfig } from "../packages/app/src/config";
 import { assertArtifactSafe } from "../scripts/lib/harness.mjs";

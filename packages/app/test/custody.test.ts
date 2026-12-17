@@ -10,7 +10,7 @@ import {
 } from "@arkade-os/sdk";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { base64, hex } from "@scure/base";
-import type { JointGraph } from "@arkade-taxi/client";
+import { type JointGraph, deriveJointInputs } from "@arkade-taxi/client";
 import type { Advance, Outpoint } from "@arkade-taxi/core";
 import {
     CustodyReleaseInputConflictError,
@@ -18,7 +18,6 @@ import {
     type AdvanceRepository,
     type CustodyRepository,
 } from "@arkade-taxi/db";
-import { deriveJointInputs } from "../src/arkade/jointGraphDerivation";
 import {
     assertCustodyReleaseAuthorised,
     buildCustodyReleaseGraph,
