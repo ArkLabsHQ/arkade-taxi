@@ -28,7 +28,7 @@ import type { WatcherBlocker } from "./watcher";
 import type { FillReconciler } from "./fillReconciler";
 import { ACTIVE_CLAIM_STATES, listReceiverClaims, parseReceiverAddresses } from "./claims";
 import { ReceiverClaimFeed, TransferFeed, type ClaimFeedLogger } from "./claimFeed";
-import { eventStream } from "./sse";
+import { eventStream, MAX_OPEN_STREAMS, type StreamSlots } from "./sse";
 import type { ProceedsStatus } from "./proceeds";
 import { DOCS_HTML, openApiDocument } from "./openapi";
 
@@ -46,6 +46,8 @@ export interface RouteDeps extends QuoteDeps {
     claimFeed?: Pick<ReceiverClaimFeed, "subscribe">;
     transferFeed?: Pick<TransferFeed, "subscribe">;
     claimFeedLogger?: ClaimFeedLogger;
+    /** Open event streams across both feeds; defaults to `MAX_OPEN_STREAMS`. */
+    maxOpenStreams?: number;
     sweeper: Pick<Sweeper, "status">;
     reconciler: Pick<LockupReconciler, "status">;
     fillReconciler?: Pick<FillReconciler, "status">;
@@ -435,6 +437,7 @@ export function createRoutes(deps: RouteDeps): Hono {
     const app = new Hono();
     const claimFeed = deps.claimFeed ?? new ReceiverClaimFeed(deps);
     const transferFeed = deps.transferFeed ?? new TransferFeed(deps);
+    const streams: StreamSlots = { open: 0, max: deps.maxOpenStreams ?? MAX_OPEN_STREAMS };
 
     const handle = async (c: Context, fn: () => unknown | Promise<unknown>) => {
         try {
@@ -492,6 +495,7 @@ export function createRoutes(deps: RouteDeps): Hono {
             const snapshot = deps.advances.byIds(ids).map(toTransferStatus);
             return eventStream(
                 c,
+                streams,
                 { event: "transfers-snapshot", data: { transfers: snapshot } },
                 (send, stop) =>
                     transferFeed.subscribe(
@@ -576,6 +580,7 @@ export function createRoutes(deps: RouteDeps): Hono {
             );
             return eventStream(
                 c,
+                streams,
                 { event: "claims-snapshot", data: { claims: snapshot } },
                 (send, stop) =>
                     claimFeed.subscribe(

@@ -1,7 +1,16 @@
 import type { Context } from "hono";
 import { streamSSE } from "hono/streaming";
+import { ServiceError } from "./errors";
 
 export type SendEvent = (event: string, data: unknown) => Promise<void>;
+
+/** Every open stream holds a socket and adds its keys to each feed sample. */
+export const MAX_OPEN_STREAMS = 512;
+
+export interface StreamSlots {
+    open: number;
+    readonly max: number;
+}
 
 const frame = (event: string, data: unknown) =>
     `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -10,6 +19,7 @@ const frame = (event: string, data: unknown) =>
  * every 15 seconds until either side ends the stream. */
 export function eventStream(
     c: Context,
+    slots: StreamSlots,
     snapshot: { event: string; data: unknown },
     subscribe: (send: SendEvent, stop: () => void) => () => void,
 ): Response {
@@ -22,6 +32,10 @@ export function eventStream(
             Connection: "close",
         });
     }
+    if (slots.open >= slots.max)
+        throw new ServiceError("stream_capacity", 503, "too many open streams; retry later");
+    slots.open++;
+    let held = true;
     const response = streamSSE(c, async (stream) => {
         let unsubscribe: (() => void) | undefined;
         let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -31,6 +45,10 @@ export function eventStream(
         });
         const stop = () => stream.abort();
         const cleanup = () => {
+            if (held) {
+                held = false;
+                slots.open--;
+            }
             clearInterval(heartbeat);
             unsubscribe?.();
             c.req.raw.signal.removeEventListener("abort", stop);

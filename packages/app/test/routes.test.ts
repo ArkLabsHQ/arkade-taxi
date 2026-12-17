@@ -667,6 +667,28 @@ describe("transfer status stream", () => {
         expect(subscribe).not.toHaveBeenCalled();
     });
 
+    it("refuses a stream past the open-stream limit until one closes", async () => {
+        advances.insert(advance({ id: "adv-1", state: "locking" }));
+        const router = createRoutes({ ...deps(), maxOpenStreams: 1 });
+        const first = await open(["adv-1"], router);
+        try {
+            const refused = await router.request(claimsUrl("/v1/claims/events"));
+            expect(refused.status).toBe(503);
+            expect(await refused.json()).toMatchObject({ code: "stream_capacity" });
+            expect((await router.request(transfersUrl(["adv-1"]), { method: "HEAD" })).status).toBe(
+                200,
+            );
+        } finally {
+            await first.close();
+        }
+        const second = await open(["adv-1"], router);
+        try {
+            expect(second.response.status).toBe(200);
+        } finally {
+            await second.close();
+        }
+    });
+
     it("is routed ahead of /v1/transfers/:id and snapshots only known transfers", async () => {
         advances.insert(advance({ id: "adv-1", state: "locking" }));
         const stream = await open(["adv-1", "unknown", "adv-1"]);

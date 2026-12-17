@@ -1122,6 +1122,9 @@ const receivers: Parameter[] = [
 
 const internal = error("`internal_error`.");
 const unavailable = error("`database_busy`, or `shutting_down` while the service drains.");
+const streamUnavailable = error(
+    "`stream_capacity` while 512 streams are open, `database_busy`, or `shutting_down` while the service drains.",
+);
 const quoteRefused = (codes: string) =>
     error(`Refused in the operator's current state. Codes include ${codes}.`);
 const notQuoting = (codes: string) => error(`Not quoting now. Codes include ${codes}.`);
@@ -1229,7 +1232,7 @@ export const openApiDocument: {
                     },
                     400: error("`invalid_transfer_batch`."),
                     500: internal,
-                    503: unavailable,
+                    503: streamUnavailable,
                 },
             },
         },
@@ -1357,7 +1360,7 @@ export const openApiDocument: {
                     },
                     400: error("`invalid_receiver_batch`."),
                     500: internal,
-                    503: unavailable,
+                    503: streamUnavailable,
                 },
             },
         },

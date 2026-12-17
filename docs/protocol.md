@@ -139,6 +139,8 @@ A `heartbeat` event with `{}` data follows every 15 seconds, on this and the
 claim stream. A client that receives no event for 35 seconds should treat the
 connection as stale, close it and subscribe again. A reconnect starts with a
 new snapshot; there is no durable event replay.
+While 512 streams are open, a new one is refused with HTTP 503
+`stream_capacity`; subscribe again later.
 
 ## `POST /v1/receive-quotes`
 

@@ -239,7 +239,7 @@ locally before a quote request. Input-conversion errors are ordinary errors.
 
 SSE decoding rejects a malformed batch as a whole and calls `onError`, as do transport errors. There
 is no replay log: EventSource reconnects a dropped stream, which resends a full snapshot, but a
-refused one (a non-200, such as a proxy's 502) stays closed until you subscribe again. Node needs an
+refused one (a non-200, such as a proxy's 502 or the Taxi's 503 `stream_capacity`) stays closed until you subscribe again. Node needs an
 `eventSourceFactory` without a global EventSource. A UI replaces its inbox on snapshots and applies
 changed records, terminal ones too. Streams send a `heartbeat` every 15 seconds.
 
