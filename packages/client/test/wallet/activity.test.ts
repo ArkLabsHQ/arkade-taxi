@@ -54,7 +54,7 @@ const setup = (records: TaxiActivity[], connect: (source: FakeEventSource) => vo
                 },
             }),
     });
-    return { store, sources, connects, gets };
+    return { store, sources, connects, gets, storage };
 };
 
 const settle = async () => {
@@ -162,6 +162,24 @@ describe("TaxiActivityStore.watch", () => {
             "?transfer=tr_01",
         ]);
         expect(sources[0]!.close).toHaveBeenCalledOnce();
+    });
+
+    it("follows a transfer another tab records within 30 s", async () => {
+        const { store, sources, storage } = setup([activity()], (source) =>
+            source.emit("transfers-snapshot", snapshot(locking())),
+        );
+        const stop = store.watch("regtest");
+        await settle();
+        storage.set(
+            "taxiActivity",
+            JSON.stringify([activity({ transferId: "tr_02" }), activity()]),
+        );
+        await vi.advanceTimersByTimeAsync(30_000);
+        stop();
+        expect(sources.map((source) => new URL(source.url).search)).toEqual([
+            "?transfer=tr_01",
+            "?transfer=tr_01&transfer=tr_02",
+        ]);
     });
 
     it("opens one stream per 64 transfers, per Taxi, and none for a closed record", async () => {

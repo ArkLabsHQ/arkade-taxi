@@ -344,8 +344,11 @@ export class TaxiActivityStore {
             queueMicrotask(sync);
         });
         sync();
+        // Another tab's records reach storage without this store's notify.
+        const resync = setInterval(sync, 30_000);
         return () => {
             stopped = true;
+            clearInterval(resync);
             unsubscribe();
             followers.forEach((stop) => stop());
             followers.clear();
