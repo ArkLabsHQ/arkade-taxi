@@ -58,6 +58,8 @@ function canonicalJson(value: unknown): string {
         .join(",")}}`;
 }
 
+const READ_CHUNK = 64;
+
 const ordered = <Item extends FeedItem>(items: Item[]) =>
     items.sort((a, b) => a.updatedAt - b.updatedAt || a.transferId.localeCompare(b.transferId));
 
@@ -126,9 +128,14 @@ class SampledFeed<Key, Item extends FeedItem, Event> {
     private sample(): void {
         const subscriptions = [...this.subscriptions];
         const keys = new Map(subscriptions.flatMap((subscription) => [...subscription.keys]));
+        const values = [...keys.values()];
         let rows: Advance[];
         try {
-            rows = this.source.read([...keys.values()]);
+            // Every open stream shares this read: unchunked, about 512 full streams pass
+            // SQLite's 32766-variable limit and each distinct size caches a statement.
+            rows = Array.from({ length: Math.ceil(values.length / READ_CHUNK) }, (_, i) =>
+                this.source.read(values.slice(i * READ_CHUNK, (i + 1) * READ_CHUNK)),
+            ).flat();
         } catch (error) {
             this.diagnose("sampling", error);
             subscriptions.forEach((subscription) => this.fail(subscription));

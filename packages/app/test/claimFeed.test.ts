@@ -287,6 +287,20 @@ describe("TransferFeed", () => {
         }
     });
 
+    it("reads the ids of many streams in queries of at most 64", async () => {
+        const advances = new MemoryAdvances();
+        const reads = vi.spyOn(advances, "byIds");
+        const feed = new TransferFeed({ advances });
+        const ids = (from: number) => Array.from({ length: 64 }, (_, i) => `t-${from + i}`);
+        const closes = [0, 64, 100].map((from) => feed.subscribe(ids(from), listener()));
+        try {
+            await vi.advanceTimersByTimeAsync(250);
+            expect(reads.mock.calls.map(([batch]) => batch.length)).toEqual([64, 64, 36]);
+        } finally {
+            closes.forEach((close) => close());
+        }
+    });
+
     it("logs a safe sampling diagnostic under its own name and ends its subscriptions", async () => {
         const advances = new MemoryAdvances();
         vi.spyOn(advances, "byIds").mockImplementation(() => {
