@@ -320,6 +320,7 @@ const statusFeed = (client: TaxiClient, transferId: string): StatusFeed | undefi
             onChanged: receive,
             onError: () => {
                 live = false;
+                wake();
             },
         });
         return {
@@ -510,8 +511,8 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 ? feed.wait(delay)
                 : new Promise<void>((resolve) => setTimeout(resolve, delay)));
         }
-        // A stream can stall after its snapshot; read once before calling the outcome open.
-        if (feed?.live()) {
+        // A stream can stall or fail after its snapshot; read once before calling the outcome open.
+        if (feed) {
             const txid = await settle(await read());
             if (txid) return txid;
         }

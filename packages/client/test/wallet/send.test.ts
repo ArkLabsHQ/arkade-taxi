@@ -130,7 +130,11 @@ const fakeTaxi = ({ readyAt = 0, lockAfter = 0 } = {}) => {
     };
     /** The status stream: a snapshot once connected, then each new status on a 250 ms sampler. */
     const eventSource =
-        ({ closed = false, stalled = false } = {}) =>
+        ({
+            closed = false,
+            stalled = false,
+            failsAt,
+        }: { closed?: boolean; stalled?: boolean; failsAt?: number } = {}) =>
         (url: string): EventSourceLike => {
             hits.push({ at: Date.now() - start, route: `SSE ${new URL(url).pathname}` });
             const listeners = new Map<string, Set<StreamListener>>();
@@ -141,14 +145,18 @@ const fakeTaxi = ({ readyAt = 0, lockAfter = 0 } = {}) => {
                 sent = data;
                 listeners.get(type)?.forEach((listener) => listener({ data }));
             };
+            const fail = () =>
+                listeners
+                    .get("error")
+                    ?.forEach((listener) => listener({ data: "", target: { readyState: 2 } }));
             let sampler: ReturnType<typeof setInterval> | undefined;
+            let failure: ReturnType<typeof setTimeout> | undefined;
             queueMicrotask(() => {
-                if (closed)
-                    return listeners
-                        .get("error")
-                        ?.forEach((listener) => listener({ data: "", target: { readyState: 2 } }));
+                if (closed) return fail();
                 send("transfers-snapshot");
                 if (!stalled) sampler = setInterval(() => send("transfers-changed"), 250);
+                if (failsAt !== undefined)
+                    failure = setTimeout(fail, failsAt - (Date.now() - start));
             });
             return {
                 addEventListener(type: string, listener: StreamListener) {
@@ -157,7 +165,10 @@ const fakeTaxi = ({ readyAt = 0, lockAfter = 0 } = {}) => {
                 removeEventListener(type: string, listener: StreamListener) {
                     listeners.get(type)?.delete(listener);
                 },
-                close: () => clearInterval(sampler),
+                close: () => {
+                    clearInterval(sampler);
+                    clearTimeout(failure);
+                },
             };
         };
     const fetch = async (input: unknown, init: RequestInit = {}) => {
@@ -535,6 +546,19 @@ describe("sender round trips", () => {
             ).resolves.toMatch(/^[0-9a-f]{64}$/);
             expect(taxi.times("GET /v1/transfers/tr_01")).toEqual([33_000]);
         });
+
+        it.each([32_500, 33_000])(
+            "reads the status when a stalled stream fails at %i ms",
+            async (failsAt) => {
+                const taxi = fakeTaxi({ readyAt: 2_500, lockAfter: 1_500 });
+                vi.stubGlobal("fetch", taxi.fetch);
+                current = coin(1_000);
+                await expect(
+                    drive(send("recycle", streaming(taxi.eventSource({ stalled: true, failsAt })))),
+                ).resolves.toMatch(/^[0-9a-f]{64}$/);
+                expect(taxi.times("GET /v1/transfers/tr_01")).toEqual([failsAt]);
+            },
+        );
     });
 
     it("sends on a fresh /v1/info read after a probe saw the Taxi paused", async () => {
