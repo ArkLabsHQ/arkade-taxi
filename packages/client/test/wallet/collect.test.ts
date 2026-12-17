@@ -292,6 +292,17 @@ describe("heldCoin", () => {
         expect(heldCoin(held({ ownerKey: "0d".repeat(32) }), [coin()], OWNER_KEY)).toBeUndefined();
     });
 
+    it("takes a sender's coin only on a leaf of the sender and one other key", () => {
+        const shared = new VtxoScript([
+            MultisigTapscript.encode({ pubkeys: [key(OWNER), key(SERVER), key(TAXI)] }).script,
+            CSVMultisigTapscript.encode({
+                timelock: { type: "blocks", value: 144n },
+                pubkeys: [key(OWNER)],
+            }).script,
+        ]);
+        expect(heldCoin(held(), [coin({}, shared)], OWNER_KEY)).toBeUndefined();
+    });
+
     it("reads an entry as free only when neither fare takes anything", () => {
         expect(isFreeHeld(held())).toBe(true);
         expect(isFreeHeld(held({ fareSats: "1" }))).toBe(false);

@@ -1,4 +1,9 @@
-import { ArkAddress, type ExtendedVirtualCoin, type Identity } from "@arkade-os/sdk";
+import {
+    ArkAddress,
+    type ExtendedVirtualCoin,
+    type Identity,
+    MultisigTapscript,
+} from "@arkade-os/sdk";
 import { hex } from "@scure/base";
 import type { HeldWire } from "@arkade-taxi/protocol";
 import type { TaxiClient } from "../client";
@@ -61,18 +66,20 @@ export const heldCoin = <C extends ExtendedVirtualCoin>(
     return coins
         .filter((coin) => {
             if (BigInt(coin.value) < BigInt(held.neededSats)) return false;
-            let input;
+            let input, keys;
             try {
                 [input] = fundingInputsFromVtxos([coin]);
+                keys = MultisigTapscript.decode(input!.spendLeaf).params.pubkeys.map(hex.encode);
             } catch {
                 return false;
             }
-            if (input!.operatorKeyTweaks?.length) return false;
+            // The Taxi takes no leaf but the owner and the Arkade Service alone.
+            if (input!.operatorKeyTweaks?.length || keys.length !== 2) return false;
             return script
                 ? coin.script === script
                 : held.owner === "sender" &&
                       held.ownerKey === senderKey &&
-                      hex.encode(input!.spendLeaf).includes(`20${senderKey}`);
+                      keys.includes(senderKey);
         })
         .reduce<C | undefined>(
             (smallest, coin) => (smallest && smallest.value <= coin.value ? smallest : coin),
