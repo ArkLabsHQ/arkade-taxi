@@ -13,6 +13,8 @@ import type {
     CollectCompletedResponse,
     CollectGraphResponse,
     FareWire,
+    HeldState,
+    HeldWire,
     QuoteParams,
     ReceiverClaimDescriptorWire,
     ReceiverClaimState,
@@ -54,6 +56,8 @@ export interface DecodedInfo {
     assetRules: AssetRuleWire[];
     maxPerPaymentTopupSats: bigint;
     paused: boolean;
+    /** `custody-release/1`: the Taxi pays out the funds it holds. */
+    features: string[];
 }
 
 export interface DecodedQuote {
@@ -403,6 +407,54 @@ const receiverClaim = (value: unknown, label: string): ReceiverClaimWire => {
     return wire as unknown as ReceiverClaimWire;
 };
 
+const heldStates = new Set<HeldState>(["held", "releasing", "released", "forfeit"]);
+
+const heldEntry = (value: unknown, label: string): HeldWire => {
+    const wire = exactRecord(
+        value,
+        [
+            "transferId",
+            "owner",
+            "state",
+            "owedSats",
+            "fareSats",
+            "neededSats",
+            "collectable",
+            "expiresAt",
+            "updatedAt",
+        ],
+        ["receiverAddress", "ownerKey", "asset", "releaseTxid"],
+        label,
+    );
+    str(wire.transferId, `${label}.transferId`);
+    if (wire.owner === "receiver") {
+        str(wire.receiverAddress, `${label}.receiverAddress`);
+        if (wire.ownerKey !== undefined) invalid(`${label} receiver entries carry no ownerKey`);
+    } else if (wire.owner === "sender") {
+        bytes32(wire.ownerKey, `${label}.ownerKey`);
+        if (wire.receiverAddress !== undefined)
+            invalid(`${label} sender entries carry no receiverAddress`);
+    } else invalid(`${label}.owner is invalid`);
+    if (typeof wire.state !== "string" || !heldStates.has(wire.state as HeldState))
+        invalid(`${label}.state is invalid`);
+    for (const key of ["owedSats", "fareSats", "neededSats"] as const)
+        satsFromWire(wire[key] as string, `${label}.${key}`);
+    if (bool(wire.collectable, `${label}.collectable`) && wire.state !== "held")
+        invalid(`${label} only held entries are collectable`);
+    uint(wire.expiresAt, `${label}.expiresAt`);
+    uint(wire.updatedAt, `${label}.updatedAt`);
+    if (wire.asset !== undefined) {
+        const asset = exactRecord(wire.asset, ["assetId", "owedUnits", "fareUnits"], [], label);
+        assetId(asset.assetId, `${label}.asset.assetId`);
+        satsFromWire(asset.owedUnits as string, `${label}.asset.owedUnits`);
+        satsFromWire(asset.fareUnits as string, `${label}.asset.fareUnits`);
+    }
+    if (wire.releaseTxid !== undefined) bytes32(wire.releaseTxid, `${label}.releaseTxid`);
+    if ((wire.state === "released") !== (wire.releaseTxid !== undefined))
+        invalid(`${label} carries releaseTxid exactly when released`);
+    return wire as unknown as HeldWire;
+};
+
 export function decodeInfo(info: InfoResponse): DecodedInfo {
     return wrap("info", () => {
         if (info === null || typeof info !== "object") invalid("info must be an object");
@@ -423,6 +475,12 @@ export function decodeInfo(info: InfoResponse): DecodedInfo {
                 "info.maxPerPaymentTopupSats",
             ),
             paused: bool(info.paused, "info.paused"),
+            features:
+                info.features === undefined
+                    ? []
+                    : dataArray(info.features, "info.features").map((feature, index) =>
+                          str(feature, `info.features[${index}]`),
+                      ),
         };
     });
 }
@@ -581,11 +639,18 @@ export function decodeStatus(res: TransferStatusResponse): TransferStatusRespons
 
 export function decodeClaimsSnapshot(value: unknown): ClaimsSnapshotResponse {
     return wrap("claims snapshot", () => {
-        const body = exactRecord(value, ["claims"], [], "claims snapshot");
+        const body = exactRecord(value, ["claims"], ["held"], "claims snapshot");
         return {
             claims: dataArray(body.claims, "claims snapshot claims").map((claim, index) =>
                 receiverClaim(claim, `claims[${index}]`),
             ),
+            ...(body.held === undefined
+                ? {}
+                : {
+                      held: dataArray(body.held, "claims snapshot held").map((entry, index) =>
+                          heldEntry(entry, `held[${index}]`),
+                      ),
+                  }),
         };
     });
 }

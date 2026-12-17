@@ -1,9 +1,13 @@
 import { ArkAddress } from "@arkade-os/sdk";
 import { advanceKind, type Advance } from "@arkade-taxi/core";
-import type { AdvanceRepository } from "@arkade-taxi/db";
+import type { AdvanceRepository, CustodyRecord, CustodyRepository } from "@arkade-taxi/db";
 import {
+    assetIdToWire,
+    bytesToHex,
     fareToWire,
+    hexToBytes,
     quoteParamsToWire,
+    type HeldWire,
     type ReceiverClaimState,
     type ReceiverClaimWire,
 } from "@arkade-taxi/protocol";
@@ -12,6 +16,7 @@ import { ServiceError } from "./errors";
 import type { RouteDeps } from "./routes";
 import { validatePersistedLockupGraph } from "./arkade/submit";
 import { readFundingSource } from "./arkade/fundingSource";
+import { custodyTerms } from "./custody";
 
 export const ACTIVE_CLAIM_STATES = ["locking", "locked", "recovering"] as const;
 
@@ -49,6 +54,88 @@ export function parseReceiverAddresses(
         return decoded.vtxoTaprootKey;
     });
     return { addresses, receiverKeys };
+}
+
+export interface ClaimOwners extends ParsedReceivers {
+    /** Present only when the request named a sender: that opts in to held entries. */
+    senderKeys?: Uint8Array[];
+}
+
+/** 1 to 64 unique values across `receiver` addresses and `sender` x-only keys. */
+export function parseClaimOwners(
+    query: URLSearchParams,
+    config: Pick<RuntimeConfig, "addressHrp" | "serverPubkey">,
+): ClaimOwners {
+    const receivers = query.getAll("receiver");
+    const senders = [...new Set(query.getAll("sender"))];
+    if (!senders.length) return parseReceiverAddresses(receivers, config);
+    if (new Set(receivers).size + senders.length > 64)
+        invalidBatch("claim batch must contain between 1 and 64 unique values");
+    const senderKeys = senders.map((value) =>
+        /^[0-9a-f]{64}$/.test(value)
+            ? hexToBytes(value, "sender")
+            : invalidBatch("sender must be a lowercase x-only key"),
+    );
+    return {
+        ...(receivers.length
+            ? parseReceiverAddresses(receivers, config)
+            : { addresses: [], receiverKeys: [] }),
+        senderKeys,
+    };
+}
+
+export function toHeldWire(
+    row: CustodyRecord,
+    config: Pick<RuntimeConfig, "addressHrp" | "serverPubkey" | "dust" | "vtxoMinAmount">,
+): HeldWire {
+    const terms = custodyTerms(row, config);
+    return {
+        transferId: row.advanceId,
+        owner: row.owner,
+        ...(row.owner === "receiver"
+            ? {
+                  receiverAddress: new ArkAddress(
+                      config.serverPubkey,
+                      row.ownerKey,
+                      config.addressHrp,
+                  ).encode(),
+              }
+            : { ownerKey: bytesToHex(row.ownerKey) }),
+        state: row.state,
+        owedSats: row.owedSats.toString(),
+        fareSats: terms.satsFare.toString(),
+        neededSats: terms.neededSats.toString(),
+        ...(row.assetId
+            ? {
+                  asset: {
+                      assetId: assetIdToWire(row.assetId),
+                      owedUnits: row.assetUnits!.toString(),
+                      fareUnits: terms.assetFare.toString(),
+                  },
+              }
+            : {}),
+        collectable: row.state === "held" && terms.payable,
+        expiresAt: row.expiresAt,
+        ...(row.releaseTxid ? { releaseTxid: row.releaseTxid } : {}),
+        updatedAt: row.updatedAt,
+    };
+}
+
+/** Every state: a wallet that missed the payout learns its txid from the next snapshot. */
+export function listHeld(
+    deps: {
+        config: Parameters<typeof toHeldWire>[1];
+        custody?: Pick<CustodyRepository, "byOwners">;
+    },
+    owners: { receiverKeys: Uint8Array[]; senderKeys: Uint8Array[] },
+): HeldWire[] {
+    if (!deps.custody) return [];
+    return [
+        ...deps.custody.byOwners("receiver", owners.receiverKeys),
+        ...deps.custody.byOwners("sender", owners.senderKeys),
+    ]
+        .sort((a, b) => a.updatedAt - b.updatedAt || a.advanceId.localeCompare(b.advanceId))
+        .map((row) => toHeldWire(row, deps.config));
 }
 
 export function listReceiverClaims(

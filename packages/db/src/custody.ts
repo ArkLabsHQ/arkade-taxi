@@ -43,6 +43,8 @@ export interface CustodyRecord {
     /** A write-off: the time and the operator who did it, never a transaction. */
     sweptAt?: number;
     sweptActor?: string;
+    /** The last state change; a lease renewal is not one. */
+    updatedAt: number;
 }
 
 /** Owed totals, for the operator surface and the lending gate. */
@@ -129,6 +131,7 @@ interface Row {
     released_at: bigint | null;
     swept_at: bigint | null;
     swept_actor: string | null;
+    updated_at: bigint;
 }
 
 const COLUMNS = `advance_id, owner_key,
@@ -136,7 +139,7 @@ const COLUMNS = `advance_id, owner_key,
         AS recovery_recipient, asset_txid, asset_group_index, asset_units, owed_sats,
     loan_sats, fare_currency, fare_units, state, held_at, expires_at, release_expected_txid,
     release_lease_owner, release_lease_token, release_lease_until, release_txid, released_at,
-    swept_at, swept_actor`;
+    swept_at, swept_actor, updated_at`;
 
 const txid = (value: string, what: string): string => {
     if (!/^[0-9a-f]{64}$/.test(value)) throw new Error(`custody: invalid ${what}`);
@@ -175,8 +178,8 @@ export function openCustodyRow(
     db.prepare(
         `INSERT OR IGNORE INTO custody (advance_id, owner_key, asset_txid, asset_group_index,
             asset_units, owed_sats, loan_sats, fare_currency, fare_units, state, held_at,
-            expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?)`,
+            expires_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?, ?)`,
     ).run(
         advance.id,
         advance.recoveryRecipient === "receiver" ? advance.receiverKey : advance.senderKey,
@@ -191,6 +194,7 @@ export function openCustodyRow(
         advance.receiverFare?.units ?? null,
         clock(at, "reclaim clock"),
         clock(at, "reclaim clock") + windowSeconds,
+        at,
     );
 }
 
@@ -224,6 +228,21 @@ export class CustodyRepository {
             .safeIntegers(true)
             .all(ownerKey)
             .map((row) => this.#decode(row));
+    }
+
+    /** Rows each key owns in its own domain: a receiver's address key never finds a sender row. */
+    byOwners(owner: CustodyRecord["owner"], keys: readonly Uint8Array[]): CustodyRecord[] {
+        assertNativeAccess(this.db);
+        if (!keys.length) return [];
+        return this.db
+            .prepare<Uint8Array[], Row>(
+                `SELECT ${COLUMNS} FROM custody WHERE owner_key IN (${keys.map(() => "?").join(", ")})
+                 ORDER BY updated_at, advance_id`,
+            )
+            .safeIntegers(true)
+            .all(...keys)
+            .map((row) => this.#decode(row))
+            .filter((row) => row.owner === owner);
     }
 
     listActive(): CustodyRecord[] {
@@ -334,10 +353,18 @@ export class CustodyRepository {
                     .prepare(
                         `UPDATE custody SET state = 'releasing', release_lease_owner = ?,
                          release_lease_token = ?, release_lease_until = ?,
-                         release_expected_txid = ?, release_graph = ?
+                         release_expected_txid = ?, release_graph = ?, updated_at = ?
                          WHERE advance_id = ? AND state = 'held' AND swept_at IS NULL`,
                     )
-                    .run(owner, token, until, commitment.txid, commitment.graph, advanceId).changes;
+                    .run(
+                        owner,
+                        token,
+                        until,
+                        commitment.txid,
+                        commitment.graph,
+                        now,
+                        advanceId,
+                    ).changes;
                 if (changed !== 1) throw new CustodyError("custody_release_in_progress", advanceId);
                 const insert = this.db.prepare(
                     "INSERT INTO custody_release_inputs VALUES (?, ?, ?, ?)",
@@ -419,12 +446,12 @@ export class CustodyRepository {
                     .prepare(
                         `UPDATE custody SET state = 'released', release_txid = ?, released_at = ?,
                          release_lease_owner = NULL, release_lease_token = NULL,
-                         release_lease_until = NULL
+                         release_lease_until = NULL, updated_at = ?
                          WHERE advance_id = ? AND state = 'releasing' AND release_lease_owner = ?
                          AND release_lease_token = ? AND release_expected_txid = ?
                          AND swept_at IS NULL`,
                     )
-                    .run(releaseTxid, at, advanceId, owner, token, releaseTxid).changes;
+                    .run(releaseTxid, at, at, advanceId, owner, token, releaseTxid).changes;
                 if (changed !== 1) return false;
                 this.db
                     .prepare("DELETE FROM custody_release_inputs WHERE advance_id = ?")
@@ -444,11 +471,11 @@ export class CustodyRepository {
                     .prepare(
                         `UPDATE custody SET state = 'held', release_lease_owner = NULL,
                          release_lease_token = NULL, release_lease_until = NULL,
-                         release_expected_txid = NULL, release_graph = NULL
+                         release_expected_txid = NULL, release_graph = NULL, updated_at = ?
                          WHERE advance_id = ? AND state = 'releasing' AND release_lease_owner = ?
                          AND release_lease_token = ?`,
                     )
-                    .run(advanceId, owner, token).changes;
+                    .run(at, advanceId, owner, token).changes;
                 if (changed === 1)
                     this.db
                         .prepare("DELETE FROM custody_release_inputs WHERE advance_id = ?")
@@ -481,10 +508,11 @@ export class CustodyRepository {
                     throw new CustodyError("custody_window_open", advanceId);
                 const changed = this.db
                     .prepare(
-                        `UPDATE custody SET state = 'forfeit', swept_actor = ?, swept_at = ?
+                        `UPDATE custody SET state = 'forfeit', swept_actor = ?, swept_at = ?,
+                         updated_at = ?
                          WHERE advance_id = ? AND state = 'held' AND swept_at IS NULL`,
                     )
-                    .run(actor, at, advanceId).changes;
+                    .run(actor, at, at, advanceId).changes;
                 if (changed !== 1) throw new CustodyError("custody_release_in_progress", advanceId);
                 this.#policy.recordOperation("custody-write-off", actor);
             })
@@ -556,6 +584,7 @@ export class CustodyRepository {
             ...(r.swept_actor !== null
                 ? { sweptActor: r.swept_actor, sweptAt: Number(r.swept_at) }
                 : {}),
+            updatedAt: Number(r.updated_at),
         };
     }
 }

@@ -38,7 +38,7 @@ interface ResponseSpec {
 interface Parameter {
     name: string;
     in: "path" | "query";
-    required: true;
+    required: boolean;
     description: string;
     schema: Schema;
 }
@@ -190,24 +190,34 @@ const schemas: Record<string, Schema> = {
             unclaimedMode: constant("reclaim"),
         }),
     },
-    InfoResponse: object({
-        protocolVersion: { type: "integer", const: PROTOCOL_VERSION },
-        operatorKey: {
-            ...key32,
-            description: "Payout destination for every covenant repayment; never a signer.",
+    InfoResponse: object(
+        {
+            protocolVersion: { type: "integer", const: PROTOCOL_VERSION },
+            operatorKey: {
+                ...key32,
+                description: "Payout destination for every covenant repayment; never a signer.",
+            },
+            serverKey: {
+                ...key32,
+                description:
+                    "Arkade operator key. Every leaf but the emergency exit names it, tweaked by that leaf's Arkade Script. Check it against the arkd you already trust.",
+            },
+            arkdUrl: str,
+            dust: decimal,
+            vtxoMinAmount: decimal,
+            assetRules: { type: "array", items: ref("AssetRule") },
+            maxPerPaymentTopupSats: decimal,
+            paused: bool,
         },
-        serverKey: {
-            ...key32,
-            description:
-                "Arkade operator key. Every leaf but the emergency exit names it, tweaked by that leaf's Arkade Script. Check it against the arkd you already trust.",
+        {
+            features: {
+                type: "array",
+                items: str,
+                description:
+                    "Optional capabilities. `custody-release/1`: held funds can be collected.",
+            },
         },
-        arkdUrl: str,
-        dust: decimal,
-        vtxoMinAmount: decimal,
-        assetRules: { type: "array", items: ref("AssetRule") },
-        maxPerPaymentTopupSats: decimal,
-        paused: bool,
-    }),
+    ),
     FundingInput: {
         description: "A sender VTXO funding the transfer.",
         ...object(
@@ -576,7 +586,39 @@ const schemas: Record<string, Schema> = {
             { claim: ref("ClaimDescriptor"), spentTxid: txid, failureCode: text },
         ),
     },
-    ClaimsSnapshot: object({ claims: { type: "array", items: ref("ReceiverClaim") } }),
+    Held: {
+        description:
+            "Funds the Taxi holds for a transfer's owner. `receiverAddress` is present exactly when `owner` is `receiver`, `ownerKey` exactly when it is `sender`. Every state is listed, so a missed payout shows its `releaseTxid`.",
+        ...object(
+            {
+                transferId: text,
+                owner: oneOfStrings("receiver", "sender"),
+                state: oneOfStrings("held", "releasing", "released", "forfeit"),
+                owedSats: decimal,
+                fareSats: decimal,
+                neededSats: {
+                    ...decimal,
+                    description: "Sats the owner's coin must bring for the payout to clear dust.",
+                },
+                collectable: bool,
+                expiresAt: unixSeconds,
+                updatedAt: unixSeconds,
+            },
+            {
+                receiverAddress: str,
+                ownerKey: key32,
+                asset: object({ assetId: ref("AssetId"), owedUnits: decimal, fareUnits: decimal }),
+                releaseTxid: txid,
+            },
+        ),
+    },
+    ClaimsSnapshot: {
+        description: "`held` is present exactly when the request named a `sender`.",
+        ...object(
+            { claims: { type: "array", items: ref("ReceiverClaim") } },
+            { held: { type: "array", items: ref("Held") } },
+        ),
+    },
     CollectRequest: object({
         ownerCoin: {
             description:
@@ -775,6 +817,7 @@ const examples = {
         ],
         maxPerPaymentTopupSats: "1000",
         paused: false,
+        features: ["custody-release/1"],
     },
     quote: {
         transferId: "adv-1",
@@ -1028,6 +1071,20 @@ const examples = {
                 },
             },
         ],
+        held: [
+            {
+                transferId: "adv-2",
+                owner: "sender",
+                ownerKey: "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+                state: "held",
+                owedSats: "200",
+                fareSats: "0",
+                neededSats: "130",
+                collectable: true,
+                expiresAt: 1759592000,
+                updatedAt: 1757000000,
+            },
+        ],
     },
     collectGraph: {
         transferId: "adv-1",
@@ -1172,14 +1229,22 @@ const transfers: Parameter[] = [
         schema: { type: "array", items: str, minItems: 1 },
     },
 ];
-const receivers: Parameter[] = [
+const owners: Parameter[] = [
     {
         name: "receiver",
         in: "query",
-        required: true,
+        required: false,
         description:
-            "Canonical Arkade address on this server's network and server key. Repeat for 1 to 64 unique addresses.",
-        schema: { type: "array", items: str, minItems: 1 },
+            "Canonical Arkade address on this server's network and server key. Repeat it; with `sender`, 1 to 64 unique values in all.",
+        schema: { type: "array", items: str },
+    },
+    {
+        name: "sender",
+        in: "query",
+        required: false,
+        description:
+            "A payer's x-only identity key in lowercase hex. Naming one adds `held` to the response, for both the receivers and the senders named.",
+        schema: { type: "array", items: key32 },
     },
 ];
 
@@ -1395,10 +1460,10 @@ export const openApiDocument: {
         "/v1/claims": {
             get: {
                 tags: ["Claims"],
-                summary: "Active claims for receivers",
+                summary: "Active claims, and funds held for you",
                 description:
-                    "Claims in `locking`, `locked` or `recovering` state. A `locked` claim carries its claim descriptor.",
-                parameters: receivers,
+                    "Claims in `locking`, `locked` or `recovering` state. A `locked` claim carries its claim descriptor. With a `sender`, `held` lists funds the Taxi holds for every receiver and sender named.",
+                parameters: owners,
                 responses: {
                     200: ok("ClaimsSnapshot", examples.claims),
                     400: error("`invalid_receiver_batch`."),
@@ -1467,8 +1532,8 @@ export const openApiDocument: {
                 tags: ["Claims"],
                 summary: "Stream claim changes",
                 description:
-                    "Server-sent events. On connect one `claims-snapshot` event carries the active claims; each `claims-changed` event carries only the claims that changed since, including terminal transitions. Both `data` payloads are `ClaimsSnapshot` JSON. A `heartbeat` event with `{}` data follows every 15 seconds.",
-                parameters: receivers,
+                    "Server-sent events. On connect one `claims-snapshot` event carries the active claims, and `held` when a `sender` is named; each `claims-changed` event carries only the claims and held entries that changed since, including terminal transitions. Both `data` payloads are `ClaimsSnapshot` JSON. A `heartbeat` event with `{}` data follows every 15 seconds. Reconnect for a fresh snapshot: events missed while disconnected are not replayed.",
+                parameters: owners,
                 responses: {
                     200: {
                         description: "Event stream.",

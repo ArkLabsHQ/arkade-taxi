@@ -114,6 +114,7 @@ describe("a reclaim opens the liability", () => {
             heldAt: HELD_AT,
             expiresAt: DUE,
             releaseInputs: [],
+            updatedAt: HELD_AT,
         });
     });
 
@@ -276,6 +277,16 @@ describe("release", () => {
         ).toThrow(/CHECK constraint failed/);
     });
 
+    it("moves updatedAt on a state change, never on a lease renewal", () => {
+        reclaim();
+        begin("tok-1", [COIN_A], 1_757_002_000);
+        expect(custody.get("adv-1")?.updatedAt).toBe(1_757_002_000);
+        custody.renewReleaseLease("adv-1", "worker-2", "tok-2", 1_757_002_200, 1_757_002_061);
+        expect(custody.get("adv-1")?.updatedAt).toBe(1_757_002_000);
+        custody.abandonRelease("adv-1", "worker-2", "tok-2", 1_757_002_070);
+        expect(custody.get("adv-1")?.updatedAt).toBe(1_757_002_070);
+    });
+
     it("lets another worker take over only a lapsed lease", () => {
         reclaim();
         begin("tok-1", [COIN_A], 1_757_002_000);
@@ -420,6 +431,19 @@ describe("discovery and alarms", () => {
         reclaim();
         expect(custody.byOwner(new Uint8Array(32).fill(0xa1))).toHaveLength(1);
         expect(custody.byOwner(new Uint8Array(32).fill(0xff))).toEqual([]);
+    });
+
+    it("finds each key's rows in its own owner domain only", () => {
+        reclaim();
+        reclaim(senderPaid({ outpoint: { txid: "ee".repeat(32), vout: 1 } }));
+        const receiverKey = new Uint8Array(32).fill(0xa1);
+        const senderKey = new Uint8Array(32).fill(0xb2);
+        const ids = (owner: "sender" | "receiver", keys: Uint8Array[]) =>
+            custody.byOwners(owner, keys).map((row) => row.advanceId);
+        expect(ids("receiver", [receiverKey, senderKey])).toEqual(["adv-1"]);
+        expect(ids("sender", [receiverKey, senderKey])).toEqual(["sender-paid"]);
+        expect(ids("sender", [receiverKey])).toEqual([]);
+        expect(ids("receiver", [])).toEqual([]);
     });
 
     it("lists the rows nearing their window and nothing else", () => {

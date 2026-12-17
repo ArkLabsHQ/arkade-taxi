@@ -417,6 +417,7 @@ async function runServe(): Promise<void> {
         accepting: () => accepting,
         shutdownSignal: shutdown.signal,
         claimFeedLogger: log,
+        custody,
         collect: {
             releaser,
             indexer: runtime.providers.indexerProvider,

@@ -201,11 +201,13 @@ the original graph cannot settle.
 
 ## `GET /v1/claims`
 
-Read-only receiver discovery. Pass repeated URL-encoded `receiver` query keys,
-for example `/v1/claims?receiver=<address-a>&receiver=<address-b>`. A batch must
-contain 1–64 unique canonical Arkade addresses for Taxi's configured network and
-Arkade server key; duplicate addresses are deduplicated. Invalid batches return
-HTTP 400 with `invalid_receiver_batch`.
+Read-only discovery. Pass repeated URL-encoded `receiver` query keys, `sender`
+query keys, or both, for example
+`/v1/claims?receiver=<address-a>&receiver=<address-b>&sender=<key>`. A batch must
+contain 1–64 unique values in all: canonical Arkade addresses for Taxi's
+configured network and Arkade server key, and lowercase hex x-only sender
+identity keys. Duplicates are deduplicated. Invalid batches return HTTP 400 with
+`invalid_receiver_batch`.
 
 The snapshot is `{ "claims": [...] }` containing active `locking`, `locked` and
 `recovering` transfers for those receivers. Each entry identifies the transfer,
@@ -214,13 +216,24 @@ public descriptor needed for independent claim verification. `locking` and
 `recovering` entries are not claimable. Discovery is not proof that an output is
 currently spendable.
 
+Naming a `sender` adds `held`: the funds the Taxi holds for every receiver and
+sender named. When a receiver never claims, the Taxi's reclaim pays the Taxi
+alone. Bitcoin always recovers to the sender; an asset recovers to whoever the
+quote named. What is owed is usually too small to stand as a coin of its own,
+so the Taxi holds it until the owner collects it alongside a coin of their own.
+`held` lists every state, so a payout missed while offline still shows its
+`releaseTxid`. `collectable` is true when a collect would be accepted now, and
+`neededSats` is what the owner's coin must bring for the payout to clear dust.
+A response to a request without a `sender` has no `held` field, so older
+clients keep decoding it.
+
 ## `GET /v1/claims/events`
 
-A batched Server-Sent Events subscription uses the same repeated `receiver`
+A batched Server-Sent Events subscription uses the same `receiver` and `sender`
 query keys and validation. One connection covers the whole batch. The initial
-`claims-snapshot` event contains `{ "claims": [...] }` with active transfers;
-subsequent `claims-changed` events use the same shape and include changed active
-or terminal transfers. Terminal entries are not claimable. A `heartbeat` event
+`claims-snapshot` event contains `{ "claims": [...] }` with active transfers,
+plus `held` when a `sender` is named; subsequent `claims-changed` events use the
+same shape and include changed active or terminal transfers and held entries. Terminal entries are not claimable. A `heartbeat` event
 with `{}` data follows every 15 seconds. Clients should replace their active
 snapshot on connection or reconnect and apply changes by `transferId`; this is
 not a durable event replay or terminal-state proof.
@@ -236,6 +249,40 @@ The client must run `verifyIncomingClaim` with independently trusted provider
 pins and fresh chain/indexer evidence before calling its local verified
 `purchase` or `recycle` flow. HTTP data and SSE notifications cannot replace
 that verification or the caller's payment authorization.
+
+## `POST /v1/claims/{id}/collect`
+
+Builds the payout of funds the Taxi holds, as one Arkade transaction that also
+spends a coin of the owner's. The body names that coin:
+`{ "ownerCoin": { "txid", "vout", "tapTree", "spendLeaf" } }`. The Taxi reads
+its value, assets and expiry from its indexer, never from the request. The
+answer is the unsigned graph `{ transferId, graphId, arkTx, checkpoints,
+payoutSats, units? }`: the Taxi's coins first and the owner's coin last; the
+Taxi's change at vout 0 and the payout at vout 1, to the owner coin's own
+script. The call writes nothing, so an abandoned graph just expires. It works
+while the Taxi is paused or short of reserve, which gate only new business.
+
+## `POST /v1/claims/{id}/collect/{graphId}`
+
+The body is `{ arkTx, checkpoints }` with the owner's input and checkpoint
+signed. The Taxi checks the graph is the one `graphId` names, re-checks its own
+coins, co-signs and submits it to arkd in one step, and answers `{ txid }`.
+
+Clients branch on `code`, never the HTTP status:
+
+- 400: `invalid_custody_request`, `custody_owner_coin_invalid`,
+  `custody_graph_mismatch`, `custody_owner_unsigned`.
+- 404: `custody_not_found`.
+- 409: `custody_released`, `custody_swept`, `custody_release_in_progress`,
+  `custody_fare_exceeds_owed`, `custody_change_below_dust`. After
+  `custody_release_input_conflict` or `custody_release_stale`, request a new
+  graph.
+- 503: `not_ready`, `runtime_unsafe`, `custody_release_unavailable`,
+  `custody_release_awaiting_liquidity`, `database_busy`, `shutting_down`.
+  `custody_release_unconfirmed` means the payout is committed and the Taxi
+  finishes it: watch `held` instead of collecting again.
+
+`/v1/info` lists `custody-release/1` in `features` where collect is served.
 
 ## No claim-spend or refund-submission endpoints
 
@@ -257,7 +304,8 @@ fell behind, close unsafe admission, and remain visible through readiness and
 the admin API.
 
 A reclaim pays the operator alone, so it opens a `custody` row naming the
-recovery owner and what is owed to them. The deployed Arkade Service's special
+recovery owner and what is owed to them; the owner collects it through
+`/v1/claims/{id}/collect`. The deployed Arkade Service's special
 covenant settlement remains an external assumption verified by the complete
 live deployment gate; Taxi does not implement an upstream forfeit mechanism.
 

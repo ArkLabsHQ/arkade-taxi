@@ -168,7 +168,7 @@ function insertRawReceiveQuote(db: Database, overrides: Record<string, unknown> 
 describe("v1 schema initialization", () => {
     it("matches the canonical columns, indexes, foreign keys and constraints", () => {
         expect(schemaDigest(initialized())).toBe(
-            "4f6cff00fcd267877287e0a9ab2f525a61fbb455323a137f99706c8661e1799e",
+            "a93e75d2408d7fa4f997d897c6e2b2c22c59712c2c7ddcfa0b9b55297958ec9f",
         );
     });
 
@@ -414,6 +414,7 @@ describe("current financial schema constraints", () => {
             state,
             held_at: 1n,
             expires_at: 2n,
+            updated_at: 1n,
             ...extra,
         });
         // One row at a time: advance_id is the key and the outpoint is unique.

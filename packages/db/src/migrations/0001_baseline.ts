@@ -118,6 +118,7 @@ CREATE TABLE custody (
     released_at INTEGER,
     swept_at INTEGER,
     swept_actor TEXT,
+    updated_at INTEGER NOT NULL,
     CHECK ((asset_txid IS NULL) = (asset_group_index IS NULL)),
     CHECK ((asset_txid IS NULL) = (asset_units IS NULL)),
     CHECK ((fare_currency IS NULL) = (fare_units IS NULL)),
@@ -132,7 +133,8 @@ CREATE TABLE custody (
             AND release_lease_until IS NOT NULL
         )
     ),
-    CHECK (expires_at > held_at)
+    CHECK (expires_at > held_at),
+    CHECK (updated_at >= held_at)
 );
 
 CREATE TABLE custody_release_inputs (

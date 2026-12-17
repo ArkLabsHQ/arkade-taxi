@@ -1,9 +1,11 @@
 import { Hono, type Context, type Env } from "hono";
 import { TERMINAL_STATES } from "@arkade-taxi/core";
+import type { CustodyRepository } from "@arkade-taxi/db";
 import {
     bytesToHex,
     PROTOCOL_VERSION,
     satsToWire,
+    type ClaimsChangedEvent,
     type InfoResponse,
     type LockupRequestBody,
 } from "@arkade-taxi/protocol";
@@ -26,8 +28,14 @@ import type { RecoveryDeadline, SweeperStatus } from "./sweeper";
 import type { LockupReconciler } from "./reconciler";
 import type { WatcherBlocker } from "./watcher";
 import type { FillReconciler } from "./fillReconciler";
-import { ACTIVE_CLAIM_STATES, listReceiverClaims, parseReceiverAddresses } from "./claims";
-import { ReceiverClaimFeed, TransferFeed, type ClaimFeedLogger } from "./claimFeed";
+import { ACTIVE_CLAIM_STATES, listHeld, listReceiverClaims, parseClaimOwners } from "./claims";
+import {
+    HeldFeed,
+    ReceiverClaimFeed,
+    TransferFeed,
+    type ClaimFeedLogger,
+    type HeldKey,
+} from "./claimFeed";
 import { eventStream, MAX_OPEN_STREAMS, type StreamSlots } from "./sse";
 import { admissionOnlyBlockers } from "./arkade/operatorWallet";
 import { completeCollect, prepareCollect, type CollectDeps } from "./collect";
@@ -47,6 +55,8 @@ export interface RouteDeps extends QuoteDeps {
     providerLimits?: () => Promise<{ vtxoMaxAmount: bigint }>;
     claimFeed?: Pick<ReceiverClaimFeed, "subscribe">;
     transferFeed?: Pick<TransferFeed, "subscribe">;
+    heldFeed?: Pick<HeldFeed, "subscribe">;
+    custody?: Pick<CustodyRepository, "byOwners">;
     claimFeedLogger?: ClaimFeedLogger;
     /** Open event streams across both feeds; defaults to `MAX_OPEN_STREAMS`. */
     maxOpenStreams?: number;
@@ -451,6 +461,8 @@ export function createRoutes(deps: RouteDeps): Hono {
     const claimFeed = deps.claimFeed ?? new ReceiverClaimFeed(deps);
     const transferFeed = deps.transferFeed ?? new TransferFeed(deps);
     const streams: StreamSlots = { open: 0, max: deps.maxOpenStreams ?? MAX_OPEN_STREAMS };
+    const heldFeed =
+        deps.heldFeed ?? (deps.custody && new HeldFeed({ ...deps, custody: deps.custody }));
 
     const handle = async (c: Context, fn: () => unknown | Promise<unknown>) => {
         try {
@@ -475,6 +487,7 @@ export function createRoutes(deps: RouteDeps): Hono {
                 assetRules: p.assetRules.map(assetRuleToWire),
                 maxPerPaymentTopupSats: satsToWire(p.maxPerPaymentTopupSats),
                 paused: p.paused,
+                ...(deps.collect ? { features: ["custody-release/1"] } : {}),
             };
             return body;
         }),
@@ -566,16 +579,15 @@ export function createRoutes(deps: RouteDeps): Hono {
     app.get("/v1/fills/:id", (c) => handle(c, () => getFill(deps.fill, c.req.param("id"))));
 
     app.get("/v1/claims", (c) =>
-        handle(c, () => ({
-            claims: listReceiverClaims(
-                deps,
-                parseReceiverAddresses(
-                    new URL(c.req.url).searchParams.getAll("receiver"),
-                    deps.config,
-                ),
-                ACTIVE_CLAIM_STATES,
-            ),
-        })),
+        handle(c, () => {
+            const owners = parseClaimOwners(new URL(c.req.url).searchParams, deps.config);
+            return {
+                claims: listReceiverClaims(deps, owners, ACTIVE_CLAIM_STATES),
+                ...(owners.senderKeys
+                    ? { held: listHeld(deps, { ...owners, senderKeys: owners.senderKeys }) }
+                    : {}),
+            };
+        }),
     );
 
     const collect = (): CollectDeps => {
@@ -606,27 +618,42 @@ export function createRoutes(deps: RouteDeps): Hono {
 
     app.get("/v1/claims/events", (c) => {
         try {
-            const receivers = parseReceiverAddresses(
-                new URL(c.req.url).searchParams.getAll("receiver"),
-                deps.config,
-            );
-            const baseline = listReceiverClaims(deps, receivers, [
+            const owners = parseClaimOwners(new URL(c.req.url).searchParams, deps.config);
+            const baseline = listReceiverClaims(deps, owners, [
                 ...ACTIVE_CLAIM_STATES,
                 ...TERMINAL_STATES,
             ]);
             const snapshot = baseline.filter((claim) =>
                 ACTIVE_CLAIM_STATES.some((state) => state === claim.state),
             );
+            const held =
+                owners.senderKeys && listHeld(deps, { ...owners, senderKeys: owners.senderKeys });
+            const heldKeys: HeldKey[] = [
+                ...owners.receiverKeys.map((key) => ({ owner: "receiver" as const, key })),
+                ...(owners.senderKeys ?? []).map((key) => ({ owner: "sender" as const, key })),
+            ];
             return eventStream(
                 c,
                 streams,
-                { event: "claims-snapshot", data: { claims: snapshot } },
-                (send, stop) =>
-                    claimFeed.subscribe(
-                        receivers.receiverKeys,
-                        { onChanged: (event) => send("claims-changed", event), onError: stop },
-                        baseline,
-                    ),
+                { event: "claims-snapshot", data: { claims: snapshot, ...(held ? { held } : {}) } },
+                (send, stop) => {
+                    const listener = {
+                        onChanged: (event: ClaimsChangedEvent) => send("claims-changed", event),
+                        onError: stop,
+                    };
+                    const offs: (() => void)[] = [];
+                    const off = () => offs.forEach((unsubscribe) => unsubscribe());
+                    try {
+                        if (owners.receiverKeys.length)
+                            offs.push(claimFeed.subscribe(owners.receiverKeys, listener, baseline));
+                        if (held && heldFeed)
+                            offs.push(heldFeed.subscribe(heldKeys, listener, held));
+                    } catch (error) {
+                        off();
+                        throw error;
+                    }
+                    return off;
+                },
             );
         } catch (error) {
             const err = ServiceError.from(error);

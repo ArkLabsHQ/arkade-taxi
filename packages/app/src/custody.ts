@@ -112,6 +112,25 @@ export function custodySolvencyView(args: {
  * the reclaim, and the fare is the one the covenant committed to — read off the
  * row, never re-quoted.
  */
+/** What a row pays its owner, whatever coin they bring. */
+export function custodyTerms(row: CustodyRecord, limits: { dust: bigint; vtxoMinAmount: bigint }) {
+    const satsFare = row.fare?.currency === "sats" ? row.fare.units : 0n;
+    const assetFare = row.fare?.currency === "asset" ? row.fare.units : 0n;
+    const netSats = row.owedSats - satsFare;
+    const netUnits = (row.assetUnits ?? 0n) - assetFare;
+    const floor = limits.vtxoMinAmount > limits.dust ? limits.vtxoMinAmount : limits.dust;
+    return {
+        satsFare,
+        assetFare,
+        netSats,
+        netUnits,
+        floor,
+        neededSats: floor > netSats ? floor - netSats : 0n,
+        // A receiver-paid sats fare on an asset row is paid from the owner's own coin (spec 4).
+        payable: netUnits >= 0n && (netUnits > 0n || netSats > 0n),
+    };
+}
+
 export function planCustodyRelease(args: {
     row: CustodyRecord;
     ownerCoinSats: bigint;
@@ -120,23 +139,20 @@ export function planCustodyRelease(args: {
     vtxoMinAmount: bigint;
 }): CustodyReleasePlan {
     const { row, ownerCoinSats, ownerScript, dust, vtxoMinAmount } = args;
-    const satsFare = row.fare?.currency === "sats" ? row.fare.units : 0n;
-    const assetFare = row.fare?.currency === "asset" ? row.fare.units : 0n;
-    const netSats = row.owedSats - satsFare;
-    const netUnits = (row.assetUnits ?? 0n) - assetFare;
-    // A receiver-paid sats fare on an asset row is paid from the owner's own coin (spec 4).
-    if (netUnits < 0n || (netUnits === 0n && netSats <= 0n))
+    const { assetFare, netSats, netUnits, floor, neededSats, payable } = custodyTerms(row, {
+        dust,
+        vtxoMinAmount,
+    });
+    if (!payable)
         throw new CustodyReleaseError(
             "custody_fare_exceeds_owed",
             `fare leaves ${netSats} sats and ${netUnits} units owed`,
         );
-    const floor = vtxoMinAmount > dust ? vtxoMinAmount : dust;
     const ownerAmount = ownerCoinSats + netSats;
-    const needed = floor - netSats;
     if (ownerAmount < floor)
         throw new CustodyReleaseError(
             "custody_change_below_dust",
-            `owner output ${ownerAmount} is below ${floor}; bring ${needed} sats`,
+            `owner output ${ownerAmount} is below ${floor}; bring ${neededSats} sats`,
         );
     return {
         // Funding the net plus dust guarantees a change output, which hosts the
@@ -147,7 +163,7 @@ export function planCustodyRelease(args: {
         assetFare,
         ownerScript,
         ownerAmount,
-        neededSats: needed > 0n ? needed : 0n,
+        neededSats,
     };
 }
 

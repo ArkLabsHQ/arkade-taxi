@@ -12,7 +12,7 @@ import { base64 } from "@scure/base";
 import { decodeLockupEnvelope, encodeLockupEnvelope } from "../src/arkade/psbt";
 import type { RuntimeSafety } from "../src/arkade/types";
 import type { QuoteDeps } from "../src/quotes";
-import { LockupClaimError } from "@arkade-taxi/db";
+import { LockupClaimError, type CustodyRecord } from "@arkade-taxi/db";
 import { isExposed, type Advance, type Outpoint, type Policy } from "@arkade-taxi/core";
 import { bytesToHex } from "@arkade-taxi/protocol";
 import type { RuntimeConfig } from "../src/config";
@@ -340,6 +340,29 @@ export const quoteBody = (over: Record<string, unknown> = {}) => {
 
 /** Enough of AdvanceRepository for the services under test; the real repository
  * is exercised in @arkade-taxi/db. */
+export const heldRecord = (over: Partial<CustodyRecord> = {}): CustodyRecord => ({
+    advanceId: "held-1",
+    ownerKey: senderKey,
+    owner: "sender",
+    owedSats: 200n,
+    loanSats: DUST,
+    state: "held",
+    heldAt: NOW,
+    expiresAt: NOW + 8_640_000,
+    releaseInputs: [],
+    updatedAt: NOW,
+    ...over,
+});
+
+export const memoryCustody = (rows: CustodyRecord[]) => ({
+    byOwners: (owner: CustodyRecord["owner"], keys: readonly Uint8Array[]) =>
+        rows.filter(
+            (row) =>
+                row.owner === owner &&
+                keys.some((key) => bytesToHex(key) === bytesToHex(row.ownerKey)),
+        ),
+});
+
 export class MemoryAdvances {
     readonly rows = new Map<string, Advance>();
     /** 1-based index of the `unsafeOverwrite` call that should throw. */

@@ -1,6 +1,7 @@
 export {
     TaxiClient,
     requestQuoteWhenReady,
+    type ClaimOwners,
     type ClaimSubscription,
     type EventSourceLike,
     type QuoteRequest,

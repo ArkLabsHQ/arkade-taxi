@@ -1,12 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Advance } from "@arkade-taxi/core";
 import { bytesToHex, type ClaimsChangedEvent } from "@arkade-taxi/protocol";
-import { ReceiverClaimFeed, TransferFeed } from "../src/claimFeed";
+import { HeldFeed, ReceiverClaimFeed, TransferFeed } from "../src/claimFeed";
+import { listHeld } from "../src/claims";
 import { toTransferStatus } from "../src/quotes";
 import { buildLockupEnvelope } from "../src/arkade/lockupBuilder";
 import { decodeLockupEnvelope } from "../src/arkade/psbt";
 import { buildRequest, unroll } from "./arkade/lockupFixtures";
-import { advance, config, MemoryAdvances, receiverKey, senderKey } from "./fixtures";
+import {
+    advance,
+    config,
+    heldRecord,
+    MemoryAdvances,
+    memoryCustody,
+    receiverKey,
+    senderKey,
+} from "./fixtures";
 
 function locked(): Advance {
     const request = buildRequest();
@@ -315,5 +324,55 @@ describe("TransferFeed", () => {
             "transfer feed failed",
         );
         expect(failed.onError).toHaveBeenCalledExactlyOnceWith(new Error("internal error"));
+    });
+});
+
+describe("HeldFeed", () => {
+    it("emits a payout though its advance never changes", async () => {
+        const rows = [heldRecord()];
+        const custody = memoryCustody(rows);
+        const feed = new HeldFeed({ config: config(), custody });
+        const watcher = listener();
+        const close = feed.subscribe(
+            [{ owner: "sender", key: senderKey }],
+            watcher,
+            listHeld({ config: config(), custody }, { receiverKeys: [], senderKeys: [senderKey] }),
+        );
+        try {
+            await vi.advanceTimersByTimeAsync(250);
+            expect(watcher.onChanged).not.toHaveBeenCalled();
+            rows[0] = heldRecord({ state: "released", releaseTxid: "ab".repeat(32) });
+            await vi.advanceTimersByTimeAsync(250);
+            expect(watcher.onChanged).toHaveBeenCalledExactlyOnceWith({
+                claims: [],
+                held: [
+                    expect.objectContaining({
+                        state: "released",
+                        releaseTxid: "ab".repeat(32),
+                        collectable: false,
+                    }),
+                ],
+            });
+        } finally {
+            close();
+        }
+    });
+
+    it("never shows a receiver row to a sender with the same key", async () => {
+        const custody = memoryCustody([heldRecord({ owner: "receiver", ownerKey: senderKey })]);
+        const feed = new HeldFeed({ config: config(), custody });
+        const receiver = listener();
+        const sender = listener();
+        const closes = [
+            feed.subscribe([{ owner: "receiver", key: senderKey }], receiver),
+            feed.subscribe([{ owner: "sender", key: senderKey }], sender),
+        ];
+        try {
+            await vi.advanceTimersByTimeAsync(250);
+            expect(receiver.onChanged).toHaveBeenCalledOnce();
+            expect(sender.onChanged).not.toHaveBeenCalled();
+        } finally {
+            closes.forEach((close) => close());
+        }
     });
 });

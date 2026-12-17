@@ -1,12 +1,14 @@
 import { TERMINAL_STATES, type Advance } from "@arkade-taxi/core";
+import type { CustodyRecord, CustodyRepository } from "@arkade-taxi/db";
 import {
     bytesToHex,
     type ClaimsChangedEvent,
+    type HeldWire,
     type ReceiverClaimWire,
     type TransfersChangedEvent,
     type TransferStatusResponse,
 } from "@arkade-taxi/protocol";
-import { ACTIVE_CLAIM_STATES, listReceiverClaims } from "./claims";
+import { ACTIVE_CLAIM_STATES, listReceiverClaims, toHeldWire } from "./claims";
 import { ServiceError } from "./errors";
 import { toTransferStatus, type AdvanceStore } from "./quotes";
 
@@ -29,13 +31,13 @@ interface FeedItem {
     updatedAt: number;
 }
 
-interface FeedSource<Key, Item, Event> {
+interface FeedSource<Key, Row, Item, Event> {
     name: string;
     logger?: ClaimFeedLogger;
     entry(key: Key): [string, Key];
-    read(keys: Key[]): Advance[];
-    keyOf(row: Advance): string;
-    project(key: Key, rows: Advance[]): Item[];
+    read(keys: Key[]): Row[];
+    keyOf(row: Row): string;
+    project(key: Key, rows: Row[]): Item[];
     event(items: Item[]): Event;
 }
 
@@ -63,12 +65,12 @@ const READ_CHUNK = 64;
 const ordered = <Item extends FeedItem>(items: Item[]) =>
     items.sort((a, b) => a.updatedAt - b.updatedAt || a.transferId.localeCompare(b.transferId));
 
-class SampledFeed<Key, Item extends FeedItem, Event> {
+class SampledFeed<Key, Row, Item extends FeedItem, Event> {
     private readonly subscriptions = new Set<Subscription<Key, Item, Event>>();
     private timer?: ReturnType<typeof setInterval>;
     private closed = false;
 
-    constructor(private readonly source: FeedSource<Key, Item, Event>) {}
+    constructor(private readonly source: FeedSource<Key, Row, Item, Event>) {}
 
     private diagnose(stage: "sampling" | "projection", error: unknown): void {
         const code = error instanceof Error && "code" in error ? error.code : undefined;
@@ -129,7 +131,7 @@ class SampledFeed<Key, Item extends FeedItem, Event> {
         const subscriptions = [...this.subscriptions];
         const keys = new Map(subscriptions.flatMap((subscription) => [...subscription.keys]));
         const values = [...keys.values()];
-        let rows: Advance[];
+        let rows: Row[];
         try {
             // Every open stream shares this read: unchunked, about 512 full streams pass
             // SQLite's 32766-variable limit and each distinct size caches a statement.
@@ -141,7 +143,7 @@ class SampledFeed<Key, Item extends FeedItem, Event> {
             subscriptions.forEach((subscription) => this.fail(subscription));
             return;
         }
-        const grouped = new Map<string, Advance[]>();
+        const grouped = new Map<string, Row[]>();
         for (const row of rows) {
             const key = this.source.keyOf(row);
             const group = grouped.get(key) ?? [];
@@ -195,6 +197,7 @@ class SampledFeed<Key, Item extends FeedItem, Event> {
 
 export class ReceiverClaimFeed extends SampledFeed<
     Uint8Array,
+    Advance,
     ReceiverClaimWire,
     ClaimsChangedEvent
 > {
@@ -220,6 +223,7 @@ export class ReceiverClaimFeed extends SampledFeed<
 
 export class TransferFeed extends SampledFeed<
     string,
+    Advance,
     TransferStatusResponse,
     TransfersChangedEvent
 > {
@@ -235,6 +239,38 @@ export class TransferFeed extends SampledFeed<
             keyOf: (row) => row.id,
             project: (_id, rows) => rows.map(toTransferStatus),
             event: (transfers) => ({ transfers }),
+        });
+    }
+}
+
+export interface HeldKey {
+    owner: CustodyRecord["owner"];
+    key: Uint8Array;
+}
+
+/** Custody rows by owner key, so a payout emits an event though its advance never changes. */
+export class HeldFeed extends SampledFeed<HeldKey, CustodyRecord, HeldWire, ClaimsChangedEvent> {
+    constructor(deps: {
+        config: Parameters<typeof toHeldWire>[1];
+        custody: Pick<CustodyRepository, "byOwners">;
+        claimFeedLogger?: ClaimFeedLogger;
+    }) {
+        const id = (owner: HeldKey["owner"], key: Uint8Array) =>
+            `${owner === "receiver" ? "r" : "s"}:${bytesToHex(key)}`;
+        super({
+            name: "held feed",
+            logger: deps.claimFeedLogger,
+            entry: ({ owner, key }) => [id(owner, key), { owner, key: key.slice() }],
+            read: (keys) =>
+                (["receiver", "sender"] as const).flatMap((owner) =>
+                    deps.custody.byOwners(
+                        owner,
+                        keys.filter((k) => k.owner === owner).map((k) => k.key),
+                    ),
+                ),
+            keyOf: (row) => id(row.owner, row.ownerKey),
+            project: (_key, rows) => rows.map((row) => toHeldWire(row, deps.config)),
+            event: (held) => ({ claims: [], held }),
         });
     }
 }
