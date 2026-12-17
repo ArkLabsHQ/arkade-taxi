@@ -2589,7 +2589,7 @@ describe("claim round trips", () => {
                                 operatorKey: hex.encode(operatorKey),
                             },
                         ],
-                        receiverAddress,
+                        receiverAddresses: [receiverAddress],
                         onOffer,
                         onGone: () => {},
                         onError,

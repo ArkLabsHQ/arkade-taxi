@@ -368,8 +368,15 @@ export class MemoryAdvances {
     }
     byReceiverKeys(keys: readonly Uint8Array[]): Advance[] {
         const wanted = new Set(keys.map(bytesToHex));
+        return this.ordered((advance) => wanted.has(bytesToHex(advance.receiverKey)));
+    }
+    byIds(ids: readonly string[]): Advance[] {
+        const wanted = new Set(ids);
+        return this.ordered((advance) => wanted.has(advance.id));
+    }
+    private ordered(keep: (advance: Advance) => boolean): Advance[] {
         return [...this.rows.values()]
-            .filter((advance) => wanted.has(bytesToHex(advance.receiverKey)))
+            .filter(keep)
             .sort((a, b) => a.updatedAt - b.updatedAt || a.id.localeCompare(b.id))
             .map((advance) => ({ ...advance }));
     }

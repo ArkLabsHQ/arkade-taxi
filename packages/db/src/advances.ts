@@ -487,6 +487,7 @@ export class AdvanceRepository {
     readonly #get: Statement<[string], AdvanceRow>;
     readonly #byState: Statement<[AdvanceState], AdvanceRow>;
     readonly #byReceiverKeys = new Map<number, Statement<Buffer[], AdvanceRow>>();
+    readonly #byIds = new Map<number, Statement<string[], AdvanceRow>>();
     readonly #byOutpoint: Statement<[string, number], AdvanceRow>;
     readonly #sponsoredLocked: Statement<[], AdvanceRow>;
     readonly #sweepable: Statement<[bigint, bigint | null], AdvanceRow>;
@@ -625,6 +626,23 @@ export class AdvanceRepository {
             this.#byReceiverKeys.set(keys.size, statement);
         }
         return statement.all(...keys.values()).map(fromRow);
+    }
+
+    byIds(ids: readonly string[]): Advance[] {
+        assertNativeAccess(this.#db);
+        const unique = [...new Set(ids)];
+        if (unique.length === 0) return [];
+        let statement = this.#byIds.get(unique.length);
+        if (!statement) {
+            statement = this.#db
+                .prepare<string[], AdvanceRow>(
+                    `SELECT * FROM advances WHERE id IN (${Array(unique.length).fill("?").join(", ")})
+                     ORDER BY updated_at ASC, id ASC`,
+                )
+                .safeIntegers(true);
+            this.#byIds.set(unique.length, statement);
+        }
+        return statement.all(...unique).map(fromRow);
     }
 
     byOutpoint(o: Outpoint): Advance | undefined {

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Advance } from "@arkade-taxi/core";
 import { bytesToHex, type ClaimsChangedEvent } from "@arkade-taxi/protocol";
-import { ReceiverClaimFeed } from "../src/claimFeed";
+import { ReceiverClaimFeed, TransferFeed } from "../src/claimFeed";
+import { toTransferStatus } from "../src/quotes";
 import { buildLockupEnvelope } from "../src/arkade/lockupBuilder";
 import { decodeLockupEnvelope } from "../src/arkade/psbt";
 import { buildRequest, unroll } from "./arkade/lockupFixtures";
@@ -259,5 +260,60 @@ describe("ReceiverClaimFeed", () => {
         expect(failed).toHaveBeenCalledTimes(1);
         expect(other.onError).toHaveBeenCalledTimes(1);
         expect(other.onChanged).not.toHaveBeenCalled();
+    });
+});
+
+describe("TransferFeed", () => {
+    it("reads every subscribed id in one query per tick and emits only changes", async () => {
+        const advances = new MemoryAdvances();
+        const reads = vi.spyOn(advances, "byIds");
+        const feed = new TransferFeed({ advances });
+        advances.insert(advance({ id: "a", state: "locking" }));
+        const fresh = listener();
+        const known = listener();
+        const closeFresh = feed.subscribe(["a", "b"], fresh);
+        const closeKnown = feed.subscribe(["a"], known, [toTransferStatus(advances.get("a")!)]);
+        try {
+            await vi.advanceTimersByTimeAsync(250);
+            expect(reads).toHaveBeenCalledOnce();
+            expect(reads.mock.calls[0]![0]).toEqual(["a", "b"]);
+            expect(fresh.onChanged).toHaveBeenCalledExactlyOnceWith({
+                transfers: [toTransferStatus(advances.get("a")!)],
+            });
+            expect(known.onChanged).not.toHaveBeenCalled();
+        } finally {
+            closeFresh();
+            closeKnown();
+        }
+    });
+
+    it("reads the ids of many streams in queries of at most 64", async () => {
+        const advances = new MemoryAdvances();
+        const reads = vi.spyOn(advances, "byIds");
+        const feed = new TransferFeed({ advances });
+        const ids = (from: number) => Array.from({ length: 64 }, (_, i) => `t-${from + i}`);
+        const closes = [0, 64, 100].map((from) => feed.subscribe(ids(from), listener()));
+        try {
+            await vi.advanceTimersByTimeAsync(250);
+            expect(reads.mock.calls.map(([batch]) => batch.length)).toEqual([64, 64, 36]);
+        } finally {
+            closes.forEach((close) => close());
+        }
+    });
+
+    it("logs a safe sampling diagnostic under its own name and ends its subscriptions", async () => {
+        const advances = new MemoryAdvances();
+        vi.spyOn(advances, "byIds").mockImplementation(() => {
+            throw Object.assign(new Error("private detail"), { code: "SQLITE_BUSY" });
+        });
+        const claimFeedLogger = { error: vi.fn() };
+        const failed = listener();
+        new TransferFeed({ advances, claimFeedLogger }).subscribe(["a"], failed);
+        await vi.advanceTimersByTimeAsync(250);
+        expect(claimFeedLogger.error).toHaveBeenCalledExactlyOnceWith(
+            { stage: "sampling", errorCode: "SQLITE_BUSY" },
+            "transfer feed failed",
+        );
+        expect(failed.onError).toHaveBeenCalledExactlyOnceWith(new Error("internal error"));
     });
 });

@@ -3,13 +3,20 @@ import { ArkAddress } from "@arkade-os/sdk";
 import { bytesToHex } from "@arkade-taxi/protocol";
 import type { QuoteRequestBody } from "@arkade-taxi/protocol";
 import { TaxiClient } from "../src/client";
-import type { EventSourceLike } from "../src/client";
-import { decodeClaimsChanged, decodeClaimsSnapshot } from "../src/index";
+import {
+    decodeClaimsChanged,
+    decodeClaimsSnapshot,
+    decodeTransfersChanged,
+    decodeTransfersSnapshot,
+    STREAM_STALE_MS,
+    streamHealth,
+} from "../src/index";
 import { ClientErrorCode, TaxiError } from "../src/errors";
 import { signLockup } from "../src/lockup";
 import { verifyQuote } from "../src/verify";
 import {
     args,
+    FakeEventSource,
     info,
     jsonResponse,
     quote,
@@ -333,48 +340,6 @@ describe("receiver claims", () => {
         };
     };
 
-    class FakeEventSource implements EventSourceLike {
-        readonly close = vi.fn();
-        readonly listeners = new Map<
-            string,
-            Set<((event: { data: string }) => void) | ((event: unknown) => void)>
-        >();
-
-        constructor(readonly url: string) {}
-
-        addEventListener(
-            type: "claims-snapshot" | "claims-changed",
-            listener: (event: { data: string }) => void,
-        ): void;
-        addEventListener(type: "error", listener: (event: unknown) => void): void;
-        addEventListener(
-            type: string,
-            listener: ((event: { data: string }) => void) | ((event: unknown) => void),
-        ): void {
-            const listeners = this.listeners.get(type) ?? new Set();
-            listeners.add(listener);
-            this.listeners.set(type, listeners);
-        }
-
-        removeEventListener(
-            type: "claims-snapshot" | "claims-changed",
-            listener: (event: { data: string }) => void,
-        ): void;
-        removeEventListener(type: "error", listener: (event: unknown) => void): void;
-        removeEventListener(
-            type: string,
-            listener: ((event: { data: string }) => void) | ((event: unknown) => void),
-        ): void {
-            this.listeners.get(type)?.delete(listener);
-        }
-
-        emit(type: string, data?: string): void {
-            for (const listener of this.listeners.get(type) ?? []) {
-                listener({ data: data ?? "" });
-            }
-        }
-    }
-
     it("decodes complete locked claim batches and changed events", () => {
         const claim = lockedClaim();
         expect(decodeClaimsSnapshot({ claims: [claim] })).toEqual({ claims: [claim] });
@@ -664,6 +629,118 @@ describe("receiver claims", () => {
             );
         } finally {
             Object.defineProperty(globalThis, "EventSource", { configurable: true, value: saved });
+        }
+    });
+});
+
+describe("transfer status stream", () => {
+    const status = (state = "locking") => ({ transferId: "tr_01", state, updatedAt: 1 });
+    const subscribe = (source: FakeEventSource, transferIds = ["tr_01"]) => {
+        const handlers = {
+            onSnapshot: vi.fn(),
+            onChanged: vi.fn(),
+            onHeartbeat: vi.fn(),
+            onError: vi.fn(),
+        };
+        const factory = vi.fn(() => source);
+        const close = new TaxiClient({
+            baseUrl: BASE,
+            eventSourceFactory: factory,
+        }).subscribeTransfers({ transferIds, ...handlers });
+        return { ...handlers, factory, close };
+    };
+
+    it("decodes strict transfer batches with lenient statuses", () => {
+        const body = { transfers: [{ ...status(), futureField: true }] };
+        expect(decodeTransfersSnapshot(body)).toEqual(body);
+        expect(decodeTransfersChanged(body)).toEqual(body);
+        for (const bad of [{}, { transfers: [status()], extra: 1 }, { transfers: [{}] }])
+            expect(() => decodeTransfersSnapshot(bad)).toThrow(
+                expect.objectContaining({ code: ClientErrorCode.InvalidResponse }),
+            );
+    });
+
+    it("opens one stream for its distinct ids and delivers snapshot, change and heartbeat", () => {
+        const source = new FakeEventSource("unused");
+        const stream = subscribe(source, ["tr_01", "tr/02", "tr_01"]);
+        source.emit("transfers-snapshot", JSON.stringify({ transfers: [status()] }));
+        source.emit("transfers-changed", JSON.stringify({ transfers: [status("locked")] }));
+        source.emit("heartbeat", "{}");
+
+        expect(stream.factory).toHaveBeenCalledExactlyOnceWith(
+            `${BASE}/v1/transfers/events?transfer=tr_01&transfer=tr%2F02`,
+        );
+        expect(stream.onSnapshot).toHaveBeenCalledExactlyOnceWith({ transfers: [status()] });
+        expect(stream.onChanged).toHaveBeenCalledExactlyOnceWith({
+            transfers: [status("locked")],
+        });
+        expect(stream.onHeartbeat).toHaveBeenCalledOnce();
+        expect(stream.onError).not.toHaveBeenCalled();
+        stream.close();
+        stream.close();
+        expect(source.close).toHaveBeenCalledOnce();
+        for (const type of ["transfers-snapshot", "transfers-changed", "heartbeat", "error"])
+            expect(source.listeners.get(type)).toEqual(new Set());
+    });
+
+    it("reports a malformed event and a transport error without closing the stream", () => {
+        const source = new FakeEventSource("unused");
+        const stream = subscribe(source);
+        source.emit("transfers-changed", JSON.stringify({ transfers: [status()], extra: 1 }));
+        source.emit("error");
+
+        expect(stream.onChanged).not.toHaveBeenCalled();
+        expect(stream.onError.mock.calls.map(([error]) => error.code)).toEqual([
+            ClientErrorCode.InvalidResponse,
+            ClientErrorCode.Network,
+        ]);
+        expect(stream.onError.mock.calls[1]![0].cause).toEqual({ data: "" });
+        expect(source.close).not.toHaveBeenCalled();
+    });
+
+    it("refuses an empty or oversized id batch before connecting", () => {
+        for (const transferIds of [[], Array.from({ length: 65 }, (_, i) => `tr_${i}`)]) {
+            const source = new FakeEventSource("unused");
+            expect(() => subscribe(source, transferIds)).toThrow(
+                expect.objectContaining({ code: ClientErrorCode.InvalidTransferBatch }),
+            );
+        }
+    });
+});
+
+describe("streamHealth", () => {
+    it("is live for 35 s after each event and reports one stale stream", () => {
+        vi.useFakeTimers();
+        try {
+            const stale = vi.fn();
+            const health = streamHealth(stale);
+            expect(health.live()).toBe(false);
+            health.seen();
+            vi.advanceTimersByTime(STREAM_STALE_MS - 1);
+            expect(health.live()).toBe(true);
+            health.seen();
+            vi.advanceTimersByTime(STREAM_STALE_MS - 1);
+            expect(stale).not.toHaveBeenCalled();
+            vi.advanceTimersByTime(1);
+            expect(health.live()).toBe(false);
+            expect(stale).toHaveBeenCalledOnce();
+            expect(STREAM_STALE_MS).toBe(35_000);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("reports a stream that never delivers, unless stopped", () => {
+        vi.useFakeTimers();
+        try {
+            const stale = vi.fn();
+            streamHealth(stale);
+            streamHealth(stale).stop();
+            vi.advanceTimersByTime(STREAM_STALE_MS);
+            expect(stale).toHaveBeenCalledOnce();
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
         }
     });
 });

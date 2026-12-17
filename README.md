@@ -125,19 +125,23 @@ gate. See [architecture](docs/architecture.md) for the exact boundary.
 ## Payment URIs (BIP321)
 
 Taxi requests ride on the wallet's existing BIP21 encoding
-(`arkade-os/wallet` `src/lib/bip21.ts`: `encodeBip21Asset`), plus one `taxi`
-param for the operator. `assetid` is the 68-hex asset id; when present `amount`
-is decimal asset units, otherwise BTC.
+(`arkade-os/wallet` `src/lib/bip21.ts`: `encodeBip21Asset`), plus a `taxi`
+param naming who repays the carrier. `assetid` is the 68-hex asset id; when
+present `amount` is decimal asset units, otherwise BTC.
 
 ```
-bitcoin:?ark=<ark1...>&assetid=<68-hex>&amount=<units>&taxi=<url-encoded-operator>
+bitcoin:?ark=<ark1...>&assetid=<68-hex>&amount=<units>&taxi=receiver
+bitcoin:?ark=<ark1...>&assetid=<68-hex>&amount=<units>&taxi=sender&taxiurl=<url-encoded-taxi>
 ```
 
-BTC sub-dust taxi omits `assetid` (`amount` is BTC as usual). Query keys are
-case-insensitive. The address path stays empty and `taxi` is
-mandatory-to-understand: a wallet without taxi support has nothing to pay and
-must abort, never fall back to a plain `ark` send. Trust in the Arkade operator
-key still comes from pinned wallet config, never from the URI.
+`taxi=receiver` says the receiver repays the carrier with its own coin
+(recycle); `taxi=sender` says it cannot. `taxiurl` names the Taxi only when it
+is not the wallet's default for the network. BTC sub-dust taxi omits `assetid`
+(`amount` is BTC as usual). Query keys are case-insensitive and the first
+occurrence wins. The params are a hint: an unknown `taxi` value or a `taxiurl`
+that is not http(s) reads as no Taxi, and a wallet that ignores them pays a
+plain Arkade send. Trust in the Arkade operator key still comes from pinned
+wallet config, never from the URI.
 
 ## Development
 

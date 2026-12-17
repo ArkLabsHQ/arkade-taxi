@@ -222,6 +222,27 @@ describe("round-trip fidelity", () => {
         expect(repo.byReceiverKeys([])).toEqual([]);
     });
 
+    it("looks up deduplicated transfer ids in update and id order", () => {
+        for (const row of [
+            advance({ id: "late", state: "recycled", updatedAt: 30 }),
+            advance({ id: "tie-b", updatedAt: 20 }),
+            advance({ id: "other", updatedAt: 5 }),
+            advance({
+                id: "tie-a",
+                updatedAt: 20,
+                assetId: { txid: new Uint8Array(32).fill(3), groupIndex: 0 },
+                assetUnits: ABOVE_MAX_SAFE,
+            }),
+        ])
+            repo.insert(row);
+        expect(
+            repo.byIds(["late", "tie-b", "missing", "tie-a", "late"]).map(({ id }) => id),
+        ).toEqual(["tie-a", "tie-b", "late"]);
+        expect(repo.byIds(["tie-a"])[0]?.assetUnits).toBe(ABOVE_MAX_SAFE);
+        expect(repo.byIds(["missing"])).toEqual([]);
+        expect(repo.byIds([])).toEqual([]);
+    });
+
     it.each([0, 31, 33])("rejects a %s byte receiver key", (size) => {
         expect(() => repo.byReceiverKeys([new Uint8Array(size)])).toThrow(/32 bytes/);
     });

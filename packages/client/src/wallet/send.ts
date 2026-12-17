@@ -23,6 +23,7 @@ import {
     fundingInputToWire,
     type AssetIdValue,
     type FundingInputWire,
+    type TransferStatusResponse,
 } from "@arkade-taxi/protocol";
 import { base64, hex } from "@scure/base";
 import { retryDelay } from "../client";
@@ -39,7 +40,7 @@ import {
     type TaxiInfo,
 } from "./context";
 import type { TaxiActivity } from "./activity";
-import { isCanonicalTxid, isHttpUrl, priceFare } from "./wire";
+import { allowsMode, fareBasis, isCanonicalTxid, isHttpUrl, priceFare } from "./wire";
 
 export type DirectTaxiMode = "recycle" | "purchase" | "sponsored";
 
@@ -87,6 +88,17 @@ export class TaxiUnavailableError extends Error {
     constructor(readonly reason: ProbeRefusal | "no-receiver-fare" | "unverifiable") {
         super(`Taxi unavailable: ${reason}`);
         this.name = "TaxiUnavailableError";
+    }
+}
+
+/** A journaled payment that cannot be read, so it may still be in flight; `key` holds it in storage. */
+export class UnreadableTaxiPayment extends Error {
+    constructor(
+        readonly key: string,
+        cause: unknown,
+    ) {
+        super("Stored Taxi payment is invalid; new payments are blocked", { cause });
+        this.name = "UnreadableTaxiPayment";
     }
 }
 
@@ -279,6 +291,62 @@ export interface TaxiSenderDependencies {
     onHistoryError?: (error: unknown) => void;
 }
 
+interface StatusFeed {
+    /** The newest streamed status not taken yet. */
+    take(): TransferStatusResponse | undefined;
+    /** From the stream's first status for this transfer until its next error. */
+    live(): boolean;
+    /** Resolves on the next streamed status, or after `ms`. One waiter at a time. */
+    wait(ms: number): Promise<void>;
+    close(): void;
+}
+
+/** Undefined when no stream can open, which leaves settlement polling as before. */
+const statusFeed = (client: TaxiClient, transferId: string): StatusFeed | undefined => {
+    let latest: TransferStatusResponse | undefined;
+    let live = false;
+    let wake = () => {};
+    const receive = ({ transfers }: { transfers: TransferStatusResponse[] }) => {
+        const status = transfers.find((transfer) => transfer.transferId === transferId);
+        if (!status) return;
+        latest = status;
+        live = true;
+        wake();
+    };
+    try {
+        const close = client.subscribeTransfers({
+            transferIds: [transferId],
+            onSnapshot: receive,
+            onChanged: receive,
+            onError: () => {
+                live = false;
+                wake();
+            },
+        });
+        return {
+            take: () => {
+                const status = latest;
+                latest = undefined;
+                return status;
+            },
+            live: () => live,
+            wait: (ms) =>
+                new Promise<void>((resolve) => {
+                    if (latest) return resolve();
+                    const timer = setTimeout(() => wake(), ms);
+                    wake = () => {
+                        clearTimeout(timer);
+                        wake = () => {};
+                        resolve();
+                    };
+                }),
+            close,
+        };
+    } catch {
+        return undefined;
+    }
+};
+
 export const createTaxiSender = (deps: TaxiSenderDependencies) => {
     const reportHistoryError = (error: unknown): void => {
         try {
@@ -303,9 +371,9 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
         `directTaxiPending:${network}:${senderKey}`;
 
     const readPending = (network: string, senderKey: string): PendingTaxiRecord | undefined => {
-        const raw = deps.storage.getItem(pendingKey(network, senderKey));
+        const key = pendingKey(network, senderKey);
+        const raw = deps.storage.getItem(key);
         if (!raw) return;
-        const invalid = "Stored Taxi payment is invalid; new payments are blocked";
         try {
             const record = JSON.parse(raw) as PendingTaxiRecord;
             if (
@@ -325,10 +393,10 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 typeof record.assetAmount !== "string" ||
                 !/^[1-9][0-9]*$/.test(record.assetAmount)
             )
-                throw new Error(invalid);
+                throw new Error("The stored record has the wrong shape");
             return record;
         } catch (cause) {
-            throw new Error(invalid, { cause });
+            throw new UnreadableTaxiPayment(key, cause);
         }
     };
 
@@ -354,14 +422,18 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
         client: TaxiClient,
         submit?: () => Promise<void>,
         wallet?: IWallet,
+        feed?: StatusFeed,
     ) => {
         const start = Date.now();
         const deadline = start + 30_000;
-        while (Date.now() < deadline) {
-            const status =
-                record.mode === "sponsored"
-                    ? await client.sponsoredStatus(record.transferId)
-                    : await client.status(record.transferId);
+        const read = () =>
+            record.mode === "sponsored"
+                ? client.sponsoredStatus(record.transferId)
+                : client.status(record.transferId);
+        let last: TransferStatusResponse | undefined;
+        /** The txid once paid, undefined while the outcome is open; throws on any other end. */
+        const settle = async (status: TransferStatusResponse): Promise<string | undefined> => {
+            last = status;
             if (status.transferId !== record.transferId)
                 throw new Error("Taxi returned a different transfer");
             if (status.outpoint) checkOutpoint(record, status.outpoint);
@@ -421,12 +493,28 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
             } else if (!["quoted", "locking", "recovering"].includes(status.state)) {
                 throw new Error(`Taxi transfer is ${status.state}; its outcome is not confirmed`);
             }
-            await new Promise<void>((resolve) =>
-                setTimeout(
-                    resolve,
-                    Math.min(retryDelay(start), Math.max(0, deadline - Date.now())),
-                ),
-            );
+            return undefined;
+        };
+        while (Date.now() < deadline) {
+            // A stream is silent while the transfer stays quoted, so a pending submit retries on the timer.
+            const status =
+                feed?.take() ??
+                (!feed?.live()
+                    ? await read()
+                    : submit && last?.state === "quoted"
+                      ? last
+                      : undefined);
+            const txid = status && (await settle(status));
+            if (txid) return txid;
+            const delay = Math.min(retryDelay(start), Math.max(0, deadline - Date.now()));
+            await (feed?.live()
+                ? feed.wait(delay)
+                : new Promise<void>((resolve) => setTimeout(resolve, delay)));
+        }
+        // A stream can stall or fail after its snapshot; read once before calling the outcome open.
+        if (feed) {
+            const txid = await settle(await read());
+            if (txid) return txid;
         }
         throw new Error("Taxi payment outcome is not confirmed");
     };
@@ -443,6 +531,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
         const reservation = attempt
             ? await deps.reserveInputs(wallet, record, attempt.senderInputs)
             : undefined;
+        const feed = statusFeed(client, record.transferId);
         return waitForSettlement(
             record,
             client,
@@ -530,7 +619,10 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 } else throw new Error("The stored Taxi payment mode changed");
             },
             wallet,
-        ).then((txid) => releaseInputs(reservation, txid));
+            feed,
+        )
+            .then((txid) => releaseInputs(reservation, txid))
+            .finally(() => feed?.close());
     };
 
     const restorePending = (record: PendingTaxiRecord, wallet: IWallet) =>
@@ -604,15 +696,14 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
     ): Promise<QuotePlan> => {
         const rule = ruleFor(info, assetId);
         if (!rule?.enabled) throw new Error("Taxi does not carry this asset");
-        if (mode !== "sponsored" && rule.claim !== "either" && rule.claim !== mode)
-            throw new Error(`Taxi does not support ${mode} claims`);
-        const currency = mode === "recycle" ? "sats" : "sameAsset";
+        if (!allowsMode(rule.claim, mode)) throw new Error(`Taxi does not support ${mode} claims`);
+        const { currency, base } = fareBasis(mode, ctx.dust, amount);
         const offered = rule.fares.filter((fare) => fare.currency === currency);
         const fare = taxi.fareId
             ? offered.find((candidate) => candidate.id === taxi.fareId)
             : offered[0];
         if (!fare) throw new Error(`Taxi offers no ${mode === "recycle" ? "sats" : "asset"} fare`);
-        const fareUnits = priceFare(fare.pricing, currency === "sats" ? ctx.dust : amount);
+        const fareUnits = priceFare(fare.pricing, base);
         if (fareUnits === undefined) throw new Error("Taxi fare has an invalid rate");
         const available = await deps.unreservedCoins(wallet);
         const requiredUnits = amount + (currency === "sameAsset" ? fareUnits : 0n);
@@ -844,6 +935,8 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
             )
                 throw new Error("Taxi returned a different payment transaction");
         };
+        // Opened before the lockup POST so its snapshot can land while that request is in flight.
+        const feed = statusFeed(client, record.transferId);
         try {
             try {
                 await submit();
@@ -851,17 +944,19 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 if (!(cause instanceof TaxiError && cause.code === "not_ready")) throw cause;
                 return await releaseInputs(
                     reservation,
-                    await waitForSettlement(record, client, submit, wallet),
+                    await waitForSettlement(record, client, submit, wallet, feed),
                 );
             }
             return await releaseInputs(
                 reservation,
-                await waitForSettlement(record, client, undefined, wallet),
+                await waitForSettlement(record, client, undefined, wallet, feed),
             );
         } catch (cause) {
             if (cause instanceof ReturnedDirectTaxi || cause instanceof FailedDirectTaxi)
                 throw cause;
             throw new PendingDirectTaxi(record, () => resumeStoredPayment(record, wallet), cause);
+        } finally {
+            feed?.close();
         }
     };
 

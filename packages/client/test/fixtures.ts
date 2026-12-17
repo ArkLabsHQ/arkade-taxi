@@ -23,6 +23,7 @@ import {
 } from "@arkade-taxi/protocol";
 import type { InfoResponse, QuoteResponse, SponsoredQuoteResponse } from "@arkade-taxi/protocol";
 import type { VerifyQuoteArgs } from "../src/verify";
+import type { EventSourceLike } from "../src/client";
 import type { VerifySponsoredQuoteArgs } from "../src/sponsored";
 
 type FareSpec =
@@ -463,4 +464,44 @@ export function recordingFetch(
         return reply(String(input), init);
     };
     return Object.assign(fn as unknown as typeof fetch, { calls });
+}
+
+type StreamEvent =
+    "claims-snapshot" | "claims-changed" | "transfers-snapshot" | "transfers-changed" | "heartbeat";
+
+export class FakeEventSource implements EventSourceLike {
+    readonly close = vi.fn();
+    readonly listeners = new Map<
+        string,
+        Set<((event: { data: string }) => void) | ((event: unknown) => void)>
+    >();
+
+    constructor(readonly url: string) {}
+
+    addEventListener(type: StreamEvent, listener: (event: { data: string }) => void): void;
+    addEventListener(type: "error", listener: (event: unknown) => void): void;
+    addEventListener(
+        type: string,
+        listener: ((event: { data: string }) => void) | ((event: unknown) => void),
+    ): void {
+        const listeners = this.listeners.get(type) ?? new Set();
+        listeners.add(listener);
+        this.listeners.set(type, listeners);
+    }
+
+    removeEventListener(type: StreamEvent, listener: (event: { data: string }) => void): void;
+    removeEventListener(type: "error", listener: (event: unknown) => void): void;
+    removeEventListener(
+        type: string,
+        listener: ((event: { data: string }) => void) | ((event: unknown) => void),
+    ): void {
+        this.listeners.get(type)?.delete(listener);
+    }
+
+    /** `target.readyState` 2 is how EventSource reports a stream it will not retry. */
+    emit(type: string, data?: string, target?: { readyState: number }): void {
+        for (const listener of this.listeners.get(type) ?? []) {
+            listener({ data: data ?? "", ...(target && { target }) });
+        }
+    }
 }

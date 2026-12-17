@@ -2,11 +2,14 @@ import { Hono, type Context, type Next } from "hono";
 import type { AdvanceRepository, PolicyRepository } from "@arkade-taxi/db";
 import { createAdminRouter } from "./admin/index";
 import { createRoutes, operationalSnapshot, type RouteDeps } from "./routes";
-import { ReceiverClaimFeed } from "./claimFeed";
+import { ReceiverClaimFeed, TransferFeed } from "./claimFeed";
 import type { createBoarding } from "./boarding";
 import { shownConfig } from "./config";
 
-export interface ServerDeps extends Omit<RouteDeps, "advances" | "policy" | "claimFeed"> {
+export interface ServerDeps extends Omit<
+    RouteDeps,
+    "advances" | "policy" | "claimFeed" | "transferFeed"
+> {
     advances: AdvanceRepository;
     policy: PolicyRepository;
     runtime: RouteDeps["runtime"] & { refresh(): Promise<unknown> };
@@ -129,9 +132,14 @@ export function createApp(deps: Omit<ServerDeps, "boarding">): Hono {
     app.use("/v1/*", v1Cors());
     app.use("*", acceptingOnly(deps));
     const claimFeed = new ReceiverClaimFeed(deps);
-    deps.shutdownSignal?.addEventListener("abort", () => claimFeed.close(), { once: true });
-    if (deps.shutdownSignal?.aborted) claimFeed.close();
-    app.route("/", createRoutes({ ...deps, claimFeed }));
+    const transferFeed = new TransferFeed(deps);
+    const close = () => {
+        claimFeed.close();
+        transferFeed.close();
+    };
+    deps.shutdownSignal?.addEventListener("abort", close, { once: true });
+    if (deps.shutdownSignal?.aborted) close();
+    app.route("/", createRoutes({ ...deps, claimFeed, transferFeed }));
     return app;
 }
 

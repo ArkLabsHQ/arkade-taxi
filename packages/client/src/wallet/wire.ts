@@ -1,4 +1,5 @@
 import type { FareOfferWire } from "@arkade-taxi/protocol";
+import type { DirectTaxiMode } from "./send";
 
 export const DECIMAL = /^(0|[1-9][0-9]*)$/;
 export const MAX_SATS = 2_100_000_000_000_000n;
@@ -38,3 +39,13 @@ export const priceFare = (pricing: FareOfferWire["pricing"], base: bigint): bigi
     const floored = raw < min ? min : raw;
     return max !== null && floored > max ? max : floored;
 };
+
+/** Sponsored delivers without a claim, so the rule's claim never gates it. */
+export const allowsMode = (claim: string, mode: DirectTaxiMode): boolean =>
+    mode === "sponsored" || claim === "either" || claim === mode;
+
+/** Recycle charges sats on the whole dust advance; the other modes charge the asset on the amount. */
+export const fareBasis = (mode: DirectTaxiMode, dust: bigint, amount: bigint) =>
+    mode === "recycle"
+        ? { currency: "sats" as const, base: dust }
+        : { currency: "sameAsset" as const, base: amount };

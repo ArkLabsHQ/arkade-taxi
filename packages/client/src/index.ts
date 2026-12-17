@@ -9,7 +9,11 @@ export {
     type ReceiveQuoteRequest,
     type RequestVerifiedReceiveQuoteArgs,
     type SponsoredQuoteRequest,
+    STREAM_STALE_MS,
+    streamHealth,
+    type StreamHealth,
     type SubscribeClaimsArgs,
+    type SubscribeTransfersArgs,
     type TaxiClientOptions,
 } from "./client";
 export { fundingInputsFromVtxos } from "./funding";
@@ -80,6 +84,8 @@ export {
     decodeReceiveQuote,
     decodeSponsoredQuote,
     decodeStatus,
+    decodeTransfersChanged,
+    decodeTransfersSnapshot,
     type DecodedInfo,
     type DecodedQuote,
     type DecodedReceiveQuote,

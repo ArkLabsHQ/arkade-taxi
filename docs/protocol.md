@@ -123,6 +123,25 @@ facts. The lifecycle is `quoted` → `locking` → `locked`, then an observed
 `recovered`. Unsubmitted quotes can become `expired`. A candidate transaction
 ID, HTTP success or stream notification is not a terminal-state proof.
 
+## `GET /v1/transfers/events`
+
+A Server-Sent Events subscription to the status of covenant and sponsored
+transfers. Pass repeated URL-encoded `transfer` query keys, for example
+`/v1/transfers/events?transfer=<id-a>&transfer=<id-b>`. A batch must contain
+1–64 unique transfer IDs; duplicate IDs are deduplicated. Invalid batches return
+HTTP 400 with `invalid_transfer_batch`.
+
+The initial `transfers-snapshot` event contains `{ "transfers": [...] }` with
+the current status of each known transfer, in the `GET /v1/transfers/:id`
+shape; unknown IDs are omitted. Each `transfers-changed` event has the same
+shape and carries only transfers whose status changed, one entry per transfer.
+A `heartbeat` event with `{}` data follows every 15 seconds, on this and the
+claim stream. A client that receives no event for 35 seconds should treat the
+connection as stale, close it and subscribe again. A reconnect starts with a
+new snapshot; there is no durable event replay.
+While 512 streams are open, a new one is refused with HTTP 503
+`stream_capacity`; subscribe again later.
+
 ## `POST /v1/receive-quotes`
 
 Request `receiverAddress`, `senderKey`, `assetId`, optional `fareId`, funding
@@ -201,9 +220,10 @@ A batched Server-Sent Events subscription uses the same repeated `receiver`
 query keys and validation. One connection covers the whole batch. The initial
 `claims-snapshot` event contains `{ "claims": [...] }` with active transfers;
 subsequent `claims-changed` events use the same shape and include changed active
-or terminal transfers. Terminal entries are not claimable. Clients should
-replace their active snapshot on connection or reconnect and apply changes by
-`transferId`; this is not a durable event replay or terminal-state proof.
+or terminal transfers. Terminal entries are not claimable. A `heartbeat` event
+with `{}` data follows every 15 seconds. Clients should replace their active
+snapshot on connection or reconnect and apply changes by `transferId`; this is
+not a durable event replay or terminal-state proof.
 
 Both discovery endpoints are unauthenticated. Anyone who knows a receiver
 address can discover its Taxi transfer metadata, amounts and public claim

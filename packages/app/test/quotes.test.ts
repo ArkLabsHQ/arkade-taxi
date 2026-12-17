@@ -207,6 +207,20 @@ describe("createQuote", () => {
         expect(advances.get("bob-older")?.state).toBe("quoted");
         expect(advances.byReceiverKeys([])).toEqual([]);
     });
+
+    it("mirrors transfer id lookup order and returns independent records in memory", () => {
+        for (const row of [
+            advance({ id: "late", updatedAt: 30 }),
+            advance({ id: "tie-b", updatedAt: 20 }),
+            advance({ id: "tie-a", state: "quoted", updatedAt: 20 }),
+        ])
+            advances.insert(row);
+        const rows = advances.byIds(["late", "tie-b", "missing", "tie-a", "late"]);
+        expect(rows.map(({ id }) => id)).toEqual(["tie-a", "tie-b", "late"]);
+        rows[0]!.state = "expired";
+        expect(advances.get("tie-a")?.state).toBe("quoted");
+        expect(advances.byIds([])).toEqual([]);
+    });
     it("keeps the deadline off a timestamp funding expiry too", async () => {
         const testDeps = deps({ policy: { locktimeMarginBlocks: 999, locktimeMarginSeconds: 60 } });
         testDeps.inventory.getSpendableVtxos = async () => [

@@ -164,6 +164,7 @@ export interface AdvanceStore {
     get(id: string): Advance | undefined;
     byState(s: AdvanceState): Advance[];
     byReceiverKeys(keys: readonly Uint8Array[]): Advance[];
+    byIds(ids: readonly string[]): Advance[];
     exposureTotals(): { outstandingSats: bigint; lockedCount: number };
     recordLockupSubmission(id: string, arkTxid: string, at: number): void;
     recordLockupFailure(id: string, code: string, detail: string, at: number): void;
@@ -973,8 +974,24 @@ export async function submitLockup(
     return { txid: outpoint.txid, outpoint };
 }
 
+const TRANSFER_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export function parseTransferIds(values: readonly string[]): string[] {
+    const ids = [...new Set(values)];
+    if (ids.length === 0 || ids.length > 64 || !ids.every((id) => TRANSFER_ID.test(id)))
+        throw new ServiceError(
+            "invalid_transfer_batch",
+            400,
+            "transfer batch must contain between 1 and 64 unique transfer ids",
+        );
+    return ids;
+}
+
 export function getTransfer(deps: Pick<QuoteDeps, "advances">, id: string): TransferStatusResponse {
-    const a = require_(deps.advances.get(id), id);
+    return toTransferStatus(require_(deps.advances.get(id), id));
+}
+
+export function toTransferStatus(a: Advance): TransferStatusResponse {
     return {
         transferId: a.id,
         state: a.state,

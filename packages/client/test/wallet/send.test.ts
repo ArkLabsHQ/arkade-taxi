@@ -14,12 +14,13 @@ import {
     type SponsoredQuoteRequestBody,
 } from "@arkade-taxi/protocol";
 import { decodeLockupEnvelope } from "../../../app/src/arkade/psbt";
-import { taxiAssetId } from "../../src/index";
+import { TaxiClient, taxiAssetId, type EventSourceLike } from "../../src/index";
 import {
     boundedFetch,
     createTaxiSender,
     PendingDirectTaxi,
     probeBitcoinTaxi,
+    UnreadableTaxiPayment,
     type ArkadeContext,
     type TaxiSenderDependencies,
 } from "../../src/wallet/index";
@@ -102,6 +103,8 @@ const coin = (value: number, assets: ExtendedVirtualCoin["assets"] = []) =>
         assets,
     }) as unknown as ExtendedVirtualCoin;
 
+type StreamListener = (event: { data: string; target?: { readyState: number } }) => void;
+
 /** A Taxi that refuses quotes until `readyAt` and locks a lockup `lockAfter` ms after it lands. */
 const fakeTaxi = ({ readyAt = 0, lockAfter = 0 } = {}) => {
     const start = Date.now();
@@ -118,13 +121,56 @@ const fakeTaxi = ({ readyAt = 0, lockAfter = 0 } = {}) => {
     };
     const status = () => {
         const locked = lockedAt !== undefined && Date.now() - start >= lockedAt;
-        return jsonResponse(200, {
+        return {
             transferId: "tr_01",
             state: locked ? "locked" : "locking",
             updatedAt: NOW,
             ...(locked ? { outpoint } : {}),
-        });
+        };
     };
+    /** The status stream: a snapshot once connected, then each new status on a 250 ms sampler. */
+    const eventSource =
+        ({
+            closed = false,
+            stalled = false,
+            failsAt,
+        }: { closed?: boolean; stalled?: boolean; failsAt?: number } = {}) =>
+        (url: string): EventSourceLike => {
+            hits.push({ at: Date.now() - start, route: `SSE ${new URL(url).pathname}` });
+            const listeners = new Map<string, Set<StreamListener>>();
+            let sent = "";
+            const send = (type: string) => {
+                const data = JSON.stringify({ transfers: [status()] });
+                if (data === sent) return;
+                sent = data;
+                listeners.get(type)?.forEach((listener) => listener({ data }));
+            };
+            const fail = () =>
+                listeners
+                    .get("error")
+                    ?.forEach((listener) => listener({ data: "", target: { readyState: 2 } }));
+            let sampler: ReturnType<typeof setInterval> | undefined;
+            let failure: ReturnType<typeof setTimeout> | undefined;
+            queueMicrotask(() => {
+                if (closed) return fail();
+                send("transfers-snapshot");
+                if (!stalled) sampler = setInterval(() => send("transfers-changed"), 250);
+                if (failsAt !== undefined)
+                    failure = setTimeout(fail, failsAt - (Date.now() - start));
+            });
+            return {
+                addEventListener(type: string, listener: StreamListener) {
+                    listeners.set(type, (listeners.get(type) ?? new Set()).add(listener));
+                },
+                removeEventListener(type: string, listener: StreamListener) {
+                    listeners.get(type)?.delete(listener);
+                },
+                close: () => {
+                    clearInterval(sampler);
+                    clearTimeout(failure);
+                },
+            };
+        };
     const fetch = async (input: unknown, init: RequestInit = {}) => {
         const route = `${init.method ?? "GET"} ${new URL(String(input)).pathname}`;
         const at = Date.now() - start;
@@ -170,7 +216,7 @@ const fakeTaxi = ({ readyAt = 0, lockAfter = 0 } = {}) => {
                 return lockup(body);
             case "GET /v1/transfers/tr_01":
             case "GET /v1/sponsored-transfers/tr_01":
-                return status();
+                return jsonResponse(200, status());
         }
         throw new Error(`unexpected ${route}`);
     };
@@ -180,7 +226,7 @@ const fakeTaxi = ({ readyAt = 0, lockAfter = 0 } = {}) => {
             {},
         );
     const times = (route: string) => hits.filter((hit) => hit.route === route).map((hit) => hit.at);
-    return { fetch, count, times, lockedAt: () => lockedAt };
+    return { fetch, count, times, eventSource, lockedAt: () => lockedAt };
 };
 
 const release = vi.fn();
@@ -451,6 +497,70 @@ describe("sender round trips", () => {
         ]);
     });
 
+    describe("with a transfer status stream", () => {
+        const streaming = (factory: (url: string) => EventSourceLike) =>
+            sender({
+                client: (url, fetch) =>
+                    new TaxiClient({ baseUrl: url, fetch, eventSourceFactory: factory }),
+            });
+
+        it.each([
+            ["recycle", "/v1/transfers/tr_01"],
+            ["sponsored", "/v1/sponsored-transfers/tr_01"],
+        ] as const)(
+            "settles a %s send from the stream without a status GET",
+            async (mode, path) => {
+                const taxi = fakeTaxi({ readyAt: 2_500, lockAfter: 1_500 });
+                vi.stubGlobal("fetch", taxi.fetch);
+                current =
+                    mode === "recycle"
+                        ? coin(1_000)
+                        : coin(700, [{ assetId: ASSET, amount: 200_000_000n + FARE_UNITS }]);
+                const start = Date.now();
+                await expect(drive(send(mode, streaming(taxi.eventSource())))).resolves.toMatch(
+                    /^[0-9a-f]{64}$/,
+                );
+                expect(taxi.count()[`GET ${path}`]).toBeUndefined();
+                expect(taxi.times("SSE /v1/transfers/events")).toEqual([3_000]);
+                expect(Date.now() - start).toBe(4_500);
+                expect(vi.getTimerCount()).toBe(0);
+            },
+        );
+
+        it("polls with today's timing when the stream closes at once", async () => {
+            const taxi = fakeTaxi({ readyAt: 2_500, lockAfter: 1_500 });
+            vi.stubGlobal("fetch", taxi.fetch);
+            current = coin(1_000);
+            await expect(
+                drive(send("recycle", streaming(taxi.eventSource({ closed: true })))),
+            ).resolves.toMatch(/^[0-9a-f]{64}$/);
+            expect(taxi.times("GET /v1/transfers/tr_01")).toEqual([3_000, 3_500, 4_000, 4_500]);
+        });
+
+        it("reads the status once at the deadline when the stream stalls after its snapshot", async () => {
+            const taxi = fakeTaxi({ readyAt: 2_500, lockAfter: 1_500 });
+            vi.stubGlobal("fetch", taxi.fetch);
+            current = coin(1_000);
+            await expect(
+                drive(send("recycle", streaming(taxi.eventSource({ stalled: true })))),
+            ).resolves.toMatch(/^[0-9a-f]{64}$/);
+            expect(taxi.times("GET /v1/transfers/tr_01")).toEqual([33_000]);
+        });
+
+        it.each([32_500, 33_000])(
+            "reads the status when a stalled stream fails at %i ms",
+            async (failsAt) => {
+                const taxi = fakeTaxi({ readyAt: 2_500, lockAfter: 1_500 });
+                vi.stubGlobal("fetch", taxi.fetch);
+                current = coin(1_000);
+                await expect(
+                    drive(send("recycle", streaming(taxi.eventSource({ stalled: true, failsAt })))),
+                ).resolves.toMatch(/^[0-9a-f]{64}$/);
+                expect(taxi.times("GET /v1/transfers/tr_01")).toEqual([failsAt]);
+            },
+        );
+    });
+
     it("sends on a fresh /v1/info read after a probe saw the Taxi paused", async () => {
         const taxi = fakeTaxi();
         vi.stubGlobal("fetch", taxi.fetch);
@@ -464,5 +574,26 @@ describe("sender round trips", () => {
         paused = false;
         await expect(drive(send("recycle"))).resolves.toMatch(/^[0-9a-f]{64}$/);
         expect(taxi.count()["GET /v1/info"]).toBe(2);
+    });
+});
+
+describe("the payment journal", () => {
+    it("names the storage key of a journal it cannot read", async () => {
+        const key = `directTaxiPending:regtest:${hex.encode(await senderIdentity.xOnlyPublicKey())}`;
+        const service = sender({
+            storage: {
+                getItem: (k) => (k === key ? "{" : null),
+                setItem: () => {},
+                removeItem: () => {},
+            },
+        });
+        const error = await service
+            .getPendingDirectTaxi(wallet, "regtest")
+            .catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(UnreadableTaxiPayment);
+        expect(error).toMatchObject({
+            key,
+            message: "Stored Taxi payment is invalid; new payments are blocked",
+        });
     });
 });
