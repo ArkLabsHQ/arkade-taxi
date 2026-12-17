@@ -573,19 +573,22 @@ export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyRelease
 
         async complete({ advanceId, graphId, signed }) {
             const held = prepared.get(`${advanceId}:${graphId}`);
-            if (!held || held.until <= deps.now())
-                throw new CustodyReleaseError(
+            const stale = () =>
+                new CustodyReleaseError(
                     "custody_release_stale",
                     `no live release graph ${graphId} for ${advanceId}; request a new one`,
                 );
+            if (!held || held.until <= deps.now()) throw stale();
             const row = active(advanceId);
             const { trusted, signerKey, plan, inputs } = held;
             assertCustodyReleaseAuthorised({ signed, trusted, signerKey });
             const full = await deps.sign({ trusted, signed, signerKey });
             const txid = decode(full.arkTx, "signed arkTx").id;
             await deps.recheck({ row, plan, inputs });
-            const token = randomUUID();
             const now = deps.now();
+            // Signing and the re-check take time: nothing commits past the graph's TTL.
+            if (held.until <= now) throw stale();
+            const token = randomUUID();
             deps.custody.beginRelease(
                 advanceId,
                 deps.workerId,

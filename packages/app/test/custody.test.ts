@@ -630,6 +630,25 @@ describe("the releaser", () => {
         await expect(complete(release, prepared)).rejects.toThrow(/custody_release_stale/);
     });
 
+    it("answers stale when the graph lapses while the Taxi signs, and commits nothing", async () => {
+        reclaim();
+        let now = HELD_AT + 10;
+        const submit = vi.fn(async () => {});
+        const release = releaser({
+            now: () => now,
+            submit,
+            sign: async ({ signed }) => {
+                now += 600;
+                return signed;
+            },
+        });
+        await expect(complete(release, await prepare(release))).rejects.toThrow(
+            /custody_release_stale/,
+        );
+        expect(custody.get("adv-1")?.state).toBe("held");
+        expect(submit).not.toHaveBeenCalled();
+    });
+
     it("drops the oldest prepared graph past its bound", async () => {
         reclaim();
         const release = releaser({ maxPrepared: 1 });
