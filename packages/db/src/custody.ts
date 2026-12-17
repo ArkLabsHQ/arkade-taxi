@@ -226,7 +226,7 @@ export class CustodyRepository {
     /**
      * Only the coins an in-flight release graph spends. A `held` row binds no
      * coin at all — it is a claim on inventory, which the SDK must stay free to
-     * renew — so this feeds the settlement guard and never the funding selector.
+     * renew — so nothing else is withheld from settlement or the other flows.
      */
     listHeldOutpoints(): Outpoint[] {
         assertNativeAccess(this.db);
@@ -309,8 +309,8 @@ export class CustodyRepository {
 
     /**
      * Binds the coins the release graph spends, once selected. The outpoint
-     * primary key is the fence: two releases cannot bind one coin, and the
-     * selection-layer union cannot close that race.
+     * primary key fences two releases apart, and the cross-table check fences
+     * every other flow: the selection-layer union cannot close either race.
      */
     bindReleaseInputs(
         advanceId: string,
@@ -327,6 +327,21 @@ export class CustodyRepository {
         if (!bound.length) throw new Error("custody: release binds no input");
         return this.db
             .transaction(() => {
+                for (const input of bound)
+                    for (const table of [
+                        "operator_input_reservations",
+                        "receive_quote_reservations",
+                        "proceeds_inputs",
+                        "fill_reservations",
+                    ])
+                        if (
+                            this.db
+                                .prepare(
+                                    `SELECT 1 FROM ${table} WHERE outpoint_txid = ? AND outpoint_vout = ?`,
+                                )
+                                .get(input.txid, input.vout)
+                        )
+                            throw new CustodyReleaseInputConflictError();
                 const changed = this.db
                     .prepare(
                         `UPDATE custody SET release_expected_txid = ?

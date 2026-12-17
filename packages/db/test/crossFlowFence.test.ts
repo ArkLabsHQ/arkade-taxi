@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Database } from "better-sqlite3";
 import type { Advance } from "@arkade-taxi/core";
-import { totalExposure } from "../src/reservations";
+import { allReservedOutpoints, totalExposure } from "../src/reservations";
 import { openDatabase } from "../src/store";
 import {
     AdvanceRepository,
+    CustodyReleaseInputConflictError,
     CustodyRepository,
     PolicyRepository,
     ProceedsRepository,
@@ -222,8 +223,7 @@ describe("cross-flow reservation fence", () => {
     });
 
     // Custody is a liability, not a coin: a reclaimed coin is ordinary inventory
-    // and every other flow may lend it. Only an in-flight release binds coins,
-    // and it binds them away from background settlement, not from quoting.
+    // and every other flow may lend it. Only an in-flight release binds coins.
     it("fences nothing while a custody row is merely held", () => {
         const custodian = new AdvanceRepository(db, { custodyWindowSeconds: 8_640_000 });
         custodian.insert(quote({ id: "reclaimed", state: "locked", paymentSats: 1_000n }));
@@ -235,6 +235,67 @@ describe("cross-flow reservation fence", () => {
         expect(custody.liabilities().owedSats).toBe(1_000n);
         expect(custody.listHeldOutpoints()).toEqual([]);
         expect(() => reserve(quote({ id: "advance-2" }))).not.toThrow();
+    });
+
+    const bindRelease = () => {
+        const custodian = new AdvanceRepository(db, { custodyWindowSeconds: 8_640_000 });
+        custodian.insert(quote({ id: "reclaimed", state: "locked", paymentSats: 1_000n }));
+        custodian.recordSpendObservation("reclaimed", "locked", "recovered", COIN.txid, NOW, {
+            hash: "34".repeat(32),
+            height: 700_000,
+        });
+        const custody = new CustodyRepository(db);
+        custody.claimRelease("reclaimed", "worker", "token", NOW, NOW + 60);
+        return custody.bindReleaseInputs(
+            "reclaimed",
+            "worker",
+            "token",
+            [COIN],
+            "dd".repeat(32),
+            NOW,
+        );
+    };
+
+    it.each([
+        ["an advance quote", () => reserve(quote({ id: "advance-2" })), ReservationConflictError],
+        ["a fill", () => fills.insert(fill()), FillReservationConflictError],
+        [
+            "a proceeds job",
+            () => new ProceedsRepository(db).create("job", { inputs: [{ ...COIN }] }, 1),
+            /reserved/,
+        ],
+        ["a receive quote", () => reserveReceive(), /reserved/],
+    ] as const)("rejects %s when an in-flight release binds the coin", (_, take, refusal) => {
+        expect(bindRelease()).toBe(true);
+        expect(take).toThrow(refusal);
+    });
+
+    it.each(["advance", "fill", "proceeds", "receive"] as const)(
+        "refuses to bind a release to a coin %s holds",
+        (flow) => {
+            if (flow === "advance") reserve();
+            if (flow === "fill") fills.insert(fill());
+            if (flow === "proceeds")
+                new ProceedsRepository(db).create("job", { inputs: [{ ...COIN }] }, 1);
+            if (flow === "receive") reserveReceive();
+            expect(bindRelease).toThrow(CustodyReleaseInputConflictError);
+            expect(new CustodyRepository(db).get("reclaimed")?.releaseInputs).toEqual([]);
+        },
+    );
+
+    it("lists release-bound coins on both sides of the quote set check", () => {
+        bindRelease();
+        expect(reservations.listReservedOutpoints()).toEqual([COIN]);
+        expect(allReservedOutpoints(db)).toEqual([COIN]);
+        const other = { txid: "bb".repeat(32), vout: 1 };
+        expect(() =>
+            reservations.reserveQuote({
+                advance: quote({ id: "advance-2", operatorInputs: [other] }),
+                expectedPolicyRevision: policy.getSnapshot().revision,
+                recoveryExecutionBudget: { kind: "time", value: 1n },
+                expectedReservedOutpoints: reservations.listReservedOutpoints(),
+            }),
+        ).not.toThrow();
     });
 
     it.each(["advance", "fill", "proceeds"] as const)(

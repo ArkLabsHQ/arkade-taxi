@@ -194,6 +194,7 @@ export class FillRepository {
                         ["receive_quote_reservations", "quote_id"],
                         ["proceeds_inputs", "job_id"],
                         ["fill_reservations", "fill_id"],
+                        ["custody_release_inputs", "advance_id"],
                     ] as const)
                         if (
                             this.#db
