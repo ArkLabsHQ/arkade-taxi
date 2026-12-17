@@ -394,10 +394,14 @@ liveScenario("sender-collects-held-sats", async () => {
             "the Taxi builds a release the sender signs",
             () =>
                 collectHeld({ client: live.client, held, coin: coin!, identity: sender.identity })
-                    // Raised before anything is signed or sent, so a wallet retries them too.
+                    // Raised before anything commits, so a wallet retries them too.
                     .catch((error: unknown) => {
-                        const code = (error as { code?: string }).code ?? "";
-                        if (error instanceof CollectSent || !RETRYABLE.has(code)) throw error;
+                        const cause =
+                            error instanceof CollectSent && !error.mayHaveSubmitted
+                                ? error.reason
+                                : error;
+                        const code = (cause as { code?: string }).code ?? "";
+                        if (cause instanceof CollectSent || !RETRYABLE.has(code)) throw error;
                         refusal = error;
                         return undefined;
                     }),

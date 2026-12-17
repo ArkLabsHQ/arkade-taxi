@@ -232,18 +232,19 @@ describe("collectHeld", () => {
         ).rejects.toThrow(/carries 4 of 5 units/);
     });
 
-    it.each([
-        ["custody_release_unconfirmed", new TaxiError("custody_release_unconfirmed", "x"), true],
-        ["a lost reply", new TaxiError(ClientErrorCode.Network, "x"), true],
-        ["custody_release_stale", new TaxiError("custody_release_stale", "x"), false],
-        [
-            "custody_release_input_conflict",
-            new TaxiError("custody_release_input_conflict", "x"),
-            false,
-        ],
-    ])("after %s, says whether the payout may still land", async (_name, error, may) => {
+    it.each<[string, boolean]>([
+        ["custody_release_unconfirmed", true],
+        [ClientErrorCode.Network, true],
+        ["database_busy", true],
+        ["custody_release_stale", false],
+        ["custody_release_input_conflict", false],
+        ["not_ready", false],
+        ["runtime_unsafe", false],
+        ["shutting_down", false],
+        ["custody_release_unavailable", false],
+    ])("after %s, says whether the payout may still land", async (code, may) => {
         const client = taxi(release(coin()));
-        client.completeCollect.mockRejectedValueOnce(error);
+        client.completeCollect.mockRejectedValueOnce(new TaxiError(code, "x"));
         const thrown = await collectHeld({ client, held: held(), coin: coin(), identity }).catch(
             (e: unknown) => e,
         );

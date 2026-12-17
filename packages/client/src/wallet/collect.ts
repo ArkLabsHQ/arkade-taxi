@@ -22,6 +22,7 @@ const refuse = (detail: string): never => {
 };
 
 // Raised before the Taxi commits the signed release, or once it proves the release cannot land.
+// Not `database_busy`: the Taxi can raise it after the commit too.
 const NOT_LANDING = new Set([
     "invalid_custody_request",
     "custody_not_found",
@@ -32,9 +33,16 @@ const NOT_LANDING = new Set([
     "custody_graph_mismatch",
     "custody_owner_unsigned",
     "custody_release_input_conflict",
+    "custody_release_unavailable",
+    "not_ready",
+    "runtime_unsafe",
+    "shutting_down",
 ]);
 
-/** The signed release reached the Taxi and failed; keep its coin reserved while `mayHaveSubmitted`. */
+/**
+ * The signed release was sent and the call failed. `mayHaveSubmitted` is false when this call
+ * committed nothing, which says nothing of an earlier call: the entry's state decides the coin.
+ */
 export class CollectSent extends Error {
     readonly mayHaveSubmitted: boolean;
 
