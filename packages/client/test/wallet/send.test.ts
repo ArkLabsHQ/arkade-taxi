@@ -20,6 +20,7 @@ import {
     createTaxiSender,
     PendingDirectTaxi,
     probeBitcoinTaxi,
+    ReturnedDirectTaxi,
     UnreadableTaxiPayment,
     type ArkadeContext,
     type TaxiSenderDependencies,
@@ -106,7 +107,7 @@ const coin = (value: number, assets: ExtendedVirtualCoin["assets"] = []) =>
 type StreamListener = (event: { data: string; target?: { readyState: number } }) => void;
 
 /** A Taxi that refuses quotes until `readyAt` and locks a lockup `lockAfter` ms after it lands. */
-const fakeTaxi = ({ readyAt = 0, lockAfter = 0 } = {}) => {
+const fakeTaxi = ({ readyAt = 0, lockAfter = 0, settledAs = "locked" } = {}) => {
     const start = Date.now();
     const hits: { at: number; route: string }[] = [];
     let lockedAt: number | undefined;
@@ -123,7 +124,7 @@ const fakeTaxi = ({ readyAt = 0, lockAfter = 0 } = {}) => {
         const locked = lockedAt !== undefined && Date.now() - start >= lockedAt;
         return {
             transferId: "tr_01",
-            state: locked ? "locked" : "locking",
+            state: locked ? settledAs : "locking",
             updatedAt: NOW,
             ...(locked ? { outpoint } : {}),
         };
@@ -477,6 +478,20 @@ describe("sender round trips", () => {
         );
         expect(release).toHaveBeenCalledWith(expect.stringMatching(/^[0-9a-f]{64}$/));
     });
+
+    it.each([
+        ["refunded", "Taxi returned this payment to you; no new payment was sent."],
+        ["recovered", "Taxi holds this payment for you; no new payment was sent."],
+    ])(
+        "reads a send that ended %s as unsent, naming where the money is",
+        async (settledAs, message) => {
+            vi.stubGlobal("fetch", fakeTaxi({ settledAs }).fetch);
+            current = coin(1_000);
+            const error = await drive(send("recycle")).catch((cause: unknown) => cause);
+            expect(error).toBeInstanceOf(ReturnedDirectTaxi);
+            expect((error as Error).message).toBe(message);
+        },
+    );
 
     it("quotes, locks up and waits for a sponsored asset send", async () => {
         const taxi = fakeTaxi({ readyAt: 2_500, lockAfter: 1_500 });
