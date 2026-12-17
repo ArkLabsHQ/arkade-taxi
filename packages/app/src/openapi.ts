@@ -1518,7 +1518,7 @@ export const openApiDocument: {
                     ),
                     404: error("`custody_not_found`."),
                     409: error(
-                        "Codes include `custody_released`, `custody_swept`, `custody_release_in_progress`, `custody_release_input_conflict` and `custody_release_stale`: request a new graph.",
+                        "Codes include `custody_released`, `custody_swept`, `custody_release_in_progress`, `custody_release_input_conflict` and `custody_release_stale`. After the last two, request a new graph.",
                     ),
                     500: internal,
                     503: error(

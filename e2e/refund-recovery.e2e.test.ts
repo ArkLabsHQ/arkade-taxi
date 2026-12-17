@@ -401,7 +401,10 @@ liveScenario("sender-collects-held-sats", async () => {
                                 ? error.reason
                                 : error;
                         const code = (cause as { code?: string }).code ?? "";
-                        if (cause instanceof CollectSent || !RETRYABLE.has(code)) throw error;
+                        if (cause instanceof CollectSent || !RETRYABLE.has(code)) {
+                            refusal = undefined;
+                            throw error;
+                        }
                         refusal = error;
                         return undefined;
                     }),

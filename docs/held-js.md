@@ -26,7 +26,8 @@ export async function collectFreeHeld(options: {
     const txids: string[] = [];
     for (const entry of held) {
         if (!entry.collectable || !isFreeHeld(entry)) continue;
-        const coin = heldCoin(entry, await options.wallet.getVtxos(), options.senderKey);
+        const coins = await options.wallet.getSpendableVtxos({ withRecoverable: false });
+        const coin = heldCoin(entry, coins, options.senderKey);
         if (coin)
             txids.push(
                 await collectHeld({ client: taxi, held: entry, coin, identity: options.identity }),
@@ -38,11 +39,18 @@ export async function collectFreeHeld(options: {
 
 `collectHeld` checks the release before signing: your coin is the last input, and vout 1 pays your
 coin's own script its sats and units plus what `held` says is owed net of the fare. It signs only
-your coin and its checkpoint; a failed check throws `COLLECT_REFUSED` before anything is sent. A
-failure after the signed release is sent throws `CollectSent`, and the entry's state, not the
-error, decides what happens to the coin. While `held` shows the entry `releasing` or `released`, a
-release committed: keep the coin for it and wait for `releaseTxid`. While it shows `held` and
-`collectable`, collect again with the same coin: a row pays out once, whichever attempt commits.
-Otherwise the coin is free. Collect one entry at a time, and give `heldCoin` only coins nothing
-else is spending, without any the Taxi refused as `custody_owner_coin_invalid`. A fare above zero
-is the owner's call, so show `fareSats` and collect only on request.
+your coin and its checkpoint; a failed check throws `COLLECT_REFUSED` before anything is sent.
+Once it tries to send the signed release, a failure throws `CollectSent`, and the entry's state,
+not the error, says what happened:
+
+- `releasing` or `released`: a release committed. Keep the coins you collected with out of other
+  payments until `releaseTxid` appears; any of them still unspent then is free.
+- `held` and `collectable`: none has yet. Collect again with backoff, with the same coin until the
+  Taxi refuses it as `custody_owner_coin_invalid`, which frees it, then with another.
+- Any other state frees the coins.
+
+A row pays out once, whichever attempt commits, and a release returns its coin's value to the
+coin's own script plus what is owed net of the fare, so a payment that races a release costs a
+failed spend, never funds. Collect one entry at a time, and give `heldCoin` only coins nothing else
+is spending, without any the Taxi refused as `custody_owner_coin_invalid`. A fare above zero is the
+owner's call, so show `fareSats` and collect only on request.

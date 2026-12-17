@@ -40,8 +40,8 @@ const NOT_LANDING = new Set([
 ]);
 
 /**
- * The signed release was sent and the call failed. `mayHaveSubmitted` is false when this call
- * committed nothing, which says nothing of an earlier call: the entry's state decides the coin.
+ * Sending the signed release failed. `mayHaveSubmitted` is false only when nothing this call did
+ * can still land, which says nothing of an earlier call: the entry's state decides the coin.
  */
 export class CollectSent extends Error {
     readonly mayHaveSubmitted: boolean;
