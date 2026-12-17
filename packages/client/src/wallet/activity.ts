@@ -1,4 +1,5 @@
-import { TaxiClient, TaxiError } from "../index";
+import { ClientErrorCode, streamHealth, TaxiClient, TaxiError, type StreamHealth } from "../index";
+import { FIRST_RETRY_MS, MAX_RETRY_MS, MAX_TRANSFER_BATCH, feedClosed } from "../client";
 import { boundedFetch } from "./context";
 import { DECIMAL, isCanonicalTxid, isHttpUrl, isTransferId } from "./wire";
 
@@ -33,7 +34,8 @@ export interface TaxiActivity {
 }
 
 type Status = Awaited<ReturnType<TaxiClient["status"]>>;
-type StatusClient = Pick<TaxiClient, "status" | "sponsoredStatus">;
+type StatusClient = Pick<TaxiClient, "status" | "sponsoredStatus"> &
+    Partial<Pick<TaxiClient, "subscribeTransfers">>;
 
 export interface TaxiActivityStoreOptions {
     storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
@@ -236,15 +238,17 @@ export class TaxiActivityStore {
         this.notify();
     };
 
+    private clientFor(url: string): StatusClient {
+        return this.options.client?.(url) ?? new TaxiClient({ baseUrl: url, fetch: boundedFetch });
+    }
+
     readonly refresh = (r: TaxiActivity, client?: StatusClient): Promise<void> => {
         const key = taxiActivityKey(r);
         const running = this.inFlight.get(key);
         if (running) return running;
         const run = Promise.resolve()
             .then(() => {
-                client ??=
-                    this.options.client?.(r.taxiUrl) ??
-                    new TaxiClient({ baseUrl: r.taxiUrl, fetch: boundedFetch });
+                client ??= this.clientFor(r.taxiUrl);
                 return r.mode === "sponsored"
                     ? client.sponsoredStatus(r.transferId)
                     : client.status(r.transferId);
@@ -268,30 +272,150 @@ export class TaxiActivityStore {
         return run;
     };
 
+    /** Open records a page served over `pageProtocol` may read. */
+    private watched(network: string, pageProtocol?: string): TaxiActivity[] {
+        return this.read(network).filter(
+            (r) =>
+                isTaxiActivityOpen(r) &&
+                !(pageProtocol === "https:" && new URL(r.taxiUrl).protocol === "http:"),
+        );
+    }
+
+    /** Refreshes `r`, reporting a failure once until a read succeeds again. */
+    private refreshReported(r: TaxiActivity): Promise<void> {
+        const key = taxiActivityKey(r);
+        return this.refresh(r).then(
+            () => {
+                this.failing.delete(key);
+            },
+            (error) => {
+                if (!this.failing.has(key))
+                    this.report(error, `could not read Taxi transfer ${r.transferId}`);
+                this.failing.add(key);
+            },
+        );
+    }
+
     readonly poll = async (
         network: string,
         pageProtocol = this.options.pageProtocol,
     ): Promise<void> => {
-        await Promise.all(
-            this.read(network)
-                .filter(
-                    (r) =>
-                        isTaxiActivityOpen(r) &&
-                        !(pageProtocol === "https:" && new URL(r.taxiUrl).protocol === "http:"),
-                )
-                .map((r) => {
-                    const key = taxiActivityKey(r);
-                    return this.refresh(r).then(
-                        () => {
-                            this.failing.delete(key);
-                        },
-                        (error) => {
-                            if (!this.failing.has(key))
-                                this.report(error, `could not read Taxi transfer ${r.transferId}`);
-                            this.failing.add(key);
-                        },
-                    );
-                }),
-        );
+        await Promise.all(this.watched(network, pageProtocol).map((r) => this.refreshReported(r)));
     };
+
+    /**
+     * Follows the open records of `network` over one status stream per Taxi URL (64 transfers
+     * each), reopening it as its open transfers change. A Taxi whose stream is not live
+     * (connecting, closed or stale) is polled every 30 s instead. Returns the stop function.
+     */
+    readonly watch = (
+        network: string,
+        { pageProtocol = this.options.pageProtocol }: { pageProtocol?: string } = {},
+    ): (() => void) => {
+        const followers = new Map<string, () => void>();
+        let queued = false;
+        let stopped = false;
+        const sync = () => {
+            queued = false;
+            if (stopped) return;
+            const byUrl = new Map<string, Set<string>>();
+            for (const r of this.watched(network, pageProtocol))
+                byUrl.set(r.taxiUrl, (byUrl.get(r.taxiUrl) ?? new Set()).add(r.transferId));
+            const wanted = new Map<string, [string, string[]]>();
+            for (const [url, ids] of byUrl) {
+                const sorted = [...ids].sort();
+                for (let i = 0; i < sorted.length; i += MAX_TRANSFER_BATCH) {
+                    const batch = sorted.slice(i, i + MAX_TRANSFER_BATCH);
+                    wanted.set(`${url} ${batch.join(" ")}`, [url, batch]);
+                }
+            }
+            for (const [key, stop] of followers)
+                if (!wanted.has(key)) {
+                    stop();
+                    followers.delete(key);
+                }
+            for (const [key, [url, batch]] of wanted)
+                if (!followers.has(key)) followers.set(key, this.follow(network, url, batch));
+        };
+        // Deferred: the store notifies from inside a stream's own event handler.
+        const unsubscribe = this.subscribe(() => {
+            if (queued) return;
+            queued = true;
+            queueMicrotask(sync);
+        });
+        sync();
+        return () => {
+            stopped = true;
+            unsubscribe();
+            followers.forEach((stop) => stop());
+            followers.clear();
+        };
+    };
+
+    private follow(network: string, url: string, ids: readonly string[]): () => void {
+        const client = this.clientFor(url);
+        const open = (id?: string) =>
+            this.read(network).filter(
+                (r) =>
+                    r.taxiUrl === url &&
+                    (id === undefined ? ids.includes(r.transferId) : r.transferId === id) &&
+                    isTaxiActivityOpen(r),
+            );
+        let unsubscribe = () => {};
+        let health: StreamHealth | undefined;
+        let connected = false;
+        let retry: ReturnType<typeof setTimeout> | undefined;
+        let delay = FIRST_RETRY_MS;
+        const close = () => {
+            unsubscribe();
+            unsubscribe = () => {};
+            health?.stop();
+            connected = false;
+        };
+        const apply = ({ transfers }: { transfers: Status[] }) => {
+            health?.seen();
+            for (const status of transfers)
+                for (const r of open(status.transferId)) this.recordStatus(r, status);
+        };
+        const connect = () => {
+            close();
+            if (!client.subscribeTransfers) return;
+            health = streamHealth(connect);
+            try {
+                unsubscribe = client.subscribeTransfers({
+                    transferIds: ids,
+                    onSnapshot: (snapshot) => {
+                        connected = true;
+                        delay = FIRST_RETRY_MS;
+                        apply(snapshot);
+                        const listed = new Set(snapshot.transfers.map((s) => s.transferId));
+                        for (const r of open())
+                            if (!listed.has(r.transferId)) void this.refreshReported(r);
+                    },
+                    onChanged: apply,
+                    onHeartbeat: () => health?.seen(),
+                    onError: (error) => {
+                        connected = false;
+                        if (error.code !== ClientErrorCode.Network)
+                            this.report(error, `Taxi ${url} transfer stream`);
+                        if (!feedClosed(error)) return;
+                        close();
+                        retry = setTimeout(connect, delay);
+                        delay = Math.min(delay * 2, MAX_RETRY_MS);
+                    },
+                });
+            } catch {
+                close();
+            }
+        };
+        const poll = setInterval(() => {
+            if (!(connected && health?.live())) open().forEach((r) => void this.refreshReported(r));
+        }, 30_000);
+        connect();
+        return () => {
+            clearInterval(poll);
+            clearTimeout(retry);
+            close();
+        };
+    }
 }

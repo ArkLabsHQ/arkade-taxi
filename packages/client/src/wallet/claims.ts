@@ -11,9 +11,9 @@ import {
     type IncomingClaimTrust,
     type ReceiverWalletInput,
     type TaxiClient,
-    type TaxiError,
 } from "../index";
 import { hex } from "@scure/base";
+import { FIRST_RETRY_MS, MAX_RETRY_MS, feedClosed } from "../client";
 import { taxiClient, boundedFetch, type ArkadeContext } from "./context";
 import type { RememberedTaxi, TaxiActivity } from "./activity";
 
@@ -212,14 +212,6 @@ export interface ClaimWatch {
     onError?: (error: unknown, message?: string) => void;
 }
 
-const FIRST_RETRY_MS = 5_000;
-const MAX_RETRY_MS = 60_000;
-const EVENT_SOURCE_CLOSED = 2;
-
-const feedClosed = (error: TaxiError): boolean =>
-    (error.cause as { target?: { readyState?: number } } | undefined)?.target?.readyState ===
-    EVENT_SOURCE_CLOSED;
-
 /** Subscribe to each Taxi's claims for this wallet, one stream per URL; returns the unsubscribe. */
 export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
     const reportError = watch.onError ?? console.error;
@@ -323,8 +315,6 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
                         const transport = error.code === ClientErrorCode.Network;
                         if (!(transport && outage)) reportError(error, `Taxi ${url} claim feed`);
                         outage = transport;
-                        // EventSource retries a dropped connection itself, but a failed one (a non-200, such as
-                        // a proxy's 502 mid-redeploy) stays CLOSED: only a new subscription brings it back.
                         if (!feedClosed(error) || retry !== undefined || stopped) return;
                         unsubscribe();
                         retry = setTimeout(() => {

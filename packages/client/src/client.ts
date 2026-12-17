@@ -148,6 +148,17 @@ export function streamHealth(onStale: () => void): StreamHealth {
     };
 }
 
+export const FIRST_RETRY_MS = 5_000;
+export const MAX_RETRY_MS = 60_000;
+const EVENT_SOURCE_CLOSED = 2;
+
+/** EventSource retries a dropped connection itself, but a failed one (a non-200, such as a
+ * proxy's 502 mid-redeploy, or a Taxi without the route) stays CLOSED: only a new
+ * subscription brings it back. */
+export const feedClosed = (error: TaxiError): boolean =>
+    (error.cause as { target?: { readyState?: number } } | undefined)?.target?.readyState ===
+    EVENT_SOURCE_CLOSED;
+
 const decoded =
     <T>(
         what: string,
