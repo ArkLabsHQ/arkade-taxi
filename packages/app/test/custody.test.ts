@@ -397,12 +397,7 @@ describe("the releaser", () => {
         expect(prepared.signerKey).toEqual(ownerX);
         expect(prepared.plan.ownerScript).toEqual(tree.pkScript);
         await expect(
-            release.complete({
-                advanceId: "adv-1",
-                trusted,
-                signed: await releaseGraph(OWNER_SEED),
-                signerKey: prepared.signerKey,
-            }),
+            release.complete({ advanceId: "adv-1", signed: await releaseGraph(OWNER_SEED) }),
         ).resolves.toEqual({ txid: txidOf(trusted) });
     });
 
@@ -413,9 +408,7 @@ describe("the releaser", () => {
         const submit = vi.fn(async () => txidOf(trusted));
         const release = releaser({ trusted, submit });
         await release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN });
-        expect(
-            await release.complete({ advanceId: "adv-1", trusted, signed, signerKey: ownerX }),
-        ).toEqual({
+        expect(await release.complete({ advanceId: "adv-1", signed })).toEqual({
             txid: txidOf(trusted),
         });
         expect(custody.get("adv-1")).toMatchObject({
@@ -441,24 +434,18 @@ describe("the releaser", () => {
         const submit = vi.fn(async () => txidOf(trusted));
         const release = releaser({ trusted, submit });
         await release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN });
-        await expect(
-            release.complete({ advanceId: "adv-1", trusted, signed: trusted, signerKey: ownerX }),
-        ).rejects.toThrow(/custody_owner_unsigned/);
+        await expect(release.complete({ advanceId: "adv-1", signed: trusted })).rejects.toThrow(
+            /custody_owner_unsigned/,
+        );
         expect(submit).not.toHaveBeenCalled();
     });
 
-    it("refuses a graph the row never committed to", async () => {
+    it("refuses a signed graph other than the one it prepared", async () => {
         reclaim();
         const trusted = await releaseGraph(null);
-        const release = releaser({ trusted });
+        const submit = vi.fn(async () => txidOf(trusted));
+        const release = releaser({ trusted, submit });
         await release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN });
-        const other = await releaseGraph(null, [
-            {
-                script: new Uint8Array([0x51, 0x20, ...new Uint8Array(32).fill(0xc3)]),
-                amount: 331n,
-            },
-            { script: tree.pkScript, amount: 1_599n },
-        ]);
         const signedOther = await releaseGraph(OWNER_SEED, [
             {
                 script: new Uint8Array([0x51, 0x20, ...new Uint8Array(32).fill(0xc3)]),
@@ -466,14 +453,10 @@ describe("the releaser", () => {
             },
             { script: tree.pkScript, amount: 1_599n },
         ]);
-        await expect(
-            release.complete({
-                advanceId: "adv-1",
-                trusted: other,
-                signed: signedOther,
-                signerKey: ownerX,
-            }),
-        ).rejects.toThrow(/custody_release_unconfirmed/);
+        await expect(release.complete({ advanceId: "adv-1", signed: signedOther })).rejects.toThrow(
+            /custody_graph_mismatch/,
+        );
+        expect(submit).not.toHaveBeenCalled();
     });
 
     it("releases a row past its window that has not been written off", async () => {
@@ -482,9 +465,7 @@ describe("the releaser", () => {
         const signed = await releaseGraph(OWNER_SEED);
         const release = releaser({ trusted, now: () => DUE + 1 });
         await release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN });
-        await expect(
-            release.complete({ advanceId: "adv-1", trusted, signed, signerKey: ownerX }),
-        ).resolves.toEqual({
+        await expect(release.complete({ advanceId: "adv-1", signed })).resolves.toEqual({
             txid: txidOf(trusted),
         });
     });
@@ -517,10 +498,18 @@ describe("the releaser", () => {
             },
         });
         await release.prepare({ advanceId: "adv-1", ownerCoin: OWNER_COIN });
-        await expect(
-            release.complete({ advanceId: "adv-1", trusted, signed, signerKey: ownerX }),
-        ).rejects.toThrow(/provider timed out/);
+        await expect(release.complete({ advanceId: "adv-1", signed })).rejects.toThrow(
+            /provider timed out/,
+        );
         expect(custody.get("adv-1")?.state).toBe("releasing");
+    });
+
+    it("completes nothing it did not prepare", async () => {
+        reclaim();
+        custody.claimRelease("adv-1", "worker-1", "elsewhere", HELD_AT + 10, HELD_AT + 70);
+        await expect(
+            releaser().complete({ advanceId: "adv-1", signed: await releaseGraph(OWNER_SEED) }),
+        ).rejects.toThrow(/custody_release_in_progress/);
     });
 
     it("refuses a release for an advance with no row", async () => {

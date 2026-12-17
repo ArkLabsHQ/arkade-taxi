@@ -293,6 +293,7 @@ export interface CustodyReleaserDeps {
         row: CustodyRecord;
         plan: CustodyReleasePlan;
         inputs: readonly Outpoint[];
+        ownerCoin: CustodyOwnerCoin;
     }): Promise<JointGraph>;
     /** Returns the txid the release landed under. */
     submit(graph: JointGraph): Promise<string>;
@@ -303,12 +304,8 @@ export interface CustodyReleaserDeps {
 
 export interface CustodyReleaser {
     prepare(request: { advanceId: string; ownerCoin: CustodyOwnerCoin }): Promise<CustodyPrepared>;
-    complete(request: {
-        advanceId: string;
-        trusted: JointGraph;
-        signed: JointGraph;
-        signerKey: Uint8Array;
-    }): Promise<{ txid: string }>;
+    /** Only the owner's signatures come from the caller; the graph and signer are the Taxi's own. */
+    complete(request: { advanceId: string; signed: JointGraph }): Promise<{ txid: string }>;
     /** Rows whose release is waiting on liquidity, and since when. */
     waiting(): { advanceId: string; since: number }[];
 }
@@ -326,6 +323,7 @@ export interface CustodyReleaser {
  */
 export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyReleaser {
     const waitingSince = new Map<string, number>();
+    const prepared = new Map<string, { trusted: JointGraph; signerKey: Uint8Array }>();
     const fund = (advanceId: string, requiredSats: bigint): readonly Outpoint[] => {
         try {
             const inputs = deps.selectFunding(requiredSats);
@@ -374,7 +372,7 @@ export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyRelease
             );
             try {
                 const inputs = fund(advanceId, plan.fundingSats);
-                const trusted = await deps.build({ row, plan, inputs });
+                const trusted = await deps.build({ row, plan, inputs, ownerCoin });
                 const expectedTxid = decode(trusted.arkTx, "trusted arkTx").id;
                 if (
                     !deps.custody.bindReleaseInputs(
@@ -387,6 +385,7 @@ export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyRelease
                     )
                 )
                     throw new CustodyError("custody_release_in_progress", advanceId);
+                prepared.set(advanceId, { trusted, signerKey });
                 return { plan, trusted, inputs, signerKey };
             } catch (cause) {
                 if (!(cause instanceof CustodyError))
@@ -395,11 +394,13 @@ export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyRelease
             }
         },
 
-        async complete({ advanceId, trusted, signed, signerKey }) {
+        async complete({ advanceId, signed }) {
             const row = active(advanceId);
             const lease = row.releaseLease;
-            if (row.state !== "releasing" || !lease)
+            const held = prepared.get(advanceId);
+            if (row.state !== "releasing" || !lease || !held)
                 throw new CustodyError("custody_release_in_progress", advanceId);
+            const { trusted, signerKey } = held;
             assertCustodyReleaseAuthorised({ signed, trusted, signerKey });
             const expectedTxid = decode(trusted.arkTx, "trusted arkTx").id;
             // The persisted txid commits to the whole transaction, so a caller
@@ -420,6 +421,7 @@ export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyRelease
                     "custody_release_unconfirmed",
                     `release ${txid} submitted but the lease was lost before it was recorded`,
                 );
+            prepared.delete(advanceId);
             return { txid };
         },
 
