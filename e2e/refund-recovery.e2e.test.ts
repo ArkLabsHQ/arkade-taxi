@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { expect } from "vitest";
 import { RestArkProvider, Transaction } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
-import { collectHeld, heldCoin } from "@arkade-taxi/client/wallet";
+import { collectHeld, CollectSent, heldCoin } from "@arkade-taxi/client/wallet";
 import type { Advance } from "@arkade-taxi/core";
 import { loanSats, lockupSats } from "@arkade-taxi/covenant";
 import type { HeldWire } from "@arkade-taxi/protocol";
@@ -336,6 +336,13 @@ liveScenario("dropped-recovery-submit-response", async () => {
     }
 });
 
+const RETRYABLE = new Set([
+    "not_ready",
+    "runtime_unsafe",
+    "custody_release_awaiting_liquidity",
+    "database_busy",
+]);
+
 liveScenario("sender-collects-held-sats", async () => {
     const live = await openLive();
     const sender = live.actors.sender;
@@ -382,12 +389,25 @@ liveScenario("sender-collects-held-sats", async () => {
             senderKey,
         );
         expect(coin, "a sender coin on a leaf naming the sender").toBeDefined();
-        const txid = await collectHeld({
-            client: live.client,
-            held,
-            coin: coin!,
-            identity: sender.identity,
-        });
+        let refusal: unknown;
+        const txid = await poll(
+            "the Taxi builds a release the sender signs",
+            () =>
+                collectHeld({ client: live.client, held, coin: coin!, identity: sender.identity })
+                    // Raised before anything is signed or sent, so a wallet retries them too.
+                    .catch((error: unknown) => {
+                        const code = (error as { code?: string }).code ?? "";
+                        if (error instanceof CollectSent || !RETRYABLE.has(code)) throw error;
+                        refusal = error;
+                        return undefined;
+                    }),
+            (value) => value !== undefined,
+        ).then(
+            (value) => value!,
+            (error: unknown) => {
+                throw refusal ?? error;
+            },
+        );
         expect((await streamed("released")).releaseTxid).toBe(txid);
         const tx = await transaction(live, txid);
         expect(tx.getOutput(1).amount).toBe(BigInt(coin!.value) + owed);
