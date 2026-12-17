@@ -19,6 +19,8 @@ import type {
     SponsoredQuoteParams,
     SponsoredQuoteResponse,
     TaggedLocktimeWire,
+    TransfersChangedEvent,
+    TransfersSnapshotEvent,
 } from "@arkade-taxi/protocol";
 import {
     assetIdFromWire,
@@ -588,4 +590,19 @@ export function decodeClaimsSnapshot(value: unknown): ClaimsSnapshotResponse {
 
 export function decodeClaimsChanged(value: unknown): ClaimsChangedEvent {
     return decodeClaimsSnapshot(value);
+}
+
+export function decodeTransfersSnapshot(value: unknown): TransfersSnapshotEvent {
+    return wrap("transfers snapshot", () => {
+        const body = exactRecord(value, ["transfers"], [], "transfers snapshot");
+        return {
+            transfers: dataArray(body.transfers, "transfers snapshot transfers").map((status) =>
+                decodeStatus(status as TransferStatusResponse),
+            ),
+        };
+    });
+}
+
+export function decodeTransfersChanged(value: unknown): TransfersChangedEvent {
+    return decodeTransfersSnapshot(value);
 }

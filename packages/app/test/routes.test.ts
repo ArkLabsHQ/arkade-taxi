@@ -32,6 +32,8 @@ import {
     decodeReceiveQuote,
     decodeSponsoredQuote,
     decodeStatus,
+    decodeTransfersChanged,
+    decodeTransfersSnapshot,
 } from "@arkade-taxi/client";
 import { openApiDocument, type Schema } from "../src/openapi";
 import { createRoutes, operationalSnapshot, type RouteDeps } from "../src/routes";
@@ -2563,6 +2565,8 @@ describe("API documentation", () => {
             "POST /v1/transfers/{id}/lockup 200": decodeLockup,
             "POST /v1/transfers/{id}/lockup 202": decodeLockup,
             "GET /v1/transfers/{id} 200": decodeStatus,
+            "GET /v1/transfers/events 200 transfers-snapshot": decodeTransfersSnapshot,
+            "GET /v1/transfers/events 200 transfers-changed": decodeTransfersChanged,
             "POST /v1/receive-quotes 200": decodeReceiveQuote,
             "GET /v1/receive-quotes/{id} 200": decodeReceiveQuote,
             "POST /v1/sponsored-transfers 200": decodeSponsoredQuote,

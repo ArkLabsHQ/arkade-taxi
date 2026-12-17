@@ -20,12 +20,16 @@ import {
     type SponsoredQuoteRequestBody,
     type SponsoredQuoteResponse,
     type TransferStatusResponse,
+    type TransfersChangedEvent,
+    type TransfersSnapshotEvent,
     type FundingInputValue,
     fundingInputToWire,
 } from "@arkade-taxi/protocol";
 import {
     decodeClaimsChanged,
     decodeClaimsSnapshot,
+    decodeTransfersChanged,
+    decodeTransfersSnapshot,
     decodeInfo,
     decodeLockup,
     decodeQuote,
@@ -82,15 +86,17 @@ export interface TaxiClientOptions {
     eventSourceFactory?: (url: string) => EventSourceLike;
 }
 
-type ClaimEventName = "claims-snapshot" | "claims-changed";
-const MAX_RECEIVER_BATCH = 64;
+type StreamEventName =
+    "claims-snapshot" | "claims-changed" | "transfers-snapshot" | "transfers-changed" | "heartbeat";
+export const MAX_RECEIVER_BATCH = 64;
+export const MAX_TRANSFER_BATCH = 64;
 const INFO_TTL_MS = 30_000;
 const copyInfo = (info: InfoResponse): InfoResponse => JSON.parse(JSON.stringify(info));
 
 export interface EventSourceLike {
-    addEventListener(type: ClaimEventName, listener: (event: { data: string }) => void): void;
+    addEventListener(type: StreamEventName, listener: (event: { data: string }) => void): void;
     addEventListener(type: "error", listener: (event: unknown) => void): void;
-    removeEventListener(type: ClaimEventName, listener: (event: { data: string }) => void): void;
+    removeEventListener(type: StreamEventName, listener: (event: { data: string }) => void): void;
     removeEventListener(type: "error", listener: (event: unknown) => void): void;
     close(): void;
 }
@@ -103,6 +109,66 @@ export interface SubscribeClaimsArgs {
     onChanged: (event: ClaimsChangedEvent) => void;
     onError: (error: TaxiError) => void;
 }
+
+export interface SubscribeTransfersArgs {
+    transferIds: readonly string[];
+    onSnapshot: (snapshot: TransfersSnapshotEvent) => void;
+    onChanged: (event: TransfersChangedEvent) => void;
+    onHeartbeat?: () => void;
+    onError: (error: TaxiError) => void;
+}
+
+/** A stream is live while some event (snapshot, change or heartbeat) arrived in the last 35 s. */
+export const STREAM_STALE_MS = 35_000;
+
+export interface StreamHealth {
+    /** Call on every event the stream delivers. */
+    seen(): void;
+    live(): boolean;
+    stop(): void;
+}
+
+/** Runs `onStale` once 35 s pass without an event, for the caller to close the stream and
+ * subscribe again. A stream that has delivered nothing yet is not live. */
+export function streamHealth(onStale: () => void): StreamHealth {
+    let last: number | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(onStale, STREAM_STALE_MS);
+    };
+    arm();
+    return {
+        seen: () => {
+            last = Date.now();
+            arm();
+        },
+        live: () => last !== undefined && Date.now() - last < STREAM_STALE_MS,
+        stop: () => clearTimeout(timer),
+    };
+}
+
+const decoded =
+    <T>(
+        what: string,
+        onError: (error: TaxiError) => void,
+        decode: (value: unknown) => T,
+        callback: (value: T) => void,
+    ) =>
+    (data: string) => {
+        let value: T;
+        try {
+            value = decode(JSON.parse(data));
+        } catch (cause) {
+            onError(
+                new TaxiError(ClientErrorCode.InvalidResponse, `taxi: ${what} event is invalid`, {
+                    cause,
+                }),
+            );
+            return;
+        }
+        callback(value);
+    };
 
 export interface QuoteRequest {
     senderInputs: FundingInputValue[];
@@ -589,6 +655,43 @@ export class TaxiClient {
 
     subscribeClaims(args: SubscribeClaimsArgs): ClaimSubscription {
         const receiverAddresses = this.claimReceiverAddresses(args.receiverAddresses);
+        const event = <T>(decode: (value: unknown) => T, callback: (value: T) => void) =>
+            decoded("claim", args.onError, decode, callback);
+        return this.stream(
+            "claim",
+            this.claimsPath("/v1/claims/events", receiverAddresses),
+            args.onError,
+            [
+                ["claims-snapshot", event(decodeClaimsSnapshot, args.onSnapshot)],
+                ["claims-changed", event(decodeClaimsChanged, args.onChanged)],
+            ],
+        );
+    }
+
+    /** One stream of status changes for up to 64 transfers; returns its unsubscribe. */
+    subscribeTransfers(args: SubscribeTransfersArgs): () => void {
+        const transferIds = [...new Set(args.transferIds)];
+        if (transferIds.length === 0 || transferIds.length > MAX_TRANSFER_BATCH)
+            throw new TaxiError(
+                ClientErrorCode.InvalidTransferBatch,
+                `taxi: transfer batch must contain between 1 and ${MAX_TRANSFER_BATCH} unique ids`,
+            );
+        const query = new URLSearchParams(transferIds.map((id) => ["transfer", id]));
+        const event = <T>(decode: (value: unknown) => T, callback: (value: T) => void) =>
+            decoded("transfer", args.onError, decode, callback);
+        return this.stream("transfer", `/v1/transfers/events?${query}`, args.onError, [
+            ["transfers-snapshot", event(decodeTransfersSnapshot, args.onSnapshot)],
+            ["transfers-changed", event(decodeTransfersChanged, args.onChanged)],
+            ["heartbeat", () => args.onHeartbeat?.()],
+        ]);
+    }
+
+    private stream(
+        what: "claim" | "transfer",
+        path: string,
+        onError: (error: TaxiError) => void,
+        events: [StreamEventName, (data: string) => void][],
+    ): () => void {
         // Looked up per subscription: a shared client can predate an EventSource polyfill.
         const eventSourceFactory =
             this.eventSourceFactory ??
@@ -604,58 +707,38 @@ export class TaxiClient {
 
         let source: EventSourceLike;
         try {
-            source = eventSourceFactory(
-                `${this.baseUrl}${this.claimsPath("/v1/claims/events", receiverAddresses)}`,
-            );
+            source = eventSourceFactory(`${this.baseUrl}${path}`);
         } catch (cause) {
             throw new TaxiError(
                 ClientErrorCode.Network,
-                "taxi: claim subscription could not connect",
+                `taxi: ${what} subscription could not connect`,
                 {
                     cause,
                 },
             );
         }
 
-        const invalidEvent = (cause: unknown): TaxiError =>
-            new TaxiError(ClientErrorCode.InvalidResponse, "taxi: claim event is invalid", {
-                cause,
-            });
-        const dispatch = <T>(
-            event: { data: string },
-            decode: (value: unknown) => T,
-            callback: (value: T) => void,
-        ) => {
-            let value: T;
-            try {
-                value = decode(JSON.parse(event.data));
-            } catch (cause) {
-                args.onError(invalidEvent(cause));
-                return;
-            }
-            callback(value);
-        };
-        const onSnapshot = (event: { data: string }) =>
-            dispatch(event, decodeClaimsSnapshot, args.onSnapshot);
-        const onChanged = (event: { data: string }) =>
-            dispatch(event, decodeClaimsChanged, args.onChanged);
+        const listeners = events.map(
+            ([type, handle]) => [type, (event: { data: string }) => handle(event.data)] as const,
+        );
         const onTransportError = (event: unknown) =>
-            args.onError(
-                new TaxiError(ClientErrorCode.Network, "taxi: claim subscription transport error", {
-                    cause: event,
-                }),
+            onError(
+                new TaxiError(
+                    ClientErrorCode.Network,
+                    `taxi: ${what} subscription transport error`,
+                    {
+                        cause: event,
+                    },
+                ),
             );
-
-        source.addEventListener("claims-snapshot", onSnapshot);
-        source.addEventListener("claims-changed", onChanged);
+        for (const [type, listener] of listeners) source.addEventListener(type, listener);
         source.addEventListener("error", onTransportError);
 
         let closed = false;
         return () => {
             if (closed) return;
             closed = true;
-            source.removeEventListener("claims-snapshot", onSnapshot);
-            source.removeEventListener("claims-changed", onChanged);
+            for (const [type, listener] of listeners) source.removeEventListener(type, listener);
             source.removeEventListener("error", onTransportError);
             source.close();
         };

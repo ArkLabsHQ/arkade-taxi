@@ -25,6 +25,7 @@ export const ClientErrorCode = {
     Http: "HTTP_ERROR",
     InvalidResponse: "INVALID_RESPONSE",
     InvalidReceiverBatch: "INVALID_RECEIVER_BATCH",
+    InvalidTransferBatch: "INVALID_TRANSFER_BATCH",
     EventSourceUnavailable: "EVENT_SOURCE_UNAVAILABLE",
 } as const;
 
