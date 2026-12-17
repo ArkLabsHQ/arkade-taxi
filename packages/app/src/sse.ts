@@ -13,6 +13,15 @@ export function eventStream(
     snapshot: { event: string; data: unknown },
     subscribe: (send: SendEvent, stop: () => void) => () => void,
 ): Response {
+    // Hono runs HEAD through this GET handler and the node adapter never aborts
+    // the discarded body, so a subscription here would never be released.
+    if (c.req.method === "HEAD") {
+        return c.body(null, 200, {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            Connection: "close",
+        });
+    }
     const response = streamSSE(c, async (stream) => {
         let unsubscribe: (() => void) | undefined;
         let heartbeat: ReturnType<typeof setInterval> | undefined;

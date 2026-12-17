@@ -651,6 +651,22 @@ describe("transfer status stream", () => {
     const frame = (event: string, data: unknown) =>
         `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 
+    it.each([
+        ["transfer", transfersUrl(["adv-1"])],
+        ["claim", claimsUrl("/v1/claims/events")],
+    ])("answers a HEAD on the %s stream without subscribing", async (_name, url) => {
+        const subscribe = vi.fn(() => () => {});
+        const router = createRoutes({
+            ...deps(),
+            claimFeed: { subscribe },
+            transferFeed: { subscribe },
+        });
+        const response = await router.request(url, { method: "HEAD" });
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toBe("text/event-stream");
+        expect(subscribe).not.toHaveBeenCalled();
+    });
+
     it("is routed ahead of /v1/transfers/:id and snapshots only known transfers", async () => {
         advances.insert(advance({ id: "adv-1", state: "locking" }));
         const stream = await open(["adv-1", "unknown", "adv-1"]);
