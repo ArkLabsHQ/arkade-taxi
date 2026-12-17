@@ -5,6 +5,8 @@ import {
     type AssetIdValue,
     type ClaimsChangedEvent,
     type ClaimsSnapshotResponse,
+    type CollectCompletedResponse,
+    type CollectGraphResponse,
     type ErrorResponse,
     type InfoResponse,
     type LockupRequestBody,
@@ -28,6 +30,8 @@ import {
 import {
     decodeClaimsChanged,
     decodeClaimsSnapshot,
+    decodeCollectCompleted,
+    decodeCollectGraph,
     decodeTransfersChanged,
     decodeTransfersSnapshot,
     decodeInfo,
@@ -653,6 +657,33 @@ export class TaxiClient {
     async status(transferId: string): Promise<TransferStatusResponse> {
         const path = `/v1/transfers/${encodeURIComponent(transferId)}`;
         return decodeStatus((await this.request("GET", path)) as TransferStatusResponse);
+    }
+
+    /** The Taxi's unsigned payout of funds it holds for `transferId`, spending `ownerCoin` last. */
+    async prepareCollect(
+        transferId: string,
+        ownerCoin: { txid: string; vout: number; tapTree: Uint8Array; spendLeaf: Uint8Array },
+    ): Promise<CollectGraphResponse> {
+        const path = `/v1/claims/${encodeURIComponent(transferId)}/collect`;
+        const body = {
+            ownerCoin: {
+                txid: ownerCoin.txid,
+                vout: ownerCoin.vout,
+                tapTree: bytesToHex(ownerCoin.tapTree),
+                spendLeaf: bytesToHex(ownerCoin.spendLeaf),
+            },
+        };
+        return decodeCollectGraph(await this.request("POST", path, body));
+    }
+
+    async completeCollect(
+        transferId: string,
+        graphId: string,
+        signed: { arkTx: string; checkpoints: readonly string[] },
+    ): Promise<CollectCompletedResponse> {
+        const path = `/v1/claims/${encodeURIComponent(transferId)}/collect/${encodeURIComponent(graphId)}`;
+        const body = { arkTx: signed.arkTx, checkpoints: [...signed.checkpoints] };
+        return decodeCollectCompleted(await this.request("POST", path, body));
     }
 
     async listClaims(args: {

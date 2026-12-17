@@ -577,6 +577,59 @@ const schemas: Record<string, Schema> = {
         ),
     },
     ClaimsSnapshot: object({ claims: { type: "array", items: ref("ReceiverClaim") } }),
+    CollectRequest: object({
+        ownerCoin: {
+            description:
+                "An unspent coin the owner can spend: the payout's last input, and the script vout 1 pays. A receiver's coin sits at the receiver address; a sender's names the sender key in its spend leaf.",
+            ...object({ txid, vout, tapTree: hex, spendLeaf: hex }),
+        },
+    }),
+    CollectGraph: {
+        description:
+            "The Taxi's unsigned release graph. Check vout 1 pays your coin's script at least your coin's value plus what is owed, then sign your input and its checkpoint.",
+        ...object(
+            {
+                transferId: { ...text, maxLength: 128 },
+                graphId: { ...txid, description: "Digest of the graph; names it on completion." },
+                arkTx: {
+                    ...text,
+                    description:
+                        "base64 PSBT: the Taxi's inputs first, your coin last; the Taxi's change at vout 0, your payout at vout 1.",
+                },
+                checkpoints: {
+                    type: "array",
+                    items: text,
+                    minItems: 2,
+                    maxItems: 256,
+                    description: "base64 PSBTs, one per arkTx input, index-aligned.",
+                },
+                payoutSats: { ...positiveDecimal, description: "Sats vout 1 pays." },
+            },
+            {
+                units: {
+                    ...positiveDecimal,
+                    description: "Asset units vout 1 carries beyond your coin's own.",
+                },
+            },
+        ),
+    },
+    CollectSigned: object({
+        arkTx: {
+            ...text,
+            maxLength: 4000000,
+            description: "The graph's arkTx, your input signed.",
+        },
+        checkpoints: {
+            type: "array",
+            items: { ...text, maxLength: 4000000 },
+            minItems: 2,
+            maxItems: 256,
+            description: "The graph's checkpoints, yours signed.",
+        },
+    }),
+    CollectCompleted: object({
+        txid: { ...txid, description: "The release transaction; vout 1 is yours." },
+    }),
     TransfersSnapshot: object({ transfers: { type: "array", items: ref("TransferStatus") } }),
     RecoveryDeadline: object({
         advanceId: str,
@@ -976,6 +1029,16 @@ const examples = {
             },
         ],
     },
+    collectGraph: {
+        transferId: "adv-1",
+        graphId: "abababababababababababababababababababababababababababababababab",
+        arkTx: "cHNidP8BAH0CAAAAAQ==",
+        checkpoints: ["cHNidP8BAF4CAAAAAQ==", "cHNidP8BAF4CAAAAAg=="],
+        payoutSats: "1600",
+    },
+    collectCompleted: {
+        txid: "9f3c1f2e7a5b4d6c8e0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60",
+    },
     claimsChanged: {
         claims: [
             {
@@ -1341,6 +1404,61 @@ export const openApiDocument: {
                     400: error("`invalid_receiver_batch`."),
                     500: internal,
                     503: unavailable,
+                },
+            },
+        },
+        "/v1/claims/{id}/collect": {
+            post: {
+                tags: ["Claims"],
+                summary: "Build the payout of funds the Taxi holds for you",
+                description:
+                    "Funds the Taxi holds for a transfer's owner are paid out in one Arkade transaction that also spends a coin of the owner's. Works while the Taxi is paused. Writes nothing: an abandoned graph expires.",
+                parameters: byId("`transferId` of the held funds."),
+                requestBody: body("CollectRequest"),
+                responses: {
+                    200: ok("CollectGraph", examples.collectGraph),
+                    400: error(
+                        "Codes include `invalid_custody_request` and `custody_owner_coin_invalid`.",
+                    ),
+                    404: error("`custody_not_found`."),
+                    409: error(
+                        "Codes include `custody_released`, `custody_swept`, `custody_release_in_progress`, `custody_fare_exceeds_owed` and `custody_change_below_dust`.",
+                    ),
+                    500: internal,
+                    503: error(
+                        "Codes include `not_ready`, `runtime_unsafe`, `custody_release_unavailable`, `custody_release_awaiting_liquidity`, `database_busy` and `shutting_down`.",
+                    ),
+                },
+            },
+        },
+        "/v1/claims/{id}/collect/{graphId}": {
+            post: {
+                tags: ["Claims"],
+                summary: "Sign and submit the payout",
+                parameters: [
+                    ...byId("`transferId` of the held funds."),
+                    {
+                        name: "graphId",
+                        in: "path",
+                        required: true,
+                        description: "`graphId` from the graph.",
+                        schema: txid,
+                    },
+                ],
+                requestBody: body("CollectSigned"),
+                responses: {
+                    200: ok("CollectCompleted", examples.collectCompleted, "Paid."),
+                    400: error(
+                        "Codes include `invalid_custody_request`, `custody_graph_mismatch` and `custody_owner_unsigned`.",
+                    ),
+                    404: error("`custody_not_found`."),
+                    409: error(
+                        "Codes include `custody_released`, `custody_swept`, `custody_release_in_progress`, `custody_release_input_conflict` and `custody_release_stale`: request a new graph.",
+                    ),
+                    500: internal,
+                    503: error(
+                        "Codes include `not_ready`, `runtime_unsafe`, `custody_release_unavailable`, `database_busy` and `shutting_down`. `custody_release_unconfirmed` means the payout is committed and the Taxi finishes it: watch the claim rather than collect again.",
+                    ),
                 },
             },
         },

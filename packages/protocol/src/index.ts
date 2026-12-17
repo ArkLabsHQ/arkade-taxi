@@ -374,6 +374,33 @@ export interface ClaimsChangedEvent {
     claims: ReceiverClaimWire[];
 }
 
+/** `POST /v1/claims/{id}/collect`: the coin the owner adds as the payout's last input. */
+export interface CollectRequestBody {
+    ownerCoin: { txid: string; vout: number; tapTree: string; spendLeaf: string };
+}
+
+/** The Taxi's unsigned release graph: its change at vout 0, the owner's payout at vout 1. */
+export interface CollectGraphResponse {
+    transferId: string;
+    graphId: string;
+    arkTx: string;
+    checkpoints: string[];
+    /** Decimal sats vout 1 pays. */
+    payoutSats: string;
+    /** Decimal asset units vout 1 carries beyond the owner coin's own. */
+    units?: string;
+}
+
+/** `POST /v1/claims/{id}/collect/{graphId}`: the graph with the owner's input signed. */
+export interface CollectSignedBody {
+    arkTx: string;
+    checkpoints: string[];
+}
+
+export interface CollectCompletedResponse {
+    txid: string;
+}
+
 export interface TransferStatusResponse {
     transferId: string;
     state: string;

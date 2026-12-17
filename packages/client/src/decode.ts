@@ -10,6 +10,8 @@ import type {
     FundingInputValue,
     ClaimsChangedEvent,
     ClaimsSnapshotResponse,
+    CollectCompletedResponse,
+    CollectGraphResponse,
     FareWire,
     QuoteParams,
     ReceiverClaimDescriptorWire,
@@ -590,6 +592,38 @@ export function decodeClaimsSnapshot(value: unknown): ClaimsSnapshotResponse {
 
 export function decodeClaimsChanged(value: unknown): ClaimsChangedEvent {
     return decodeClaimsSnapshot(value);
+}
+
+export function decodeCollectGraph(value: unknown): CollectGraphResponse {
+    return wrap("collect graph", () => {
+        const body = exactRecord(
+            value,
+            ["transferId", "graphId", "arkTx", "checkpoints", "payoutSats"],
+            ["units"],
+            "collect graph",
+        );
+        bytes32(body.graphId, "collect.graphId");
+        satsFromWire(body.payoutSats as string, "collect.payoutSats");
+        if (body.units !== undefined) satsFromWire(body.units as string, "collect.units");
+        return {
+            transferId: str(body.transferId, "collect.transferId"),
+            graphId: body.graphId as string,
+            arkTx: str(body.arkTx, "collect.arkTx"),
+            checkpoints: dataArray(body.checkpoints, "collect.checkpoints").map((checkpoint, i) =>
+                str(checkpoint, `collect.checkpoints[${i}]`),
+            ),
+            payoutSats: body.payoutSats as string,
+            ...(body.units !== undefined ? { units: body.units as string } : {}),
+        };
+    });
+}
+
+export function decodeCollectCompleted(value: unknown): CollectCompletedResponse {
+    return wrap("collect result", () => {
+        const body = exactRecord(value, ["txid"], [], "collect result");
+        bytes32(body.txid, "collect.txid");
+        return { txid: body.txid as string };
+    });
 }
 
 export function decodeTransfersSnapshot(value: unknown): TransfersSnapshotEvent {

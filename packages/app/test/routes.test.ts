@@ -26,6 +26,8 @@ import type {
 import {
     decodeClaimsChanged,
     decodeClaimsSnapshot,
+    decodeCollectCompleted,
+    decodeCollectGraph,
     decodeInfo,
     decodeLockup,
     decodeQuote,
@@ -37,6 +39,7 @@ import {
 } from "@arkade-taxi/client";
 import { openApiDocument, type Schema } from "../src/openapi";
 import { createRoutes, operationalSnapshot, type RouteDeps } from "../src/routes";
+import type { CollectDeps } from "../src/collect";
 import { FakeLockupBuilder } from "../src/quotes";
 import { FakeSponsoredLockupBuilder } from "../src/sponsoredQuotes";
 import { ServiceError } from "../src/errors";
@@ -2519,6 +2522,54 @@ describe("exposure cap across flows", () => {
     });
 });
 
+describe("collect routes", () => {
+    const collectApp = (blockers: string[], collect?: CollectDeps) => {
+        const d = deps({ paused: true });
+        return createRoutes({
+            ...d,
+            ...(collect ? { collect } : {}),
+            runtime: { ...d.runtime, safety: () => ({ ...d.runtime.safety(), blockers }) },
+        });
+    };
+    const collect = { releaser: { prepare: vi.fn(), complete: vi.fn() } } as unknown as CollectDeps;
+    const send = async (router: ReturnType<typeof createRoutes>, path: string) => {
+        const res = await router.request(path, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: "{}",
+        });
+        return { status: res.status, code: ((await res.json()) as ErrorResponse).code };
+    };
+
+    it("pays out while paused and short of reserve: those gate only new business (D2)", async () => {
+        const router = collectApp(["operator_reserve_low", "vtxo_expiry_headroom"], collect);
+        for (const path of [
+            "/v1/claims/adv-1/collect",
+            `/v1/claims/adv-1/collect/${"ab".repeat(32)}`,
+        ])
+            expect(await send(router, path)).toEqual({
+                status: 400,
+                code: "invalid_custody_request",
+            });
+    });
+
+    it("refuses while the Taxi cannot see its own state", async () => {
+        expect(
+            await send(collectApp(["runtime_stopped"], collect), "/v1/claims/adv-1/collect"),
+        ).toEqual({
+            status: 503,
+            code: "not_ready",
+        });
+    });
+
+    it("answers custody_release_unavailable where no releaser is wired", async () => {
+        expect(await send(collectApp([]), "/v1/claims/adv-1/collect")).toEqual({
+            status: 503,
+            code: "custody_release_unavailable",
+        });
+    });
+});
+
 describe("API documentation", () => {
     const mismatches = (value: unknown, schema: Schema, at = "$"): string[] => {
         if (schema.$ref)
@@ -2614,6 +2665,8 @@ describe("API documentation", () => {
             "GET /v1/claims 200": decodeClaimsSnapshot,
             "GET /v1/claims/events 200 claims-snapshot": decodeClaimsSnapshot,
             "GET /v1/claims/events 200 claims-changed": decodeClaimsChanged,
+            "POST /v1/claims/{id}/collect 200": decodeCollectGraph,
+            "POST /v1/claims/{id}/collect/{graphId} 200": decodeCollectCompleted,
         };
         const eventSchemas: Record<string, Schema> = {
             "claims-snapshot": { $ref: "#/components/schemas/ClaimsSnapshot" },

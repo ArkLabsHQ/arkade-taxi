@@ -1,6 +1,7 @@
 import { canSpendOffchain, VtxoScript, type IndexerProvider } from "@arkade-os/sdk";
 import { sealCustodyGraph, type JointGraph } from "@arkade-taxi/client";
 import { CustodyError, CustodyReleaseInputConflictError, CustodySweptError } from "@arkade-taxi/db";
+import type { CollectCompletedResponse, CollectGraphResponse } from "@arkade-taxi/protocol";
 import { hex } from "@scure/base";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { normalizeExpiry } from "./arkade/providers";
@@ -19,15 +20,6 @@ export interface CollectDeps {
     indexer: Pick<IndexerProvider, "getVtxos">;
     safety(): Pick<RuntimeSafety, "chainHeight" | "chainTime">;
     config: Parameters<typeof senderExpiryFloor>[0];
-}
-
-export interface CollectPrepared {
-    transferId: string;
-    graphId: string;
-    arkTx: string;
-    checkpoints: string[];
-    payoutSats: string;
-    units?: string;
 }
 
 const STATUS: Record<string, ContentfulStatusCode> = {
@@ -150,7 +142,7 @@ export async function prepareCollect(
     deps: CollectDeps,
     transferId: string,
     body: unknown,
-): Promise<CollectPrepared> {
+): Promise<CollectGraphResponse> {
     const request = readOwnerCoin(body);
     return guarded(async () => {
         const ownerCoin = await ownerCoinFromLedger(deps, request);
@@ -171,7 +163,7 @@ export async function completeCollect(
     transferId: string,
     graphId: string,
     body: unknown,
-): Promise<{ txid: string }> {
+): Promise<CollectCompletedResponse> {
     if (!TXID.test(graphId)) invalid("graphId must be lowercase hex");
     const { arkTx, checkpoints } = record(body, "body");
     if (typeof arkTx !== "string" || arkTx === "") invalid("arkTx must be a base64 PSBT");

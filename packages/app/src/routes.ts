@@ -29,6 +29,8 @@ import type { FillReconciler } from "./fillReconciler";
 import { ACTIVE_CLAIM_STATES, listReceiverClaims, parseReceiverAddresses } from "./claims";
 import { ReceiverClaimFeed, TransferFeed, type ClaimFeedLogger } from "./claimFeed";
 import { eventStream, MAX_OPEN_STREAMS, type StreamSlots } from "./sse";
+import { admissionOnlyBlockers } from "./arkade/operatorWallet";
+import { completeCollect, prepareCollect, type CollectDeps } from "./collect";
 import type { ProceedsStatus } from "./proceeds";
 import { DOCS_HTML, openApiDocument } from "./openapi";
 
@@ -56,6 +58,7 @@ export interface RouteDeps extends QuoteDeps {
     sweeperStaleAfterSeconds: number;
     startup?: () => StartupStatus;
     proceeds?: () => ProceedsStatus;
+    collect?: CollectDeps;
 }
 
 export interface StartupStatus {
@@ -433,6 +436,16 @@ const assertFinancialMutationReady = (deps: RouteDeps): void => {
         throw new ServiceError("not_ready", 503, state.body.reason ?? "service is not ready");
 };
 
+/** D2: a payout the Taxi owes waits for nothing that only gates new business. */
+const assertCustodyReady = (deps: RouteDeps): void => {
+    const { body } = operationalSnapshot(deps, {
+        ignoreManualPause: true,
+        allowQuarantinedFills: true,
+    });
+    const blockers = body.blockers.filter((code) => !admissionOnlyBlockers.has(code));
+    if (blockers.length) throw new ServiceError("not_ready", 503, blockers.join(", "));
+};
+
 export function createRoutes(deps: RouteDeps): Hono {
     const app = new Hono();
     const claimFeed = deps.claimFeed ?? new ReceiverClaimFeed(deps);
@@ -563,6 +576,32 @@ export function createRoutes(deps: RouteDeps): Hono {
                 ACTIVE_CLAIM_STATES,
             ),
         })),
+    );
+
+    const collect = (): CollectDeps => {
+        if (!deps.collect)
+            throw new ServiceError(
+                "custody_release_unavailable",
+                503,
+                "this Taxi does not release held funds",
+            );
+        assertCustodyReady(deps);
+        return deps.collect;
+    };
+
+    app.post("/v1/claims/:id/collect", (c) =>
+        handle(c, async () => prepareCollect(collect(), c.req.param("id"), await readJson(c))),
+    );
+
+    app.post("/v1/claims/:id/collect/:graphId", (c) =>
+        handle(c, async () =>
+            completeCollect(
+                collect(),
+                c.req.param("id"),
+                c.req.param("graphId"),
+                await readJson(c),
+            ),
+        ),
     );
 
     app.get("/v1/claims/events", (c) => {

@@ -79,6 +79,8 @@ export {
     decodeInfo,
     decodeClaimsChanged,
     decodeClaimsSnapshot,
+    decodeCollectCompleted,
+    decodeCollectGraph,
     decodeLockup,
     decodeQuote,
     decodeReceiveQuote,
