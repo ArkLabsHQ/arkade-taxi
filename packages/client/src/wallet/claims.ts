@@ -13,6 +13,7 @@ import {
     type TaxiClient,
 } from "../index";
 import { hex } from "@scure/base";
+import type { HeldWire } from "@arkade-taxi/protocol";
 import { FIRST_RETRY_MS, MAX_RECEIVER_BATCH, MAX_RETRY_MS, feedClosed } from "../client";
 import { taxiClient, boundedFetch, type ArkadeContext } from "./context";
 import type { RememberedTaxi, TaxiActivity } from "./activity";
@@ -210,6 +211,10 @@ export interface ClaimWatch {
     /** Called with the `offerKey` of an offer its own Taxi has withdrawn. */
     onGone: (key: string) => void;
     onError?: (error: unknown, message?: string) => void;
+    /** This wallet's x-only identity key in lowercase hex: also watch what each Taxi holds for it as a sender. */
+    senderKey?: string;
+    /** Everything `url` holds for this wallet now, in full each time. */
+    onHeld?: (url: string, held: HeldWire[]) => void;
 }
 
 /** A Taxi refuses a whole claim stream over one address that fails these checks. */
@@ -254,7 +259,25 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
     // Keyed like `verified`, to the claim's address: a snapshot sweeps only its own stream's.
     const verifying = new Map<string, string>();
     const withdrawnDuringVerification = new Set<string>();
+    const heldByUrl = new Map<string, Set<Map<string, HeldWire>>>();
+    const senderKeys = watch.senderKey ? [watch.senderKey] : [];
     let stopped = false;
+
+    const mine = (entry: HeldWire) =>
+        entry.owner === "sender"
+            ? entry.ownerKey === watch.senderKey
+            : addresses.has(entry.receiverAddress ?? "");
+    // The sender rides every stream, so its rows arrive more than once: keep the latest.
+    const emitHeld = (url: string) => {
+        const merged = new Map<string, HeldWire>();
+        for (const stream of heldByUrl.get(url) ?? [])
+            for (const entry of stream.values()) {
+                const known = merged.get(entry.transferId);
+                if (!known || known.updatedAt < entry.updatedAt)
+                    merged.set(entry.transferId, entry);
+            }
+        watch.onHeld?.(url, [...merged.values()]);
+    };
 
     const consider = async (
         url: string,
@@ -310,6 +333,15 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
     ): (() => void) => {
         const client = watch.clientFor(url);
         const own = new Set(receiverAddresses);
+        const held = new Map<string, HeldWire>();
+        const streams = heldByUrl.get(url) ?? new Set();
+        heldByUrl.set(url, streams.add(held));
+        const onHeld = (entries: readonly HeldWire[] | undefined, snapshot: boolean) => {
+            if (stopped || (!snapshot && !entries?.length)) return;
+            if (snapshot) held.clear();
+            for (const entry of entries ?? []) if (mine(entry)) held.set(entry.transferId, entry);
+            emitHeld(url);
+        };
         const onClaims = ({ claims }: { claims: ReceiverClaim[] }) => {
             if (stopped) return;
             for (const claim of claims) consider(url, taxis, client, claim).catch(reportError);
@@ -322,6 +354,7 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
             try {
                 unsubscribe = client.subscribeClaims({
                     receiverAddresses,
+                    ...(senderKeys.length ? { senderKeys } : {}),
                     onSnapshot: (snapshot) => {
                         if (stopped) return;
                         outage = false;
@@ -342,8 +375,12 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
                             )
                                 watch.onGone(key);
                         onClaims(snapshot);
+                        onHeld(snapshot.held, true);
                     },
-                    onChanged: onClaims,
+                    onChanged: (event) => {
+                        onClaims(event);
+                        onHeld(event.held, false);
+                    },
                     onError: (error) => {
                         const transport = error.code === ClientErrorCode.Network;
                         if (!(transport && outage)) reportError(error, `Taxi ${url} claim feed`);
@@ -371,10 +408,11 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
     const byUrl = new Map<string, RememberedTaxi[]>();
     for (const taxi of watch.taxis) byUrl.set(taxi.url, [...(byUrl.get(taxi.url) ?? []), taxi]);
     const batched = [...addresses];
+    const perStream = MAX_RECEIVER_BATCH - senderKeys.length;
     const stops: (() => void)[] = [];
     for (const [url, taxis] of byUrl)
-        for (let i = 0; i < batched.length; i += MAX_RECEIVER_BATCH)
-            stops.push(follow(url, taxis, batched.slice(i, i + MAX_RECEIVER_BATCH)));
+        for (let i = 0; i < batched.length; i += perStream)
+            stops.push(follow(url, taxis, batched.slice(i, i + perStream)));
 
     return () => {
         stopped = true;
@@ -508,6 +546,8 @@ export const createClaimWatch = (args: {
     onOffer: ClaimWatch["onOffer"];
     onGone: ClaimWatch["onGone"];
     onError?: ClaimWatch["onError"];
+    senderKey?: ClaimWatch["senderKey"];
+    onHeld?: ClaimWatch["onHeld"];
 }): ClaimWatch => {
     const {
         context: ctx,

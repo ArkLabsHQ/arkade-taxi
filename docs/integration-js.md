@@ -250,7 +250,7 @@ are in-memory and do not replace the wallet's durable operation store.
 
 If Bob stays offline, Taxi's persisted worker takes the reclaim leaf once the wall-clock locktime
 matures, which outlives the funding coins. `recovering` means an intent exists; `recovered` needs
-observation and opens a custody row. Alice can also verify her retained quote and lockup with
+observation and opens a custody row, which its owner [collects](held-js.md). Alice can also verify her retained quote and lockup with
 `verifyTransfer` and use `refund(transfer, aliceIdentity)`. There are no Taxi claim/refund HTTP
 endpoints; covenant spends go directly through the public SDK providers.
 

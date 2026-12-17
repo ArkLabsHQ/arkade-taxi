@@ -27,6 +27,8 @@ export const ClientErrorCode = {
     InvalidReceiverBatch: "INVALID_RECEIVER_BATCH",
     InvalidTransferBatch: "INVALID_TRANSFER_BATCH",
     EventSourceUnavailable: "EVENT_SOURCE_UNAVAILABLE",
+    /** The owner's own check of a custody release failed before signing. */
+    CollectRefused: "COLLECT_REFUSED",
 } as const;
 
 export const VerificationErrorCode = {

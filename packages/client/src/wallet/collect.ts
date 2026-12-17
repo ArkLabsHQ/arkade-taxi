@@ -1,0 +1,111 @@
+import { ArkAddress, type ExtendedVirtualCoin, type Identity } from "@arkade-os/sdk";
+import { hex } from "@scure/base";
+import type { HeldWire } from "@arkade-taxi/protocol";
+import type { TaxiClient } from "../client";
+import { ClientErrorCode, TaxiError } from "../errors";
+import { fundingInputsFromVtxos } from "../funding";
+import {
+    deriveJointInputs,
+    deriveJointOutputs,
+    sealCustodyGraph,
+    signCustodyGraph,
+} from "../joint/index";
+import { assetId as sdkAssetId } from "../lockup";
+
+const refuse = (detail: string): never => {
+    throw new TaxiError(ClientErrorCode.CollectRefused, `taxi: not collecting: ${detail}`);
+};
+
+/** Free to its owner: no sats fare, and any asset fare is zero. */
+export const isFreeHeld = (held: HeldWire): boolean =>
+    held.fareSats === "0" && (held.asset?.fareUnits ?? "0") === "0";
+
+/**
+ * The smallest coin that can carry `held` out: at the receiver's address for a
+ * receiver row, on a leaf naming `senderKey` for a sender row. Executor-tweaked
+ * coins are left out because the release carries no operator key tweaks.
+ */
+export const heldCoin = <C extends ExtendedVirtualCoin>(
+    held: HeldWire,
+    coins: readonly C[],
+    senderKey: string,
+): C | undefined => {
+    const script =
+        held.owner === "receiver" && held.receiverAddress
+            ? hex.encode(ArkAddress.decode(held.receiverAddress).pkScript)
+            : undefined;
+    return coins
+        .filter((coin) => {
+            if (BigInt(coin.value) < BigInt(held.neededSats)) return false;
+            let input;
+            try {
+                [input] = fundingInputsFromVtxos([coin]);
+            } catch {
+                return false;
+            }
+            if (input!.operatorKeyTweaks?.length) return false;
+            return script
+                ? coin.script === script
+                : held.owner === "sender" &&
+                      held.ownerKey === senderKey &&
+                      hex.encode(input!.spendLeaf).includes(`20${senderKey}`);
+        })
+        .reduce<C | undefined>(
+            (smallest, coin) => (smallest && smallest.value <= coin.value ? smallest : coin),
+            undefined,
+        );
+};
+
+/**
+ * Pays out funds a Taxi holds for this wallet in one transaction that also
+ * spends `coin`; returns its txid. The owner signs only after checking that
+ * the payout returns the coin's own sats and units, plus what `held` says is
+ * owed net of its fare, to the coin's own script.
+ */
+export async function collectHeld(args: {
+    client: Pick<TaxiClient, "prepareCollect" | "completeCollect">;
+    held: HeldWire;
+    coin: ExtendedVirtualCoin;
+    identity: Identity;
+}): Promise<string> {
+    const { client, held, coin, identity } = args;
+    if (!held.collectable) refuse(`transfer ${held.transferId} is not collectable`);
+    const [input] = fundingInputsFromVtxos([coin]);
+    const graph = await client.prepareCollect(held.transferId, input!);
+    const sealed = sealCustodyGraph(graph);
+    if (graph.transferId !== held.transferId || sealed.graphId !== graph.graphId)
+        refuse("the graph is not the release it names");
+    const inputs = deriveJointInputs(sealed);
+    const last = inputs.length - 1;
+    if (inputs.findIndex(({ txid, vout }) => txid === coin.txid && vout === coin.vout) !== last)
+        refuse("the coin is not the last input");
+    const payout = deriveJointOutputs(sealed).find(({ vout }) => vout === 1);
+    if (!payout || hex.encode(payout.script) !== coin.script)
+        refuse("vout 1 does not pay the coin's own script");
+    const sats = BigInt(coin.value) + BigInt(held.owedSats) - BigInt(held.fareSats);
+    if (payout!.sats < sats || payout!.sats.toString() !== graph.payoutSats)
+        refuse(`vout 1 pays ${payout!.sats} sats, owed ${sats}`);
+    const units = new Map<string, bigint>();
+    const owe = (id: string, amount: bigint) => units.set(id, (units.get(id) ?? 0n) + amount);
+    for (const { assetId, amount } of coin.assets ?? []) owe(assetId, BigInt(amount));
+    if (held.asset)
+        owe(
+            sdkAssetId({
+                txid: hex.decode(held.asset.assetId.txid),
+                groupIndex: held.asset.assetId.groupIndex,
+            }),
+            BigInt(held.asset.owedUnits) - BigInt(held.asset.fareUnits),
+        );
+    for (const [id, owed] of units) {
+        const paid = payout!.assets
+            .filter(({ assetId }) => assetId === id)
+            .reduce((sum, { units }) => sum + units, 0n);
+        if (paid < owed) refuse(`vout 1 carries ${paid} of ${owed} units of ${id}`);
+    }
+    const signed = await signCustodyGraph({
+        owner: "owner",
+        expected: sealed,
+        bindings: [{ inputIndex: last, identity }],
+    });
+    return (await client.completeCollect(held.transferId, graph.graphId, signed)).txid;
+}
