@@ -74,7 +74,7 @@ type AlicePolicy = Pick<
     onError: (error: unknown) => void;
 };
 
-export async function sendUsdt(wallet: IWallet, policy: AlicePolicy) {
+export async function sendUsdt(wallet: IWallet, { onStatus, onError, ...policy }: AlicePolicy) {
     const taxi = new TaxiClient({ baseUrl: policy.taxiUrl });
     const id = asset.AssetId.fromString(policy.usdtId);
     const assetId = { txid: Uint8Array.from(id.txid).reverse(), groupIndex: id.groupIndex };
@@ -102,9 +102,9 @@ export async function sendUsdt(wallet: IWallet, policy: AlicePolicy) {
     const lockup = await taxi.prepareAndSubmitLockup(verified, wallet.identity);
     const unsubscribe = taxi.subscribeTransfers({
         transferIds: [verified.quote.transferId],
-        onSnapshot: ({ transfers }) => transfers.forEach(policy.onStatus),
-        onChanged: ({ transfers }) => transfers.forEach(policy.onStatus),
-        onError: policy.onError,
+        onSnapshot: ({ transfers }) => transfers.forEach(onStatus),
+        onChanged: ({ transfers }) => transfers.forEach(onStatus),
+        onError,
     });
     return { verified, lockup, unsubscribe };
 }
@@ -114,7 +114,7 @@ export async function sendUsdt(wallet: IWallet, policy: AlicePolicy) {
 evidence, not an amount she can choose independently. Taxi advances one whole dust unit and the
 payment rides beside it. Sender change is `input total − paymentSats`; asset change needs at least
 the minimum hosting sats. The complete graph is verified before signing and submission in one call.
-Alice's application must reserve its selected inputs until `subscribeTransfers` reports the outcome.
+Alice's application must reserve its selected inputs until the outcome is known.
 
 ## Bob: subscribe, verify, claim
 
