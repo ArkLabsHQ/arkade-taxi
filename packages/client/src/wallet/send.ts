@@ -296,7 +296,7 @@ interface StatusFeed {
     take(): TransferStatusResponse | undefined;
     /** From the stream's first status for this transfer until its next error. */
     live(): boolean;
-    /** Resolves on the next streamed status, or after `ms`. */
+    /** Resolves on the next streamed status, or after `ms`. One waiter at a time. */
     wait(ms: number): Promise<void>;
     close(): void;
 }
