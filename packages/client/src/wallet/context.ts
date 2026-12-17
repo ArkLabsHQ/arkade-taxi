@@ -9,7 +9,7 @@ import { TaxiClient, taxiAssetId } from "../index";
 import { hex } from "@scure/base";
 import type { Bip21Taxi } from "./requests";
 import type { DirectTaxiMode } from "./send";
-import { priceFare, wireUnits } from "./wire";
+import { allowsMode, fareBasis, priceFare, wireUnits } from "./wire";
 export { taxiAssetId } from "../index";
 
 export type TaxiInfo = Awaited<ReturnType<TaxiClient["info"]>>;
@@ -291,6 +291,47 @@ export const vetBitcoinTaxi = (
         "sponsored",
     ];
     return { ok: true, info, topup, fare: chosen.fare, fareUnits: chosen.units, fares, modes };
+};
+
+export interface AssetTaxiOffer {
+    mode: DirectTaxiMode;
+    fareId: string;
+    units: bigint;
+}
+
+export type AssetTaxiOffers =
+    { ok: true; info: TaxiInfo; offers: AssetTaxiOffer[] } | { ok: false; reason: ProbeRefusal };
+
+const DIRECT_TAXI_MODES: readonly DirectTaxiMode[] = ["recycle", "purchase", "sponsored"];
+
+/** Each mode and fare this Taxi takes to carry `amount` of the asset, priced as a send prices it. */
+export const vetAssetTaxi = (
+    info: TaxiInfo,
+    ctx: BitcoinTaxiContext,
+    ask: { receiverAddress: string; assetId: string; amount: bigint },
+): AssetTaxiOffers => {
+    const refuse = (reason: ProbeRefusal): AssetTaxiOffers => ({ ok: false, reason });
+    if (info.serverKey !== hex.encode(ctx.serverKey)) return refuse("server-key-mismatch");
+    if (hrpOf(ask.receiverAddress) !== ctx.hrp) return refuse("network-mismatch");
+    if (wireUnits(info.dust) !== ctx.dust || wireUnits(info.vtxoMinAmount) !== ctx.vtxoMinAmount)
+        return refuse("carrier-limits-mismatch");
+    if (info.paused) return refuse("paused");
+    const rule = ruleFor(info, ask.assetId);
+    if (rule?.enabled !== true) return refuse("asset-not-served");
+    const cap = capOf(info, rule);
+    if (cap === undefined || cap < ctx.dust) return refuse("loan-cap-below-dust");
+    const fares = Array.isArray(rule.fares) ? rule.fares : [];
+    const offers = DIRECT_TAXI_MODES.filter((mode) => allowsMode(rule.claim, mode)).flatMap(
+        (mode) => {
+            const { currency, base } = fareBasis(mode, ctx.dust, ask.amount);
+            return fares.flatMap((fare) => {
+                const units =
+                    fare?.currency === currency ? priceFare(fare.pricing, base) : undefined;
+                return units === undefined ? [] : [{ mode, fareId: fare.id, units }];
+            });
+        },
+    );
+    return { ok: true, info, offers };
 };
 
 export const probeBitcoinTaxi = async (

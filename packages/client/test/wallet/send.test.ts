@@ -20,6 +20,7 @@ import {
     createTaxiSender,
     PendingDirectTaxi,
     probeBitcoinTaxi,
+    UnreadableTaxiPayment,
     type ArkadeContext,
     type TaxiSenderDependencies,
 } from "../../src/wallet/index";
@@ -464,5 +465,26 @@ describe("sender round trips", () => {
         paused = false;
         await expect(drive(send("recycle"))).resolves.toMatch(/^[0-9a-f]{64}$/);
         expect(taxi.count()["GET /v1/info"]).toBe(2);
+    });
+});
+
+describe("the payment journal", () => {
+    it("names the storage key of a journal it cannot read", async () => {
+        const key = `directTaxiPending:regtest:${hex.encode(await senderIdentity.xOnlyPublicKey())}`;
+        const service = sender({
+            storage: {
+                getItem: (k) => (k === key ? "{" : null),
+                setItem: () => {},
+                removeItem: () => {},
+            },
+        });
+        const error = await service
+            .getPendingDirectTaxi(wallet, "regtest")
+            .catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(UnreadableTaxiPayment);
+        expect(error).toMatchObject({
+            key,
+            message: "Stored Taxi payment is invalid; new payments are blocked",
+        });
     });
 });

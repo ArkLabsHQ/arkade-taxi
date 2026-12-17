@@ -39,7 +39,7 @@ import {
     type TaxiInfo,
 } from "./context";
 import type { TaxiActivity } from "./activity";
-import { isCanonicalTxid, isHttpUrl, priceFare } from "./wire";
+import { allowsMode, fareBasis, isCanonicalTxid, isHttpUrl, priceFare } from "./wire";
 
 export type DirectTaxiMode = "recycle" | "purchase" | "sponsored";
 
@@ -87,6 +87,17 @@ export class TaxiUnavailableError extends Error {
     constructor(readonly reason: ProbeRefusal | "no-receiver-fare" | "unverifiable") {
         super(`Taxi unavailable: ${reason}`);
         this.name = "TaxiUnavailableError";
+    }
+}
+
+/** A journaled payment that cannot be read, so it may still be in flight; `key` holds it in storage. */
+export class UnreadableTaxiPayment extends Error {
+    constructor(
+        readonly key: string,
+        cause: unknown,
+    ) {
+        super("Stored Taxi payment is invalid; new payments are blocked", { cause });
+        this.name = "UnreadableTaxiPayment";
     }
 }
 
@@ -303,9 +314,9 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
         `directTaxiPending:${network}:${senderKey}`;
 
     const readPending = (network: string, senderKey: string): PendingTaxiRecord | undefined => {
-        const raw = deps.storage.getItem(pendingKey(network, senderKey));
+        const key = pendingKey(network, senderKey);
+        const raw = deps.storage.getItem(key);
         if (!raw) return;
-        const invalid = "Stored Taxi payment is invalid; new payments are blocked";
         try {
             const record = JSON.parse(raw) as PendingTaxiRecord;
             if (
@@ -325,10 +336,10 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 typeof record.assetAmount !== "string" ||
                 !/^[1-9][0-9]*$/.test(record.assetAmount)
             )
-                throw new Error(invalid);
+                throw new Error("The stored record has the wrong shape");
             return record;
         } catch (cause) {
-            throw new Error(invalid, { cause });
+            throw new UnreadableTaxiPayment(key, cause);
         }
     };
 
@@ -604,15 +615,14 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
     ): Promise<QuotePlan> => {
         const rule = ruleFor(info, assetId);
         if (!rule?.enabled) throw new Error("Taxi does not carry this asset");
-        if (mode !== "sponsored" && rule.claim !== "either" && rule.claim !== mode)
-            throw new Error(`Taxi does not support ${mode} claims`);
-        const currency = mode === "recycle" ? "sats" : "sameAsset";
+        if (!allowsMode(rule.claim, mode)) throw new Error(`Taxi does not support ${mode} claims`);
+        const { currency, base } = fareBasis(mode, ctx.dust, amount);
         const offered = rule.fares.filter((fare) => fare.currency === currency);
         const fare = taxi.fareId
             ? offered.find((candidate) => candidate.id === taxi.fareId)
             : offered[0];
         if (!fare) throw new Error(`Taxi offers no ${mode === "recycle" ? "sats" : "asset"} fare`);
-        const fareUnits = priceFare(fare.pricing, currency === "sats" ? ctx.dust : amount);
+        const fareUnits = priceFare(fare.pricing, base);
         if (fareUnits === undefined) throw new Error("Taxi fare has an invalid rate");
         const available = await deps.unreservedCoins(wallet);
         const requiredUnits = amount + (currency === "sameAsset" ? fareUnits : 0n);
