@@ -1,5 +1,4 @@
 import { Hono, type Context, type Env } from "hono";
-import { streamSSE } from "hono/streaming";
 import { TERMINAL_STATES } from "@arkade-taxi/core";
 import {
     bytesToHex,
@@ -10,7 +9,14 @@ import {
 } from "@arkade-taxi/protocol";
 import { ErrorCode, sanitizeOperationalError, ServiceError, toErrorResponse } from "./errors";
 import { assetRuleToWire } from "./rulesWire";
-import { createQuote, getTransfer, submitLockup, type QuoteDeps } from "./quotes";
+import {
+    createQuote,
+    getTransfer,
+    parseTransferIds,
+    submitLockup,
+    toTransferStatus,
+    type QuoteDeps,
+} from "./quotes";
 import { createReceiveQuote, getReceiveQuote, type ReceiveQuoteDeps } from "./receiveQuotes";
 import { createSponsoredQuote, type SponsoredLockupBuilder } from "./sponsoredQuotes";
 import { getFill, submitFill, type FillDeps } from "./fills";
@@ -21,7 +27,8 @@ import type { LockupReconciler } from "./reconciler";
 import type { WatcherBlocker } from "./watcher";
 import type { FillReconciler } from "./fillReconciler";
 import { ACTIVE_CLAIM_STATES, listReceiverClaims, parseReceiverAddresses } from "./claims";
-import { ReceiverClaimFeed, type ClaimFeedLogger } from "./claimFeed";
+import { ReceiverClaimFeed, TransferFeed, type ClaimFeedLogger } from "./claimFeed";
+import { eventStream } from "./sse";
 import type { ProceedsStatus } from "./proceeds";
 import { DOCS_HTML, openApiDocument } from "./openapi";
 
@@ -37,6 +44,7 @@ export interface RouteDeps extends QuoteDeps {
     fill: FillDeps;
     providerLimits?: () => Promise<{ vtxoMaxAmount: bigint }>;
     claimFeed?: Pick<ReceiverClaimFeed, "subscribe">;
+    transferFeed?: Pick<TransferFeed, "subscribe">;
     claimFeedLogger?: ClaimFeedLogger;
     sweeper: Pick<Sweeper, "status">;
     reconciler: Pick<LockupReconciler, "status">;
@@ -426,6 +434,7 @@ const assertFinancialMutationReady = (deps: RouteDeps): void => {
 export function createRoutes(deps: RouteDeps): Hono {
     const app = new Hono();
     const claimFeed = deps.claimFeed ?? new ReceiverClaimFeed(deps);
+    const transferFeed = deps.transferFeed ?? new TransferFeed(deps);
 
     const handle = async (c: Context, fn: () => unknown | Promise<unknown>) => {
         try {
@@ -475,6 +484,27 @@ export function createRoutes(deps: RouteDeps): Hono {
     };
 
     app.post("/v1/transfers/:id/lockup", lockup);
+
+    // Registered before /v1/transfers/:id, which would otherwise take "events" as an id.
+    app.get("/v1/transfers/events", (c) => {
+        try {
+            const ids = parseTransferIds(new URL(c.req.url).searchParams.getAll("transfer"));
+            const snapshot = deps.advances.byIds(ids).map(toTransferStatus);
+            return eventStream(
+                c,
+                { event: "transfers-snapshot", data: { transfers: snapshot } },
+                (send, stop) =>
+                    transferFeed.subscribe(
+                        ids,
+                        { onChanged: (event) => send("transfers-changed", event), onError: stop },
+                        snapshot,
+                    ),
+            );
+        } catch (error) {
+            const err = ServiceError.from(error);
+            return c.json(toErrorResponse(err), err.status);
+        }
+    });
 
     app.get("/v1/transfers/:id", (c) => handle(c, () => getTransfer(deps, c.req.param("id"))));
 
@@ -544,77 +574,16 @@ export function createRoutes(deps: RouteDeps): Hono {
             const snapshot = baseline.filter((claim) =>
                 ACTIVE_CLAIM_STATES.some((state) => state === claim.state),
             );
-            const response = streamSSE(c, async (stream) => {
-                let unsubscribe: (() => void) | undefined;
-                let heartbeat: ReturnType<typeof setInterval> | undefined;
-                let resolveEnded!: () => void;
-                const ended = new Promise<void>((resolve) => {
-                    resolveEnded = resolve;
-                });
-                const stop = () => stream.abort();
-                const cleanup = () => {
-                    clearInterval(heartbeat);
-                    unsubscribe?.();
-                    c.req.raw.signal.removeEventListener("abort", stop);
-                    resolveEnded();
-                };
-                stream.onAbort(cleanup);
-                c.req.raw.signal.addEventListener("abort", stop, { once: true });
-                if (c.req.raw.signal.aborted) {
-                    stop();
-                    return;
-                }
-                let writing = Promise.resolve();
-                const write = (frame: string): Promise<void> => {
-                    const next = writing.then(async () => {
-                        if (stream.aborted) return;
-                        // Hono write/writeSSE swallow transport errors; pipe propagates them.
-                        await stream.pipe(
-                            new ReadableStream({
-                                start(controller) {
-                                    controller.enqueue(new TextEncoder().encode(frame));
-                                    controller.close();
-                                },
-                            }),
-                        );
-                    });
-                    writing = next.catch(stop);
-                    return next;
-                };
-                try {
-                    const initial = write(
-                        `event: claims-snapshot\ndata: ${JSON.stringify({ claims: snapshot })}\n\n`,
-                    );
-                    unsubscribe = claimFeed.subscribe(
+            return eventStream(
+                c,
+                { event: "claims-snapshot", data: { claims: snapshot } },
+                (send, stop) =>
+                    claimFeed.subscribe(
                         receivers.receiverKeys,
-                        {
-                            onChanged: (event) =>
-                                write(`event: claims-changed\ndata: ${JSON.stringify(event)}\n\n`),
-                            onError: stop,
-                        },
+                        { onChanged: (event) => send("claims-changed", event), onError: stop },
                         baseline,
-                    );
-                    await initial;
-                    if (stream.aborted) return;
-                    let heartbeatPending = false;
-                    heartbeat = setInterval(() => {
-                        if (heartbeatPending) return;
-                        heartbeatPending = true;
-                        void write(": heartbeat\n\n")
-                            .catch(stop)
-                            .finally(() => {
-                                heartbeatPending = false;
-                            });
-                    }, 15_000);
-                    await ended;
-                } catch {
-                    stop();
-                } finally {
-                    cleanup();
-                }
-            });
-            response.headers.set("Connection", "close");
-            return response;
+                    ),
+            );
         } catch (error) {
             const err = ServiceError.from(error);
             return c.json(toErrorResponse(err), err.status);

@@ -385,6 +385,14 @@ export interface TransferStatusResponse {
     updatedAt: number;
 }
 
+export interface TransfersSnapshotEvent {
+    transfers: TransferStatusResponse[];
+}
+
+export interface TransfersChangedEvent {
+    transfers: TransferStatusResponse[];
+}
+
 export interface ErrorResponse {
     error: string;
     /** Stable machine-readable code; `error` is prose and may change. */

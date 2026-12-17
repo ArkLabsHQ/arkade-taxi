@@ -509,7 +509,7 @@ describe("receiver claim routes", () => {
         }
     });
 
-    it("writes heartbeat comments at 15 seconds and cleans up on reader cancellation", async () => {
+    it("writes heartbeat events at 15 seconds and cleans up on reader cancellation", async () => {
         const response = await app().request(claimsUrl("/v1/claims/events"));
         const reader = response.body!.getReader();
         try {
@@ -517,7 +517,9 @@ describe("receiver claim routes", () => {
             await reader.read();
             const heartbeat = reader.read();
             await vi.advanceTimersByTimeAsync(15_000);
-            expect(new TextDecoder().decode((await heartbeat).value)).toBe(": heartbeat\n\n");
+            expect(new TextDecoder().decode((await heartbeat).value)).toBe(
+                "event: heartbeat\ndata: {}\n\n",
+            );
         } finally {
             await reader.cancel();
         }
@@ -613,6 +615,157 @@ describe("receiver claim routes", () => {
         } finally {
             controller.abort();
             await reader.cancel();
+        }
+    });
+});
+
+const transfersUrl = (ids: string[]) =>
+    `/v1/transfers/events?${new URLSearchParams(ids.map((id) => ["transfer", id]))}`;
+
+describe("transfer status stream", () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => {
+        const timers = vi.getTimerCount();
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+        expect(timers).toBe(0);
+    });
+
+    const open = async (ids: string[], router = app()) => {
+        const controller = new AbortController();
+        const response = await router.request(transfersUrl(ids), { signal: controller.signal });
+        const reader = response.body!.getReader();
+        return {
+            response,
+            read: async () => new TextDecoder().decode((await reader.read()).value),
+            end: () => reader.read(),
+            close: async () => {
+                controller.abort();
+                await reader.cancel();
+            },
+        };
+    };
+    const statusOf = async (id: string) => (await app().request(`/v1/transfers/${id}`)).json();
+    const frame = (event: string, data: unknown) =>
+        `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+
+    it("is routed ahead of /v1/transfers/:id and snapshots only known transfers", async () => {
+        advances.insert(advance({ id: "adv-1", state: "locking" }));
+        const stream = await open(["adv-1", "unknown", "adv-1"]);
+        try {
+            expect(stream.response.status).toBe(200);
+            expect(stream.response.headers.get("content-type")).toBe("text/event-stream");
+            expect(await stream.read()).toBe(
+                frame("transfers-snapshot", { transfers: [await statusOf("adv-1")] }),
+            );
+        } finally {
+            await stream.close();
+        }
+    });
+
+    it.each([
+        ["no transfers", []],
+        ["an empty id", [""]],
+        ["an id outside the transfer id alphabet", ["adv/1"]],
+        ["an id over 128 characters", ["a".repeat(129)]],
+        ["more than 64 distinct ids", Array.from({ length: 65 }, (_, i) => `adv-${i}`)],
+    ])("rejects %s with a stable JSON error before streaming", async (_name, ids) => {
+        const response = await app().request(transfersUrl(ids));
+        expect(response.status).toBe(400);
+        expect(response.headers.get("content-type")).toContain("application/json");
+        expect(await response.json()).toMatchObject({ code: "invalid_transfer_batch" });
+    });
+
+    it("emits one transfers-changed per status change and nothing for a quiet tick", async () => {
+        advances.insert(advance({ id: "adv-1", state: "locking" }));
+        advances.insert(advance({ id: "adv-2", state: "locking" }));
+        const stream = await open(["adv-1", "adv-2"]);
+        try {
+            await stream.read();
+            const frames: string[] = [];
+            const next = stream.read().then((text) => frames.push(text));
+            await vi.advanceTimersByTimeAsync(250);
+            expect(frames).toEqual([]);
+            advances.unsafeOverwrite({
+                ...advances.get("adv-1")!,
+                state: "locked",
+                outpoint: { txid: "cd".repeat(32), vout: 0 },
+            });
+            await vi.advanceTimersByTimeAsync(250);
+            await next;
+            expect(frames).toEqual([
+                frame("transfers-changed", { transfers: [await statusOf("adv-1")] }),
+            ]);
+            advances.unsafeOverwrite({
+                ...advances.get("adv-1")!,
+                state: "purchased",
+                spentTxid: "ef".repeat(32),
+            });
+            const changed = stream.read();
+            await vi.advanceTimersByTimeAsync(250);
+            expect(await changed).toBe(
+                frame("transfers-changed", { transfers: [await statusOf("adv-1")] }),
+            );
+        } finally {
+            await stream.close();
+        }
+    });
+
+    it("streams the same redacted status the transfer route returns", async () => {
+        advances.insert(
+            advance({
+                state: "locking",
+                failureCode: "lockup_submission_ambiguous",
+                failureDetail: "client_secret=never-reveal",
+            }),
+        );
+        const stream = await open(["adv-1"]);
+        try {
+            const snapshot = await stream.read();
+            expect(snapshot).not.toContain("never-reveal");
+            expect(snapshot).toBe(
+                frame("transfers-snapshot", { transfers: [await statusOf("adv-1")] }),
+            );
+        } finally {
+            await stream.close();
+        }
+    });
+
+    it("writes a named heartbeat every 15 seconds", async () => {
+        const stream = await open(["adv-1"]);
+        try {
+            await stream.read();
+            const heartbeat = stream.read();
+            await vi.advanceTimersByTimeAsync(15_000);
+            expect(await heartbeat).toBe(frame("heartbeat", {}));
+        } finally {
+            await stream.close();
+        }
+    });
+
+    it("ends open transfer streams on service shutdown", async () => {
+        const db = openDatabase(":memory:");
+        const shutdown = new AbortController();
+        const stream = await open(
+            ["adv-1"],
+            createApp({
+                ...deps(),
+                advances: new AdvanceRepository(db),
+                policy: new PolicyRepository(db),
+                sweeperIntervalMs: 1000,
+                sweeperRunning: () => true,
+                rescan: async () => {},
+                shutdownSignal: shutdown.signal,
+            }),
+        );
+        try {
+            expect(await stream.read()).toBe(frame("transfers-snapshot", { transfers: [] }));
+            shutdown.abort();
+            expect(await stream.end()).toEqual({ done: true, value: undefined });
+        } finally {
+            shutdown.abort();
+            await stream.close();
+            db.close();
         }
     });
 });
@@ -2420,6 +2573,13 @@ describe("API documentation", () => {
             "GET /v1/claims/events 200 claims-snapshot": decodeClaimsSnapshot,
             "GET /v1/claims/events 200 claims-changed": decodeClaimsChanged,
         };
+        const eventSchemas: Record<string, Schema> = {
+            "claims-snapshot": { $ref: "#/components/schemas/ClaimsSnapshot" },
+            "claims-changed": { $ref: "#/components/schemas/ClaimsSnapshot" },
+            "transfers-snapshot": { $ref: "#/components/schemas/TransfersSnapshot" },
+            "transfers-changed": { $ref: "#/components/schemas/TransfersSnapshot" },
+            heartbeat: { type: "object", additionalProperties: false },
+        };
         const decoded: string[] = [];
         for (const [path, item] of Object.entries(openApiDocument.paths))
             for (const [method, operation] of Object.entries(item))
@@ -2431,11 +2591,17 @@ describe("API documentation", () => {
                         const bodies: [string, unknown, Schema][] =
                             type === "text/event-stream"
                                 ? [...String(example).matchAll(/^event: (\S+)\ndata: (.+)$/gm)].map(
-                                      ([, event, data]) => [
-                                          `${key} ${event}`,
-                                          JSON.parse(data!),
-                                          { $ref: "#/components/schemas/ClaimsSnapshot" },
-                                      ],
+                                      ([, event, data]) => {
+                                          expect(
+                                              eventSchemas[event!],
+                                              `${key} ${event}`,
+                                          ).toBeDefined();
+                                          return [
+                                              `${key} ${event}`,
+                                              JSON.parse(data!),
+                                              eventSchemas[event!]!,
+                                          ];
+                                      },
                                   )
                                 : [[key, example, schema]];
                         for (const [name, body, bodySchema] of bodies) {

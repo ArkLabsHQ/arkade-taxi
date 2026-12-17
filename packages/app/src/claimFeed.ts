@@ -1,7 +1,14 @@
 import { TERMINAL_STATES, type Advance } from "@arkade-taxi/core";
-import { bytesToHex, type ClaimsChangedEvent, type ReceiverClaimWire } from "@arkade-taxi/protocol";
+import {
+    bytesToHex,
+    type ClaimsChangedEvent,
+    type ReceiverClaimWire,
+    type TransfersChangedEvent,
+    type TransferStatusResponse,
+} from "@arkade-taxi/protocol";
 import { ACTIVE_CLAIM_STATES, listReceiverClaims } from "./claims";
 import { ServiceError } from "./errors";
+import { toTransferStatus, type AdvanceStore } from "./quotes";
 
 export interface ClaimFeedLogger {
     error(
@@ -10,16 +17,33 @@ export interface ClaimFeedLogger {
     ): void;
 }
 
-export interface ClaimFeedListener {
-    onChanged(event: ClaimsChangedEvent): void | Promise<void>;
+export interface FeedListener<Event> {
+    onChanged(event: Event): void | Promise<void>;
     onError(error: Error): void;
 }
 
-interface Subscription {
-    keys: Map<string, Uint8Array>;
-    listener: ClaimFeedListener;
+export type ClaimFeedListener = FeedListener<ClaimsChangedEvent>;
+
+interface FeedItem {
+    transferId: string;
+    updatedAt: number;
+}
+
+interface FeedSource<Key, Item, Event> {
+    name: string;
+    logger?: ClaimFeedLogger;
+    entry(key: Key): [string, Key];
+    read(keys: Key[]): Advance[];
+    keyOf(row: Advance): string;
+    project(key: Key, rows: Advance[]): Item[];
+    event(items: Item[]): Event;
+}
+
+interface Subscription<Key, Item, Event> {
+    keys: Map<string, Key>;
+    listener: FeedListener<Event>;
     previous: Map<string, string>;
-    pending: Map<string, ReceiverClaimWire>;
+    pending: Map<string, Item>;
     writing: boolean;
 }
 
@@ -34,19 +58,15 @@ function canonicalJson(value: unknown): string {
         .join(",")}}`;
 }
 
-const ordered = (claims: ReceiverClaimWire[]) =>
-    claims.sort((a, b) => a.updatedAt - b.updatedAt || a.transferId.localeCompare(b.transferId));
+const ordered = <Item extends FeedItem>(items: Item[]) =>
+    items.sort((a, b) => a.updatedAt - b.updatedAt || a.transferId.localeCompare(b.transferId));
 
-export class ReceiverClaimFeed {
-    private readonly subscriptions = new Set<Subscription>();
+class SampledFeed<Key, Item extends FeedItem, Event> {
+    private readonly subscriptions = new Set<Subscription<Key, Item, Event>>();
     private timer?: ReturnType<typeof setInterval>;
     private closed = false;
 
-    constructor(
-        private readonly deps: Parameters<typeof listReceiverClaims>[0] & {
-            claimFeedLogger?: ClaimFeedLogger;
-        },
-    ) {}
+    constructor(private readonly source: FeedSource<Key, Item, Event>) {}
 
     private diagnose(stage: "sampling" | "projection", error: unknown): void {
         const code = error instanceof Error && "code" in error ? error.code : undefined;
@@ -57,20 +77,20 @@ export class ReceiverClaimFeed {
                   ? "internal_error"
                   : "unexpected_error";
         try {
-            this.deps.claimFeedLogger?.error({ stage, errorCode }, "receiver claim feed failed");
+            this.source.logger?.error({ stage, errorCode }, `${this.source.name} failed`);
         } catch {}
     }
 
     subscribe(
-        receiverKeys: readonly Uint8Array[],
-        listener: ClaimFeedListener,
-        snapshot: readonly ReceiverClaimWire[] = [],
+        keys: readonly Key[],
+        listener: FeedListener<Event>,
+        snapshot: readonly Item[] = [],
     ): () => void {
-        if (this.closed) throw new Error("claim feed is closed");
-        const subscription: Subscription = {
-            keys: new Map(receiverKeys.map((key) => [bytesToHex(key), key.slice()])),
+        if (this.closed) throw new Error(`${this.source.name} is closed`);
+        const subscription: Subscription<Key, Item, Event> = {
+            keys: new Map(keys.map((key) => this.source.entry(key))),
             listener,
-            previous: new Map(snapshot.map((claim) => [claim.transferId, canonicalJson(claim)])),
+            previous: new Map(snapshot.map((item) => [item.transferId, canonicalJson(item)])),
             pending: new Map(),
             writing: false,
         };
@@ -84,7 +104,7 @@ export class ReceiverClaimFeed {
         for (const subscription of this.subscriptions) this.fail(subscription);
     }
 
-    private remove(subscription: Subscription): void {
+    private remove(subscription: Subscription<Key, Item, Event>): void {
         this.subscriptions.delete(subscription);
         subscription.pending.clear();
         if (this.subscriptions.size === 0 && this.timer !== undefined) {
@@ -93,7 +113,7 @@ export class ReceiverClaimFeed {
         }
     }
 
-    private fail(subscription: Subscription): void {
+    private fail(subscription: Subscription<Key, Item, Event>): void {
         if (!this.subscriptions.has(subscription)) return;
         this.remove(subscription);
         try {
@@ -108,7 +128,7 @@ export class ReceiverClaimFeed {
         const keys = new Map(subscriptions.flatMap((subscription) => [...subscription.keys]));
         let rows: Advance[];
         try {
-            rows = this.deps.advances.byReceiverKeys([...keys.values()]);
+            rows = this.source.read([...keys.values()]);
         } catch (error) {
             this.diagnose("sampling", error);
             subscriptions.forEach((subscription) => this.fail(subscription));
@@ -116,25 +136,15 @@ export class ReceiverClaimFeed {
         }
         const grouped = new Map<string, Advance[]>();
         for (const row of rows) {
-            const key = bytesToHex(row.receiverKey);
+            const key = this.source.keyOf(row);
             const group = grouped.get(key) ?? [];
             group.push(row);
             grouped.set(key, group);
         }
-        const projected = new Map<string, ReceiverClaimWire[] | null>();
-        for (const [key, receiverKey] of keys) {
+        const projected = new Map<string, Item[] | null>();
+        for (const [key, raw] of keys) {
             try {
-                projected.set(
-                    key,
-                    listReceiverClaims(
-                        {
-                            config: this.deps.config,
-                            advances: { byReceiverKeys: () => grouped.get(key) ?? [] },
-                        },
-                        { addresses: [], receiverKeys: [receiverKey] },
-                        [...ACTIVE_CLAIM_STATES, ...TERMINAL_STATES],
-                    ),
-                );
+                projected.set(key, this.source.project(raw, grouped.get(key) ?? []));
             } catch (error) {
                 this.diagnose("projection", error);
                 projected.set(key, null);
@@ -148,30 +158,76 @@ export class ReceiverClaimFeed {
                 continue;
             }
             const previous = new Map<string, string>();
-            for (const claim of ordered((groups as ReceiverClaimWire[][]).flat())) {
-                const fingerprint = canonicalJson(claim);
-                previous.set(claim.transferId, fingerprint);
-                if (subscription.previous.get(claim.transferId) !== fingerprint)
-                    subscription.pending.set(claim.transferId, claim);
+            for (const item of ordered((groups as Item[][]).flat())) {
+                const fingerprint = canonicalJson(item);
+                previous.set(item.transferId, fingerprint);
+                if (subscription.previous.get(item.transferId) !== fingerprint)
+                    subscription.pending.set(item.transferId, item);
             }
             subscription.previous = previous;
             void this.flush(subscription);
         }
     }
 
-    private async flush(subscription: Subscription): Promise<void> {
+    private async flush(subscription: Subscription<Key, Item, Event>): Promise<void> {
         if (subscription.writing) return;
         subscription.writing = true;
         try {
             while (this.subscriptions.has(subscription) && subscription.pending.size > 0) {
-                const claims = ordered([...subscription.pending.values()]);
+                const items = ordered([...subscription.pending.values()]);
                 subscription.pending.clear();
-                await subscription.listener.onChanged({ claims });
+                await subscription.listener.onChanged(this.source.event(items));
             }
         } catch {
             this.fail(subscription);
         } finally {
             subscription.writing = false;
         }
+    }
+}
+
+export class ReceiverClaimFeed extends SampledFeed<
+    Uint8Array,
+    ReceiverClaimWire,
+    ClaimsChangedEvent
+> {
+    constructor(
+        deps: Parameters<typeof listReceiverClaims>[0] & { claimFeedLogger?: ClaimFeedLogger },
+    ) {
+        super({
+            name: "receiver claim feed",
+            logger: deps.claimFeedLogger,
+            entry: (key) => [bytesToHex(key), key.slice()],
+            read: (keys) => deps.advances.byReceiverKeys(keys),
+            keyOf: (row) => bytesToHex(row.receiverKey),
+            project: (receiverKey, rows) =>
+                listReceiverClaims(
+                    { config: deps.config, advances: { byReceiverKeys: () => rows } },
+                    { addresses: [], receiverKeys: [receiverKey] },
+                    [...ACTIVE_CLAIM_STATES, ...TERMINAL_STATES],
+                ),
+            event: (claims) => ({ claims }),
+        });
+    }
+}
+
+export class TransferFeed extends SampledFeed<
+    string,
+    TransferStatusResponse,
+    TransfersChangedEvent
+> {
+    constructor(deps: {
+        advances: Pick<AdvanceStore, "byIds">;
+        claimFeedLogger?: ClaimFeedLogger;
+    }) {
+        super({
+            name: "transfer feed",
+            logger: deps.claimFeedLogger,
+            entry: (id) => [id, id],
+            read: (ids) => deps.advances.byIds(ids),
+            keyOf: (row) => row.id,
+            project: (_id, rows) => rows.map(toTransferStatus),
+            event: (transfers) => ({ transfers }),
+        });
     }
 }

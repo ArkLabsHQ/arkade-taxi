@@ -577,6 +577,7 @@ const schemas: Record<string, Schema> = {
         ),
     },
     ClaimsSnapshot: object({ claims: { type: "array", items: ref("ReceiverClaim") } }),
+    TransfersSnapshot: object({ transfers: { type: "array", items: ref("TransferStatus") } }),
     RecoveryDeadline: object({
         advanceId: str,
         kind: oneOfStrings("height", "time"),
@@ -1068,11 +1069,23 @@ const examples = {
     },
 };
 
-const claimsStream = [
-    `event: claims-snapshot\ndata: ${JSON.stringify(examples.claims)}\n\n`,
-    `event: claims-changed\ndata: ${JSON.stringify(examples.claimsChanged)}\n\n`,
-    ": heartbeat\n\n",
-].join("");
+const eventStream = (...events: [string, unknown][]) =>
+    [...events, ["heartbeat", {}]]
+        .map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+        .join("");
+const claimsStream = eventStream(
+    ["claims-snapshot", examples.claims],
+    ["claims-changed", examples.claimsChanged],
+);
+const transfersStream = eventStream(
+    ["transfers-snapshot", { transfers: [examples.transferStatus] }],
+    [
+        "transfers-changed",
+        {
+            transfers: [{ ...examples.transferStatus, state: "locked", updatedAt: 1757000004 }],
+        },
+    ],
+);
 
 const json = (schema: Schema, example?: unknown): Record<string, MediaType> => ({
     "application/json": example === undefined ? { schema } : { schema, example },
@@ -1085,6 +1098,16 @@ const error = (description: string): ResponseSpec => ({ description, content: js
 const body = (name: string) => ({ required: true as const, content: json(ref(name)) });
 const byId = (description: string): Parameter[] => [
     { name: "id", in: "path", required: true, description, schema: str },
+];
+const transfers: Parameter[] = [
+    {
+        name: "transfer",
+        in: "query",
+        required: true,
+        description:
+            "`transferId` from a quote. Repeat for 1 to 64 unique ids; unknown ids are left out of the stream.",
+        schema: { type: "array", items: str, minItems: 1 },
+    },
 ];
 const receivers: Parameter[] = [
     {
@@ -1190,6 +1213,26 @@ export const openApiDocument: {
             },
         },
         "/v1/transfers/{id}/lockup": { post: lockup("Transfers") },
+        "/v1/transfers/events": {
+            get: {
+                tags: ["Transfers"],
+                summary: "Stream transfer status",
+                description:
+                    "Server-sent events. On connect one `transfers-snapshot` event carries the status of each requested transfer that exists; each `transfers-changed` event carries only the statuses that changed since, one per transfer. Both `data` payloads are `TransfersSnapshot` JSON, each status exactly as `GET /v1/transfers/{id}` returns it. A `heartbeat` event with `{}` data follows every 15 seconds.",
+                parameters: transfers,
+                responses: {
+                    200: {
+                        description: "Event stream.",
+                        content: {
+                            "text/event-stream": { schema: str, example: transfersStream },
+                        },
+                    },
+                    400: error("`invalid_transfer_batch`."),
+                    500: internal,
+                    503: unavailable,
+                },
+            },
+        },
         "/v1/transfers/{id}": { get: transferStatus("Transfers") },
         "/v1/receive-quotes": {
             post: {
@@ -1303,7 +1346,7 @@ export const openApiDocument: {
                 tags: ["Claims"],
                 summary: "Stream claim changes",
                 description:
-                    "Server-sent events. On connect one `claims-snapshot` event carries the active claims; each `claims-changed` event carries only the claims that changed since, including terminal transitions. Both `data` payloads are `ClaimsSnapshot` JSON. A `: heartbeat` comment follows every 15 seconds.",
+                    "Server-sent events. On connect one `claims-snapshot` event carries the active claims; each `claims-changed` event carries only the claims that changed since, including terminal transitions. Both `data` payloads are `ClaimsSnapshot` JSON. A `heartbeat` event with `{}` data follows every 15 seconds.",
                 parameters: receivers,
                 responses: {
                     200: {
