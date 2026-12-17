@@ -28,12 +28,14 @@ import {
     CustodyAwaitingLiquidityError,
     entitleCustodyOwner,
     planCustodyRelease,
+    type CustodyCoin,
     type CustodyOutcome,
     type CustodyPrepared,
     type CustodyReleasePlan,
     type CustodyReleaser,
 } from "../src/custody";
 import { swapAssetId } from "../src/proceeds";
+import { ServiceError } from "../src/errors";
 
 const WINDOW = 8_640_000;
 const INT64_MAX = 9_223_372_036_854_775_807n;
@@ -73,6 +75,13 @@ const coin = (txid: string, value: number) => ({
 });
 
 const TAXI_COIN = { txid: "a1".repeat(32), vout: 0 };
+const TAXI_CUSTODY_COIN = {
+    ...TAXI_COIN,
+    value: 1_330n,
+    tapTree: tree.encode(),
+    spendLeaf: tree.scripts[0]!,
+    assets: [],
+};
 const OWNER_COIN_SATS = 600n;
 const OWNER_COIN = {
     txid: "bb".repeat(32),
@@ -344,10 +353,10 @@ describe("the releaser", () => {
 
     const releaser = (
         over: Partial<{
-            select: (requiredSats: bigint) => readonly Outpoint[];
+            select: (request: { plan: CustodyReleasePlan }) => Promise<readonly CustodyCoin[]>;
             submit: (graph: JointGraph) => Promise<void>;
             observe: (release: Observed) => Promise<CustodyOutcome>;
-            recheck: (inputs: readonly Outpoint[]) => void;
+            recheck: () => Promise<void>;
             sign: (args: { signed: JointGraph }) => Promise<JointGraph>;
             graphId: () => string;
             now: () => number;
@@ -359,12 +368,12 @@ describe("the releaser", () => {
             dust: DUST,
             vtxoMinAmount: DUST,
             serverKey: serverX,
-            selectFunding: over.select ?? (() => [TAXI_COIN]),
+            selectFunding: over.select ?? (async () => [TAXI_CUSTODY_COIN]),
             build: async () => ({
                 ...(await releaseGraph(null)),
                 graphId: (over.graphId ?? nextGraphId)(),
             }),
-            recheck: over.recheck ?? (() => {}),
+            recheck: over.recheck ?? (async () => {}),
             sign: over.sign ?? (async ({ signed }) => signed),
             submit: over.submit ?? (async () => {}),
             observe: over.observe ?? (async () => "finalized"),
@@ -395,9 +404,11 @@ describe("the releaser", () => {
 
     it("prepares without touching the row or binding a coin", async () => {
         reclaim();
-        const select = vi.fn(() => [TAXI_COIN]);
+        const select = vi.fn(async () => [TAXI_CUSTODY_COIN]);
         const prepared = await prepare(releaser({ select }));
-        expect(select).toHaveBeenCalledExactlyOnceWith(1_330n);
+        expect(select).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ plan: expect.objectContaining({ fundingSats: 1_330n }) }),
+        );
         expect(prepared.inputs).toEqual([TAXI_COIN]);
         expect(custody.get("adv-1")).toMatchObject({ state: "held", releaseInputs: [] });
         expect(custody.listHeldOutpoints()).toEqual([]);
@@ -405,13 +416,25 @@ describe("the releaser", () => {
 
     it("leaves the row held when liquidity is short, and says retry", async () => {
         reclaim();
-        const select = vi.fn(() => {
-            throw new Error("operator_inventory_insufficient");
+        const select = vi.fn(async () => {
+            throw new ServiceError("operator_inventory_insufficient", 503, "short");
         });
         const release = releaser({ select });
         await expect(prepare(release)).rejects.toThrow(CustodyAwaitingLiquidityError);
         expect(custody.get("adv-1")?.state).toBe("held");
         expect(release.waiting()).toEqual([{ advanceId: "adv-1", since: HELD_AT + 10 }]);
+    });
+
+    it("reads only a short inventory as awaiting liquidity (D10)", async () => {
+        reclaim();
+        const unsafe = new ServiceError("runtime_unsafe", 503, "stale wallet");
+        const release = releaser({
+            select: async () => {
+                throw unsafe;
+            },
+        });
+        await expect(prepare(release)).rejects.toBe(unsafe);
+        expect(release.waiting()).toEqual([]);
     });
 
     it("pays a receiver who signs with the identity behind their address", async () => {
@@ -501,7 +524,7 @@ describe("the releaser", () => {
         const submit = vi.fn(async () => {});
         const release = releaser({
             submit,
-            recheck: () => {
+            recheck: async () => {
                 throw new CustodyReleaseInputConflictError();
             },
         });
@@ -522,7 +545,7 @@ describe("the releaser", () => {
                 renewalStarted = true;
                 return signed;
             },
-            recheck: () => {
+            recheck: async () => {
                 if (renewalStarted) throw new CustodyReleaseInputConflictError();
             },
         });
@@ -644,7 +667,7 @@ describe("the releaser", () => {
     it("refuses a release after a write-off, naming the actor and the time", async () => {
         reclaim();
         custody.writeOff("adv-1", "ops@example", DUE);
-        const select = vi.fn(() => [TAXI_COIN]);
+        const select = vi.fn(async () => [TAXI_CUSTODY_COIN]);
         await expect(prepare(releaser({ select, now: () => DUE + 1 }))).rejects.toMatchObject({
             code: "custody_swept",
             actor: "ops@example",

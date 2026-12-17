@@ -416,20 +416,33 @@ export interface CustodyReleaserDeps extends CustodySubmitDeps {
     dust: bigint;
     vtxoMinAmount: bigint;
     serverKey: Uint8Array;
-    /** Selects Taxi coins covering `requiredSats`, throwing when it cannot. */
-    selectFunding(requiredSats: bigint): readonly Outpoint[];
+    /** Selects Taxi coins for the plan (D8). Only `operator_inventory_insufficient` reads as
+     * awaiting liquidity (D10); any other failure is the caller's to see. */
+    selectFunding(request: {
+        row: CustodyRecord;
+        plan: CustodyReleasePlan;
+    }): Promise<readonly CustodyCoin[]>;
     /** Builds the Taxi's own trusted graph from the coins just selected. */
     build(args: {
         row: CustodyRecord;
         plan: CustodyReleasePlan;
-        inputs: readonly Outpoint[];
+        taxiCoins: readonly CustodyCoin[];
         ownerCoin: CustodyCoin;
+        signerKey: Uint8Array;
     }): Promise<JointGraph>;
-    /** Throws when a selected Taxi coin can no longer be spent (D9). Synchronous: it runs
-     * after signing with no await before the commit. */
-    recheck(inputs: readonly Outpoint[]): void;
+    /** Throws when a selected Taxi coin can no longer be spent (D9). Runs after signing;
+     * `beginRelease` fences database reservations again in its own transaction. */
+    recheck(request: {
+        row: CustodyRecord;
+        plan: CustodyReleasePlan;
+        inputs: readonly Outpoint[];
+    }): Promise<void>;
     /** Adds the Taxi's signatures and checks every input is signed by its owner. */
-    sign(args: { trusted: JointGraph; signed: JointGraph }): Promise<JointGraph>;
+    sign(args: {
+        trusted: JointGraph;
+        signed: JointGraph;
+        signerKey: Uint8Array;
+    }): Promise<JointGraph>;
     maxPrepared?: number;
     preparedTtlSeconds?: number;
 }
@@ -469,21 +482,26 @@ export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyRelease
             advanceId: string;
             trusted: JointGraph;
             signerKey: Uint8Array;
+            plan: CustodyReleasePlan;
             inputs: readonly Outpoint[];
             until: number;
         }
     >();
     const ttl = deps.preparedTtlSeconds ?? PREPARED_TTL_SECONDS;
     const cap = deps.maxPrepared ?? MAX_PREPARED;
-    const fund = (advanceId: string, requiredSats: bigint): readonly Outpoint[] => {
+    const fund = async (
+        row: CustodyRecord,
+        plan: CustodyReleasePlan,
+    ): Promise<readonly CustodyCoin[]> => {
         try {
-            const inputs = deps.selectFunding(requiredSats);
-            if (!inputs.length) throw new Error("no coins selected");
-            waitingSince.delete(advanceId);
-            return inputs;
-        } catch {
-            if (!waitingSince.has(advanceId)) waitingSince.set(advanceId, deps.now());
-            throw new CustodyAwaitingLiquidityError(advanceId, requiredSats);
+            const coins = await deps.selectFunding({ row, plan });
+            waitingSince.delete(row.advanceId);
+            return coins;
+        } catch (cause) {
+            if ((cause as { code?: unknown }).code !== "operator_inventory_insufficient")
+                throw cause;
+            if (!waitingSince.has(row.advanceId)) waitingSince.set(row.advanceId, deps.now());
+            throw new CustodyAwaitingLiquidityError(row.advanceId, plan.fundingSats);
         }
     };
     const active = (advanceId: string): CustodyRecord => {
@@ -519,12 +537,14 @@ export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyRelease
                 dust: deps.dust,
                 vtxoMinAmount: deps.vtxoMinAmount,
             });
-            const inputs = fund(advanceId, plan.fundingSats);
-            const trusted = await deps.build({ row, plan, inputs, ownerCoin });
+            const taxiCoins = await fund(row, plan);
+            const inputs = taxiCoins.map(({ txid, vout }) => ({ txid, vout }));
+            const trusted = await deps.build({ row, plan, taxiCoins, ownerCoin, signerKey });
             hold(`${advanceId}:${trusted.graphId}`, {
                 advanceId,
                 trusted,
                 signerKey,
+                plan,
                 inputs,
                 until: deps.now() + ttl,
             });
@@ -538,12 +558,12 @@ export function createCustodyReleaser(deps: CustodyReleaserDeps): CustodyRelease
                     "custody_release_stale",
                     `no live release graph ${graphId} for ${advanceId}; request a new one`,
                 );
-            active(advanceId);
-            const { trusted, signerKey, inputs } = held;
+            const row = active(advanceId);
+            const { trusted, signerKey, plan, inputs } = held;
             assertCustodyReleaseAuthorised({ signed, trusted, signerKey });
-            const full = await deps.sign({ trusted, signed });
+            const full = await deps.sign({ trusted, signed, signerKey });
             const txid = decode(full.arkTx, "signed arkTx").id;
-            deps.recheck(inputs);
+            await deps.recheck({ row, plan, inputs });
             const token = randomUUID();
             const now = deps.now();
             deps.custody.beginRelease(

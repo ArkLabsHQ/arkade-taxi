@@ -16,7 +16,8 @@ import { advanceKind, computeReceivables, renewalWindows } from "@arkade-taxi/co
 import { createSubmissionResumer, productionLockupSubmitter } from "./arkade/submit";
 import { senderExpiryFloor } from "./arkade/senderFunding";
 import { createLockupReconciler } from "./reconciler";
-import { custodySolvencyView } from "./custody";
+import { createCustodyReconciler, createCustodyReleaser, custodySolvencyView } from "./custody";
+import { custodyRuntime } from "./custodyRuntime";
 import { DelegateeClient, delegationRenewal } from "./delegatee";
 import { createFillReconciler } from "./fillReconciler";
 import { createSpendWatcher } from "./watcher";
@@ -273,8 +274,7 @@ async function runServe(): Promise<void> {
                     ),
                 });
             },
-            // Nothing can be waiting until the API pass wires a releaser.
-            waiting: () => [],
+            waiting: () => releaser.waiting(),
             alarmSeconds: 7 * 86_400,
         },
         now: seconds,
@@ -315,6 +315,43 @@ async function runServe(): Promise<void> {
         const info = await runtime.providers.arkProvider.getInfo();
         return { vtxoMaxAmount: info.vtxoMaxAmount };
     };
+    const taxiIdentity = () => {
+        const wallet = runtime.wallet;
+        if (!wallet) throw new ServiceError("runtime_unsafe", 503, "operator wallet unavailable");
+        return wallet.identity;
+    };
+    const custodyWired = custodyRuntime({
+        config,
+        safety: () => runtime.safety(),
+        nowMs: Date.now,
+        inventory,
+        reserved: () => unionReservedOutpoints(reservations, receiveQuotes),
+        identity: taxiIdentity,
+        getServerUnroll: runtime.getServerUnroll,
+        providerLimits,
+        arkProvider: runtime.providers.arkProvider,
+        indexer: runtime.providers.indexerProvider,
+    });
+    const custodyLease = {
+        now: seconds,
+        workerId: randomUUID(),
+        leaseSeconds: Math.max(30, intervalSeconds * 2),
+    };
+    const releaser = createCustodyReleaser({
+        ...custodyWired,
+        ...custodyLease,
+        custody,
+        dust: config.dust,
+        vtxoMinAmount: config.vtxoMinAmount,
+        serverKey: config.serverPubkey,
+    });
+    const custodyReconciler = createCustodyReconciler({
+        ...custodyWired,
+        ...custodyLease,
+        custody,
+        onUnresolved: (advanceId, txid, outcome) =>
+            log.warn({ advanceId, txid, outcome }, "custody release not yet settled"),
+    });
     const deps: ServerDeps = {
         advances,
         policy,
@@ -356,12 +393,7 @@ async function runServe(): Promise<void> {
             now: seconds,
             nowMs: () => Date.now(),
             randomId: () => randomUUID(),
-            taxiIdentity: () => {
-                const wallet = runtime.wallet;
-                if (!wallet)
-                    throw new ServiceError("runtime_unsafe", 503, "operator wallet unavailable");
-                return wallet.identity;
-            },
+            taxiIdentity,
             arkProvider: runtime.providers.arkProvider,
             providerLimits,
             getServerUnroll: runtime.getServerUnroll,
@@ -385,6 +417,12 @@ async function runServe(): Promise<void> {
         accepting: () => accepting,
         shutdownSignal: shutdown.signal,
         claimFeedLogger: log,
+        collect: {
+            releaser,
+            indexer: runtime.providers.indexerProvider,
+            safety: () => runtime.safety(),
+            config,
+        },
     };
     const app = createApp(deps);
 
@@ -422,6 +460,7 @@ async function runServe(): Promise<void> {
         reconcile: async () => {
             await timed("lifecycle.reconcile", () => reconciler.tick());
             await timed("lifecycle.fills", () => fillReconciler.tick());
+            await timed("lifecycle.custody", () => custodyReconciler.tick());
             return {
                 blockers: [...reconciler.status().blockers, ...fillReconciler.status().blockers],
             };
