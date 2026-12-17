@@ -92,6 +92,12 @@ export {
     type DecodedSponsoredQuote,
 } from "./decode";
 export {
+    CUSTODY_TEMPLATE,
+    prepareCustodySubmission,
+    sealCustodyGraph,
+    signCustodyGraph,
+    type CustodyOwner,
+    type CustodyOwnerKeys,
     deepFreeze,
     digestJointGraph,
     FILL_TEMPLATE,
