@@ -191,11 +191,13 @@ alone.
 
 `dropped-recovery-submit-response` drops arkd's reply to the Taxi's reclaim: the
 advance still reaches `recovered`, through one accepted submit and no finalize
-call. In `sender-collects-held-sats` nobody claims a 329-sat payment, so the
-reclaim leaves it with the Taxi: the sender reads the held entry on a claims
-stream that names only its key, collects it with the packed client's
-`collectHeld` beside a fresh coin of its own, and sees the entry `released`
-with the txid whose vout 1 pays that coin's script its value plus 329 sats. In `unfinalized-recycle-stays-locked` the receiver submits a recycle
+call. In `sender-collects-held-sats` nobody claims two 329-sat payments, so the
+reclaims leave them with the Taxi: the sender reads the held entries on a claims
+stream that names only its key, collects each with the packed client's
+`collectHeld` beside a coin of its own, and sees each entry `released` with the
+txid whose vout 1 pays that coin's script its value plus 329 sats. The second
+coin sits at the sender's Executor renewal address, so arkd co-signs the release
+only under the operator key tweak its owner input carries. In `unfinalized-recycle-stays-locked` the receiver submits a recycle
 two-step and stops before finalizing, so arkd counts the covenant spent while
 its output is absent. The transfer stays `locked` and readiness stays open until
 the receiver finalizes; then it is `recycled`.

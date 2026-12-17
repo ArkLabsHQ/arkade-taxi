@@ -77,6 +77,9 @@ importers:
       '@hono/node-server':
         specifier: ^2.1.0
         version: 2.1.1(hono@4.13.7)
+      '@noble/curves':
+        specifier: ^2.4.0
+        version: 2.4.0
       '@scure/base':
         specifier: ^2.4.0
         version: 2.4.0

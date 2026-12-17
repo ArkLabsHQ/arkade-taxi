@@ -1,7 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { expect } from "vitest";
-import { RestArkProvider, Transaction } from "@arkade-os/sdk";
+import {
+    ArkAddress,
+    ExecutorContractHandler,
+    RestArkProvider,
+    timelockToSequence,
+    Transaction,
+    type ExtendedVirtualCoin,
+} from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import { collectHeld, CollectSent, heldCoin } from "@arkade-taxi/client/wallet";
 import type { Advance } from "@arkade-taxi/core";
@@ -30,6 +37,7 @@ import {
     transaction,
     walletBalance,
     walletInputOf,
+    type Live,
 } from "./fixtures";
 
 liveScenario("sender-refund-before-locktime", async () => {
@@ -343,6 +351,51 @@ const RETRYABLE = new Set([
     "database_busy",
 ]);
 
+const REGTEST_EXECUTOR_COSIGNER =
+    "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+/** Funds the receive address a wallet with the Executor on shows: its renewal contract. */
+async function renewalCoin(live: Live) {
+    const sender = live.actors.sender;
+    const delay = live.arkInfo.unilateralExitDelay;
+    const params = ExecutorContractHandler.serializeParams({
+        template: "renewal",
+        owner: new Uint8Array([2, ...(await sender.identity.xOnlyPublicKey())]),
+        exitDelay: Number(
+            timelockToSequence({ value: delay, type: delay < 512n ? "blocks" : "seconds" }),
+        ),
+        renewalWindow: 86_400,
+        maxFee: 1_000,
+        batchCosignerPubKey: hex.decode(REGTEST_EXECUTOR_COSIGNER),
+        operatorPubKey: hex.decode(`02${live.info.serverKey}`),
+    });
+    const script = ExecutorContractHandler.createScript(params);
+    const address = new ArkAddress(
+        hex.decode(live.info.serverKey),
+        script.tweakedPublicKey,
+        "tark",
+    ).encode();
+    await (
+        await sender.wallet.getContractManager()
+    ).createContract({
+        type: ExecutorContractHandler.type,
+        params,
+        script: hex.encode(script.pkScript),
+        address,
+    });
+    const txid = await live.actors.receiverWithAsset.wallet.send({ address, amount: 1_000 });
+    await poll(
+        "the sender's Executor renewal coin",
+        async () =>
+            (await sender.wallet.getSpendableVtxos({ withRecoverable: false })).find(
+                (coin) => coin.txid === txid && coin.script === hex.encode(script.pkScript),
+            ),
+        (coin) => coin !== undefined,
+        120_000,
+    );
+    return script;
+}
+
 liveScenario("sender-collects-held-sats", async () => {
     const live = await openLive();
     const sender = live.actors.sender;
@@ -358,12 +411,11 @@ liveScenario("sender-collects-held-sats", async () => {
     });
     const closeFeed = ownCleanup(async () => unsubscribe());
     try {
-        const locked = await lock(
-            live,
-            await quoteFor(live, "receiverSats", await sizedSender(live)),
-        );
-        const id = locked.quote.transferId;
-        const streamed = (state: HeldWire["state"]) =>
+        const locks = [
+            await lock(live, await quoteFor(live, "receiverSats", await sizedSender(live))),
+            await lock(live, await quoteFor(live, "receiverSats", await sizedSender(live))),
+        ];
+        const streamed = (id: string, state: HeldWire["state"]) =>
             poll(
                 `the sender's ${state} entry on its claims stream`,
                 async () => {
@@ -373,60 +425,91 @@ liveScenario("sender-collects-held-sats", async () => {
                 (entry) => entry !== undefined,
                 120_000,
             ).then((entry) => entry!);
-        await jumpPast(BigInt(locked.quote.params.locktime));
-        const held = await streamed("held");
-        const owed = lockupSats(locked.verified.params) - loanSats(locked.verified.params);
-        expect(held).toMatchObject({
-            owner: "sender",
-            ownerKey: senderKey,
-            owedSats: owed.toString(),
-            fareSats: "0",
-            collectable: true,
-        });
-        const coin = heldCoin(
-            held,
-            await sender.wallet.getSpendableVtxos({ withRecoverable: false }),
-            senderKey,
+        await jumpPast(
+            locks
+                .map((locked) => BigInt(locked.quote.params.locktime))
+                .reduce((a, b) => (a > b ? a : b)),
         );
-        expect(coin, "a sender coin on a leaf naming the sender").toBeDefined();
-        let refusal: unknown;
-        const txid = await poll(
-            "the Taxi builds a release the sender signs",
-            () =>
-                collectHeld({ client: live.client, held, coin: coin!, identity: sender.identity })
-                    // Raised before anything commits, so a wallet retries them too.
-                    .catch((error: unknown) => {
-                        const cause =
-                            error instanceof CollectSent && !error.mayHaveSubmitted
-                                ? error.reason
-                                : error;
-                        const code = (cause as { code?: string }).code ?? "";
-                        if (cause instanceof CollectSent || !RETRYABLE.has(code)) {
-                            refusal = undefined;
-                            throw error;
-                        }
-                        refusal = error;
-                        return undefined;
-                    }),
-            (value) => value !== undefined,
-        ).then(
-            (value) => value!,
-            (error: unknown) => {
-                throw refusal ?? error;
-            },
+        const collect = async (
+            locked: (typeof locks)[number],
+            offered: (coins: ExtendedVirtualCoin[]) => ExtendedVirtualCoin[],
+        ) => {
+            const id = locked.quote.transferId;
+            const held = await streamed(id, "held");
+            const owed = lockupSats(locked.verified.params) - loanSats(locked.verified.params);
+            expect(held).toMatchObject({
+                owner: "sender",
+                ownerKey: senderKey,
+                owedSats: owed.toString(),
+                fareSats: "0",
+                collectable: true,
+            });
+            const coin = heldCoin(
+                held,
+                offered(await sender.wallet.getSpendableVtxos({ withRecoverable: false })),
+                senderKey,
+            );
+            expect(coin, "a sender coin on a leaf naming the sender").toBeDefined();
+            let refusal: unknown;
+            const txid = await poll(
+                "the Taxi builds a release the sender signs",
+                () =>
+                    collectHeld({
+                        client: live.client,
+                        held,
+                        coin: coin!,
+                        identity: sender.identity,
+                    })
+                        // Raised before anything commits, so a wallet retries them too.
+                        .catch((error: unknown) => {
+                            // Committed, and the Taxi finishes it: the stream names its txid.
+                            if (
+                                error instanceof CollectSent &&
+                                (error.reason as { code?: string }).code ===
+                                    "custody_release_unconfirmed"
+                            )
+                                return "";
+                            const cause =
+                                error instanceof CollectSent && !error.mayHaveSubmitted
+                                    ? error.reason
+                                    : error;
+                            const code = (cause as { code?: string }).code ?? "";
+                            if (cause instanceof CollectSent || !RETRYABLE.has(code)) {
+                                refusal = undefined;
+                                throw error;
+                            }
+                            refusal = error;
+                            return undefined;
+                        }),
+                (value) => value !== undefined,
+            ).then(
+                (value) => value!,
+                (error: unknown) => {
+                    throw refusal ?? error;
+                },
+            );
+            const released = (await streamed(id, "released")).releaseTxid!;
+            if (txid) expect(released).toBe(txid);
+            const tx = await transaction(live, released);
+            expect(tx.getOutput(1).amount).toBe(BigInt(coin!.value) + owed);
+            expect(hex.encode(tx.getOutput(1).script!)).toBe(coin!.script);
+            await poll(
+                "the payout in the sender's wallet",
+                async () =>
+                    (await sender.wallet.getSpendableVtxos({ withRecoverable: false })).find(
+                        (spendable) => spendable.txid === released && spendable.vout === 1,
+                    ),
+                (spendable) => spendable !== undefined,
+            );
+            return coin!;
+        };
+        await collect(locks[0]!, (coins) => coins);
+        // arkd co-signs this input only under the tweak its executor leaf names.
+        const renewal = await renewalCoin(live);
+        const tweaked = await collect(locks[1]!, (coins) =>
+            coins.filter((coin) => coin.script === hex.encode(renewal.pkScript)),
         );
-        expect((await streamed("released")).releaseTxid).toBe(txid);
-        const tx = await transaction(live, txid);
-        expect(tx.getOutput(1).amount).toBe(BigInt(coin!.value) + owed);
-        expect(hex.encode(tx.getOutput(1).script!)).toBe(coin!.script);
-        await poll(
-            "the payout in the sender's wallet",
-            async () =>
-                (await sender.wallet.getSpendableVtxos({ withRecoverable: false })).find(
-                    (spendable) => spendable.txid === txid && spendable.vout === 1,
-                ),
-            (spendable) => spendable !== undefined,
-        );
+        expect(tweaked.operatorKeyTweaks).toEqual(renewal.operatorKeyTweaks);
     } finally {
         await closeFeed();
         await live.close();

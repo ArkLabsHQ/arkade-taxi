@@ -78,7 +78,7 @@ export function fundingInputFromWire(input: unknown, label = "fundingInput"): Fu
     };
 }
 
-function operatorKeyTweaksFromWire(value: unknown, label: string): Uint8Array[] {
+export function operatorKeyTweaksFromWire(value: unknown, label: string): Uint8Array[] {
     const entries = dataArray(value, `${label}.operatorKeyTweaks`);
     if (!entries.length || entries.length > MAX_TWEAKS)
         fail(label, `operatorKeyTweaks must hold 1 to ${MAX_TWEAKS} hashes`);

@@ -96,6 +96,16 @@ describe("prepareCollect", () => {
         });
     });
 
+    it("hands the releaser the owner coin's operator key tweaks", async () => {
+        const { deps, releaser } = harness();
+        const tweak = "1a".repeat(32);
+        await prepareCollect(deps, "adv-1", body({ operatorKeyTweaks: [tweak] }));
+        expect(releaser.prepare).toHaveBeenCalledWith({
+            advanceId: "adv-1",
+            ownerCoin: expect.objectContaining({ operatorKeyTweaks: [hex.decode(tweak)] }),
+        });
+    });
+
     it.each([
         ["no coin at the outpoint", []],
         ["a spent coin", [ledgerCoin({ spentBy: "cc".repeat(32) })]],
@@ -134,9 +144,15 @@ describe("prepareCollect", () => {
         ["a fractional vout", body({ vout: 0.5 })],
         ["an odd-length tapTree", body({ tapTree: "abc" })],
         ["a missing spend leaf", body({ spendLeaf: undefined })],
+        ["an empty tweak list", body({ operatorKeyTweaks: [] })],
+        ["17 tweaks", body({ operatorKeyTweaks: Array(17).fill("1a".repeat(32)) })],
+        ["a 31-byte tweak", body({ operatorKeyTweaks: ["1a".repeat(31)] })],
+        ["an uppercase tweak", body({ operatorKeyTweaks: ["1A".repeat(32)] })],
+        ["a tweak outside a list", body({ operatorKeyTweaks: "1a".repeat(32) })],
     ])("answers 400 for %s", async (_, request) => {
-        const { deps } = harness();
+        const { deps, releaser } = harness();
         await rejects(prepareCollect(deps, "adv-1", request), "invalid_custody_request", 400);
+        expect(releaser.prepare).not.toHaveBeenCalled();
     });
 
     it("answers 503 when the indexer or the chain clock is unavailable", async () => {

@@ -7,6 +7,7 @@ import {
     type ClaimsSnapshotResponse,
     type CollectCompletedResponse,
     type CollectGraphResponse,
+    type CollectRequestBody,
     type ErrorResponse,
     type InfoResponse,
     type LockupRequestBody,
@@ -667,15 +668,24 @@ export class TaxiClient {
     /** The Taxi's unsigned payout of funds it holds for `transferId`, spending `ownerCoin` last. */
     async prepareCollect(
         transferId: string,
-        ownerCoin: { txid: string; vout: number; tapTree: Uint8Array; spendLeaf: Uint8Array },
+        ownerCoin: {
+            txid: string;
+            vout: number;
+            tapTree: Uint8Array;
+            spendLeaf: Uint8Array;
+            operatorKeyTweaks?: readonly Uint8Array[];
+        },
     ): Promise<CollectGraphResponse> {
         const path = `/v1/claims/${encodeURIComponent(transferId)}/collect`;
-        const body = {
+        const body: CollectRequestBody = {
             ownerCoin: {
                 txid: ownerCoin.txid,
                 vout: ownerCoin.vout,
                 tapTree: bytesToHex(ownerCoin.tapTree),
                 spendLeaf: bytesToHex(ownerCoin.spendLeaf),
+                ...(ownerCoin.operatorKeyTweaks?.length
+                    ? { operatorKeyTweaks: ownerCoin.operatorKeyTweaks.map(bytesToHex) }
+                    : {}),
             },
         };
         return decodeCollectGraph(await this.request("POST", path, body));

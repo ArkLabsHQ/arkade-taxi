@@ -2,8 +2,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
     buildOffchainTx,
     CSVMultisigTapscript,
+    ExecutorContractHandler,
     Extension,
+    getArkPsbtFields,
     MultisigTapscript,
+    OperatorKeyTweak,
     SingleKey,
     Transaction,
     VtxoScript,
@@ -61,6 +64,20 @@ const tree = new VtxoScript([
 const strangerTree = new VtxoScript([
     MultisigTapscript.encode({ pubkeys: [strangerX, serverX] }).script,
 ]);
+const renewal = ExecutorContractHandler.createScript(
+    ExecutorContractHandler.serializeParams({
+        template: "renewal",
+        owner: new Uint8Array([2, ...ownerX]),
+        exitDelay: 144,
+        renewalWindow: 86_400,
+        maxFee: 1_000,
+        batchCosignerPubKey: new Uint8Array([2, ...strangerX]),
+        operatorPubKey: new Uint8Array([2, ...serverX]),
+    }),
+);
+const renewalLeaf = hex.decode(renewal.forfeitScript);
+const tweaksOf = (tx: Transaction, index: number) =>
+    getArkPsbtFields(tx, index, OperatorKeyTweak).flat().map(hex.encode);
 const unroll = CSVMultisigTapscript.encode({
     timelock: { type: "blocks", value: 10n },
     pubkeys: [serverX],
@@ -98,9 +115,14 @@ const releaseGraph = async (
         { script: new Uint8Array([0x51, 0x20, ...new Uint8Array(32).fill(0xc3)]), amount: 330n },
         { script: tree.pkScript, amount: 1_600n },
     ],
+    ownerTweaks?: Uint8Array[],
 ): Promise<JointGraph> => {
+    const owner = coin("bb".repeat(32), Number(OWNER_COIN_SATS));
     const { arkTx, checkpoints } = buildOffchainTx(
-        [coin(TAXI_COIN.txid, 1_330), coin("bb".repeat(32), Number(OWNER_COIN_SATS))],
+        [
+            coin(TAXI_COIN.txid, 1_330),
+            ownerTweaks ? { ...owner, operatorKeyTweaks: ownerTweaks } : owner,
+        ],
         outputs,
         unroll,
     );
@@ -242,10 +264,15 @@ describe("entitleCustodyOwner", () => {
         row: { owner: "sender" | "receiver"; ownerKey: Uint8Array },
         coinTree = tree,
         spendLeaf = tree.scripts[0]!,
+        operatorKeyTweaks?: Uint8Array[],
     ) =>
         entitleCustodyOwner({
             row,
-            coin: { tapTree: coinTree.encode(), spendLeaf },
+            coin: {
+                tapTree: coinTree.encode(),
+                spendLeaf,
+                ...(operatorKeyTweaks ? { operatorKeyTweaks } : {}),
+            },
             serverKey: serverX,
         });
 
@@ -268,8 +295,54 @@ describe("entitleCustodyOwner", () => {
         ],
         ["a unilateral exit leaf", sender, tree, tree.scripts[1]!],
         ["a leaf its tree does not contain", sender, strangerTree, tree.scripts[0]!],
+        [
+            "a coin with another collaborative leaf the Arkade Service does not sign",
+            sender,
+            new VtxoScript([
+                tree.scripts[0]!,
+                MultisigTapscript.encode({ pubkeys: [ownerX] }).script,
+            ]),
+            tree.scripts[0]!,
+        ],
+        [
+            "a coin with a leaf arkd cannot read",
+            sender,
+            new VtxoScript([tree.scripts[0]!, new Uint8Array([0x51])]),
+            tree.scripts[0]!,
+        ],
     ])("refuses %s", (_, row, coinTree, spendLeaf) => {
         expect(() => entitle(row, coinTree, spendLeaf)).toThrow(/custody_owner_coin_invalid/);
+    });
+
+    describe("an Executor renewal coin", () => {
+        const tweaks = renewal.operatorKeyTweaks;
+        const other = new Uint8Array(32).fill(0x11);
+        const paid = { signerKey: ownerX, ownerScript: renewal.pkScript };
+
+        it("is its sender's, and its receiver's at its address, with its real tweak", () => {
+            expect(tweaks).toHaveLength(1);
+            expect(entitle(sender, renewal, renewalLeaf, tweaks)).toEqual(paid);
+            const atAddress = { owner: "receiver", ownerKey: renewal.tweakedPublicKey } as const;
+            expect(entitle(atAddress, renewal, renewalLeaf, tweaks)).toEqual(paid);
+        });
+
+        it.each([
+            ["no tweak", undefined],
+            ["a wrong tweak", [other]],
+            ["an extra tweak", [...tweaks, other]],
+            ["its tweak twice", [...tweaks, ...tweaks]],
+            ["a zero tweak", [new Uint8Array(32)]],
+        ])("is refused with %s", (_, declared) => {
+            expect(() => entitle(sender, renewal, renewalLeaf, declared)).toThrow(
+                /custody_owner_coin_invalid/,
+            );
+        });
+
+        it("lends its tweak to no coin without the tweaked leaf", () => {
+            expect(() => entitle(sender, tree, tree.scripts[0]!, tweaks)).toThrow(
+                /custody_owner_coin_invalid/,
+            );
+        });
     });
 });
 
@@ -337,6 +410,22 @@ describe("assertCustodyReleaseAuthorised", () => {
         expect(() =>
             assertCustodyReleaseAuthorised({ signed, trusted, signerKey: ownerX }),
         ).toThrow(/custody_graph_mismatch/);
+    });
+
+    it("binds the owner input's tweaks: a signed graph that drops or alters them differs", async () => {
+        const tweaks = renewal.operatorKeyTweaks;
+        const trusted = await releaseGraph(null, undefined, tweaks);
+        const authorise = async (declared?: Uint8Array[]) =>
+            assertCustodyReleaseAuthorised({
+                signed: await releaseGraph(OWNER_SEED, undefined, declared),
+                trusted,
+                signerKey: ownerX,
+            });
+        await expect(authorise(tweaks)).resolves.toBeUndefined();
+        await expect(authorise()).rejects.toThrow(/custody_graph_mismatch/);
+        await expect(authorise([new Uint8Array(32).fill(0x11)])).rejects.toThrow(
+            /custody_graph_mismatch/,
+        );
     });
 });
 
@@ -702,9 +791,9 @@ describe("the releaser", () => {
 describe("the release reconciler", () => {
     const LEASE_END = HELD_AT + 70;
 
-    const committed = async () => {
+    const committed = async (ownerTweaks?: Uint8Array[]) => {
         reclaim();
-        const graph = await releaseGraph(OWNER_SEED);
+        const graph = await releaseGraph(OWNER_SEED, undefined, ownerTweaks);
         custody.beginRelease(
             "adv-1",
             "worker-1",
@@ -769,6 +858,23 @@ describe("the release reconciler", () => {
         await reconciler(async () => outcomes.shift()!, { submit }).tick();
         expect(submit).toHaveBeenCalledExactlyOnceWith(graph);
         expect(custody.get("adv-1")?.state).toBe("released");
+    });
+
+    it("resubmits stored bytes whose owner input carries a tweak, tweak and all", async () => {
+        const graph = await committed(renewal.operatorKeyTweaks);
+        const outcomes: CustodyOutcome[] = ["absent", "finalized"];
+        const submit = vi.fn(async () => {});
+        await reconciler(async () => outcomes.shift()!, { submit }).tick();
+        expect(submit).toHaveBeenCalledExactlyOnceWith(graph);
+        const sent = Transaction.fromPSBT(base64.decode(graph.arkTx));
+        expect(tweaksOf(sent, 1)).toEqual(renewal.operatorKeyTweaks.map(hex.encode));
+        expect(custody.get("adv-1")?.state).toBe("released");
+    });
+
+    it("frees a tweaked release that can never land", async () => {
+        await committed(renewal.operatorKeyTweaks);
+        await reconciler(oneInputUnspent).tick();
+        expect(custody.get("adv-1")).toMatchObject({ state: "held", releaseInputs: [] });
     });
 
     it("never abandons a release that is only absent", async () => {
@@ -867,6 +973,23 @@ describe("buildCustodyReleaseGraph", () => {
             TAXI_COIN,
             { txid: "bb".repeat(32), vout: 0 },
         ]);
+    });
+
+    it("puts the owner coin's tweaks on its ark tx input and nowhere else", () => {
+        const tweaks = renewal.operatorKeyTweaks;
+        const graph = build({
+            plan: plan({ ownerScript: renewal.pkScript }),
+            ownerCoin: {
+                ...OWNER_COIN,
+                tapTree: renewal.encode(),
+                spendLeaf: renewalLeaf,
+                operatorKeyTweaks: tweaks,
+            },
+        });
+        const tx = arkTxOf(graph);
+        expect([0, 1].map((i) => tweaksOf(tx, i))).toEqual([[], tweaks.map(hex.encode)]);
+        for (const checkpoint of graph.checkpoints)
+            expect(tweaksOf(Transaction.fromPSBT(base64.decode(checkpoint)), 0)).toEqual([]);
     });
 
     it("gives the owner its own units and the row's net units, and the Taxi the rest", () => {

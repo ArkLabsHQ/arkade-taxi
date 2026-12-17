@@ -317,6 +317,42 @@ describe("status", () => {
     });
 });
 
+describe("prepareCollect", () => {
+    const graph = {
+        transferId: "tr_01",
+        graphId: "cd".repeat(32),
+        arkTx: "ark",
+        checkpoints: ["c0", "c1"],
+        payoutSats: "800",
+    };
+    const coin = {
+        txid: "aa".repeat(32),
+        vout: 1,
+        tapTree: Uint8Array.of(1),
+        spendLeaf: Uint8Array.of(2),
+    };
+    const sent = async (ownerCoin: Parameters<TaxiClient["prepareCollect"]>[1]) => {
+        const { taxi, fetch } = client(ok(graph));
+        await taxi.prepareCollect("tr_01", ownerCoin);
+        return JSON.parse(String(fetch.calls[0]?.init.body)).ownerCoin;
+    };
+
+    it("sends the coin's operator key tweaks as hex, and omits none it lacks", async () => {
+        const tweak = new Uint8Array(32).fill(0x1a);
+        expect(await sent({ ...coin, operatorKeyTweaks: [tweak] })).toEqual({
+            txid: coin.txid,
+            vout: 1,
+            tapTree: "01",
+            spendLeaf: "02",
+            operatorKeyTweaks: [bytesToHex(tweak)],
+        });
+        expect(await sent({ ...coin, operatorKeyTweaks: [] })).not.toHaveProperty(
+            "operatorKeyTweaks",
+        );
+        expect(await sent(coin)).not.toHaveProperty("operatorKeyTweaks");
+    });
+});
+
 describe("receiver claims", () => {
     const receiverAddress = new ArkAddress(serverKey, receiverKey, "ark");
     const USDT_WIRE = { txid: "12".repeat(32), groupIndex: 7 };

@@ -4,8 +4,10 @@ import {
     asset,
     buildOffchainTx,
     CSVMultisigTapscript,
+    ExecutorContractHandler,
     Extension,
     MultisigTapscript,
+    OperatorKeyTweak,
     SingleKey,
     Transaction,
     VtxoScript,
@@ -34,6 +36,18 @@ const treeOf = (seed: Uint8Array) =>
     ]);
 const ownerTree = treeOf(OWNER);
 const taxiTree = treeOf(TAXI);
+const renewal = ExecutorContractHandler.createScript(
+    ExecutorContractHandler.serializeParams({
+        template: "renewal",
+        owner: new Uint8Array([2, ...key(OWNER)]),
+        exitDelay: 144,
+        renewalWindow: 86_400,
+        maxFee: 1_000,
+        batchCosignerPubKey: new Uint8Array([2, ...key(TAXI)]),
+        operatorPubKey: new Uint8Array([2, ...key(SERVER)]),
+    }),
+);
+const OTHER_TWEAK = new Uint8Array(32).fill(0x11);
 // Not a palindrome, so a txid read in the wrong byte order names another asset.
 const UNITS = asset.AssetId.create(`${"12".repeat(31)}34`, 0).toString();
 
@@ -58,6 +72,20 @@ const coin = (over: Partial<ExtendedVirtualCoin> = {}, tree = ownerTree): Extend
         ...over,
     }) as unknown as ExtendedVirtualCoin;
 
+const renewalCoin = (over: Partial<ExtendedVirtualCoin> = {}) => {
+    const derived = ExecutorContractHandler.deriveTapscripts(renewal, {} as never);
+    return coin(
+        {
+            txid: "0a".repeat(32),
+            forfeitTapLeafScript: derived.forfeitTapLeafScript,
+            intentTapLeafScript: derived.proofTapLeafScript,
+            operatorKeyTweaks: derived.operatorKeyTweaks!,
+            ...over,
+        },
+        renewal,
+    );
+};
+
 const held = (over: Partial<HeldWire> = {}): HeldWire => ({
     transferId: "held-1",
     owner: "sender",
@@ -72,7 +100,10 @@ const held = (over: Partial<HeldWire> = {}): HeldWire => ({
     ...over,
 });
 
-/** What a Taxi would build: its coin first, then the owner's, and the payout at vout 1. */
+/**
+ * What a Taxi would build: its coin first, then the owner's under the coin's own leaf and
+ * tweaks, and the payout at vout 1.
+ */
 const release = (
     owner: ExtendedVirtualCoin,
     payout: {
@@ -80,24 +111,39 @@ const release = (
         script?: Uint8Array;
         units?: [number, bigint][];
         unitsIn?: number;
+        ownerTweaks?: Uint8Array[];
+        taxiTweaks?: Uint8Array[];
     } = {},
     ownerFirst = false,
 ) => {
-    const input = (c: { txid: string; vout: number; value: number }, tree: VtxoScript) => ({
-        txid: c.txid,
-        vout: c.vout,
-        value: c.value,
-        tapLeafScript: tree.leaves[0]!,
-        tapTree: tree.encode(),
-    });
+    const tweaked = <T extends object>(input: T, tweaks?: Uint8Array[]) =>
+        tweaks?.length ? { ...input, operatorKeyTweaks: tweaks } : input;
     const inputs = [
-        input({ txid: "bb".repeat(32), vout: 0, value: 1_330 }, taxiTree),
-        input(owner, ownerTree),
+        tweaked(
+            {
+                txid: "bb".repeat(32),
+                vout: 0,
+                value: 1_330,
+                tapLeafScript: taxiTree.leaves[0]!,
+                tapTree: taxiTree.encode(),
+            },
+            payout.taxiTweaks,
+        ),
+        tweaked(
+            {
+                txid: owner.txid,
+                vout: owner.vout,
+                value: owner.value,
+                tapLeafScript: owner.forfeitTapLeafScript,
+                tapTree: owner.tapTree,
+            },
+            "ownerTweaks" in payout ? payout.ownerTweaks : owner.operatorKeyTweaks,
+        ),
     ];
     if (ownerFirst) inputs.reverse();
     const outputs = [
         { script: taxiTree.pkScript, amount: 1_130n },
-        { script: payout.script ?? ownerTree.pkScript, amount: payout.sats ?? 800n },
+        { script: payout.script ?? hex.decode(owner.script), amount: payout.sats ?? 800n },
     ];
     if (payout.units)
         outputs.push(
@@ -252,6 +298,57 @@ describe("collectHeld", () => {
         expect((thrown as CollectSent).mayHaveSubmitted).toBe(may);
     });
 
+    it("sends an Executor renewal coin's tweaks and signs the release that carries them", async () => {
+        const owner = renewalCoin();
+        const client = taxi(release(owner));
+        await collectHeld({ client, held: held(), coin: owner, identity });
+        expect(client.prepareCollect).toHaveBeenCalledWith(
+            "held-1",
+            expect.objectContaining({ operatorKeyTweaks: renewal.operatorKeyTweaks }),
+        );
+        expect(client.completeCollect).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+        ["drops the owner input's tweak", renewalCoin, { ownerTweaks: undefined }],
+        ["alters the owner input's tweak", renewalCoin, { ownerTweaks: [OTHER_TWEAK] }],
+        [
+            "adds to the owner input's tweaks",
+            renewalCoin,
+            { ownerTweaks: [...renewal.operatorKeyTweaks, OTHER_TWEAK] },
+        ],
+        ["tweaks the Taxi's input", renewalCoin, { taxiTweaks: [OTHER_TWEAK] }],
+        ["tweaks an ordinary coin's input", () => coin(), { ownerTweaks: [OTHER_TWEAK] }],
+    ])("refuses a release that %s", async (_name, make, shape) => {
+        const owner = make();
+        const client = taxi(release(owner, shape));
+        await expect(
+            collectHeld({ client, held: held(), coin: owner, identity }),
+        ).rejects.toMatchObject({
+            code: ClientErrorCode.CollectRefused,
+            message: expect.stringMatching(/operator key tweaks/),
+        });
+        expect(client.completeCollect).not.toHaveBeenCalled();
+    });
+
+    it("refuses a release whose operator key tweak field it cannot read", async () => {
+        const owner = renewalCoin();
+        const graph = release(owner, { ownerTweaks: undefined });
+        const tx = Transaction.fromPSBT(base64.decode(graph.arkTx));
+        const [field, value] = OperatorKeyTweak.encode(renewal.operatorKeyTweaks);
+        tx.updateInput(1, { unknown: [[field, value.subarray(1)]] });
+        const client = taxi(
+            sealCustodyGraph({
+                arkTx: base64.encode(tx.toPSBT()),
+                checkpoints: [...graph.checkpoints],
+            }),
+        );
+        await expect(collectHeld({ client, held: held(), coin: owner, identity })).rejects.toThrow(
+            /malformed operator key tweak/,
+        );
+        expect(client.completeCollect).not.toHaveBeenCalled();
+    });
+
     it("asks nothing of the Taxi for an entry it cannot collect", async () => {
         const client = taxi(release(coin()));
         await expect(
@@ -270,15 +367,20 @@ describe("heldCoin", () => {
                 coin({ txid: "02".repeat(32), value: 900 }),
                 coin({ txid: "03".repeat(32), value: 140 }),
                 coin({ txid: "04".repeat(32), value: 131 }, taxiTree),
-                coin({
-                    txid: "05".repeat(32),
-                    value: 135,
-                    operatorKeyTweaks: [new Uint8Array(32)],
-                }),
             ],
             OWNER_KEY,
         );
         expect(picked?.txid).toBe("03".repeat(32));
+    });
+
+    it("takes an Executor renewal coin, whose spend leaf is the sender's and the Arkade Service's", () => {
+        const plain = coin({ txid: "03".repeat(32), value: 140 });
+        expect(heldCoin(held(), [plain, renewalCoin({ value: 135 })], OWNER_KEY)?.txid).toBe(
+            "0a".repeat(32),
+        );
+        const address = new ArkAddress(key(SERVER), renewal.tweakedPublicKey, "ark").encode();
+        const entry = held({ owner: "receiver", ownerKey: undefined, receiverAddress: address });
+        expect(heldCoin(entry, [plain, renewalCoin()], OWNER_KEY)?.txid).toBe("0a".repeat(32));
     });
 
     it("takes a receiver's coin only at the address the payment was for", () => {
