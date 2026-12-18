@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
     buildOffchainTx,
+    CLTVMultisigTapscript,
+    ConditionMultisigTapscript,
     CSVMultisigTapscript,
     decodeTapscript,
     ExecutorContractHandler,
@@ -302,6 +304,37 @@ describe("entitleCustodyOwner", () => {
             new VtxoScript([
                 tree.scripts[0]!,
                 MultisigTapscript.encode({ pubkeys: [ownerX] }).script,
+            ]),
+            tree.scripts[0]!,
+        ],
+        [
+            "a coin with a leaf naming the Arkade Service twice",
+            sender,
+            new VtxoScript([
+                tree.scripts[0]!,
+                MultisigTapscript.encode({ pubkeys: [ownerX, serverX, serverX] }).script,
+            ]),
+            tree.scripts[0]!,
+        ],
+        [
+            "a coin with a timelocked collaborative leaf the Arkade Service does not sign",
+            sender,
+            new VtxoScript([
+                tree.scripts[0]!,
+                CLTVMultisigTapscript.encode({ absoluteTimelock: 800_000n, pubkeys: [ownerX] })
+                    .script,
+            ]),
+            tree.scripts[0]!,
+        ],
+        [
+            "a coin with a conditional collaborative leaf the Arkade Service does not sign",
+            sender,
+            new VtxoScript([
+                tree.scripts[0]!,
+                ConditionMultisigTapscript.encode({
+                    conditionScript: new Uint8Array([0x51]),
+                    pubkeys: [ownerX],
+                }).script,
             ]),
             tree.scripts[0]!,
         ],
