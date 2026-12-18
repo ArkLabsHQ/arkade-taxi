@@ -21,6 +21,7 @@
         "@arkade-taxi/db": "workspace:*",
         "@arkade-taxi/protocol": "workspace:*",
         "@hono/node-server": "^2.1.0",
+        "@noble/curves": "^2.4.0",
         "@scure/base": "^2.4.0",
         "hono": "^4.13.0",
         "pino": "^9.6.0",

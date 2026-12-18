@@ -1,10 +1,13 @@
 import {
     ArkAddress,
     type ExtendedVirtualCoin,
+    getArkPsbtFields,
     type Identity,
     MultisigTapscript,
+    OperatorKeyTweak,
+    Transaction,
 } from "@arkade-os/sdk";
-import { hex } from "@scure/base";
+import { base64, hex } from "@scure/base";
 import type { HeldWire } from "@arkade-taxi/protocol";
 import type { TaxiClient } from "../client";
 import { ClientErrorCode, TaxiError } from "../errors";
@@ -59,8 +62,9 @@ export const isFreeHeld = (held: HeldWire): boolean =>
 
 /**
  * The smallest coin that can carry `held` out: at the receiver's address for a
- * receiver row, on a leaf naming `senderKey` for a sender row. Executor-tweaked
- * coins are left out because the release carries no operator key tweaks.
+ * receiver row, on a leaf naming `senderKey` for a sender row. A coin with
+ * operator key tweaks, such as an Executor renewal coin, qualifies the same way:
+ * the release carries its tweaks on the owner input.
  */
 export const heldCoin = <C extends ExtendedVirtualCoin>(
     held: HeldWire,
@@ -82,7 +86,7 @@ export const heldCoin = <C extends ExtendedVirtualCoin>(
                 return false;
             }
             // The Taxi takes no leaf but the owner and the Arkade Service alone.
-            if (input!.operatorKeyTweaks?.length || keys.length !== 2) return false;
+            if (keys.length !== 2) return false;
             return script
                 ? coin.script === script
                 : held.owner === "sender" &&
@@ -118,6 +122,19 @@ export async function collectHeld(args: {
     const last = inputs.length - 1;
     if (inputs.findIndex(({ txid, vout }) => txid === coin.txid && vout === coin.vout) !== last)
         refuse("the coin is not the last input");
+    // Without its tweaks arkd will not co-sign; any other set is not a release the Taxi builds.
+    const ark = Transaction.fromPSBT(base64.decode(sealed.arkTx));
+    for (let i = 0; i < ark.inputsLength; i++) {
+        const tweaks = (() => {
+            try {
+                return getArkPsbtFields(ark, i, OperatorKeyTweak).flat().map(hex.encode).join();
+            } catch {
+                return refuse(`input ${i} carries a malformed operator key tweak`);
+            }
+        })();
+        if (tweaks !== (i === last ? (input!.operatorKeyTweaks ?? []).map(hex.encode).join() : ""))
+            refuse(`input ${i} does not carry exactly its coin's operator key tweaks`);
+    }
     const payout = deriveJointOutputs(sealed).find(({ vout }) => vout === 1);
     if (!payout || hex.encode(payout.script) !== coin.script)
         refuse("vout 1 does not pay the coin's own script");

@@ -1,7 +1,11 @@
 import { canSpendOffchain, VtxoScript, type IndexerProvider } from "@arkade-os/sdk";
 import { sealCustodyGraph, type JointGraph } from "@arkade-taxi/client";
 import { CustodyError, CustodyReleaseInputConflictError, CustodySweptError } from "@arkade-taxi/db";
-import type { CollectCompletedResponse, CollectGraphResponse } from "@arkade-taxi/protocol";
+import {
+    operatorKeyTweaksFromWire,
+    type CollectCompletedResponse,
+    type CollectGraphResponse,
+} from "@arkade-taxi/protocol";
 import { hex } from "@scure/base";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { normalizeExpiry } from "./arkade/providers";
@@ -53,7 +57,7 @@ const record = (value: unknown, what: string): Record<string, unknown> =>
 
 function readOwnerCoin(body: unknown) {
     const coin = record(record(body, "body").ownerCoin, "ownerCoin");
-    const { txid, vout, tapTree, spendLeaf } = coin;
+    const { txid, vout, tapTree, spendLeaf, operatorKeyTweaks } = coin;
     if (typeof txid !== "string" || !TXID.test(txid))
         invalid("ownerCoin.txid must be lowercase hex");
     if (typeof vout !== "number" || !Number.isSafeInteger(vout) || vout < 0 || vout > 0xffff_ffff)
@@ -64,11 +68,21 @@ function readOwnerCoin(body: unknown) {
     ] as const)
         if (typeof value !== "string" || !HEX.test(value))
             invalid(`ownerCoin.${name} must be lowercase hex`);
+    const tweaks = (() => {
+        try {
+            return operatorKeyTweaks === undefined
+                ? {}
+                : { operatorKeyTweaks: operatorKeyTweaksFromWire(operatorKeyTweaks, "ownerCoin") };
+        } catch (cause) {
+            return invalid((cause as Error).message);
+        }
+    })();
     return {
         txid: txid as string,
         vout: vout as number,
         tapTree: hex.decode(tapTree as string),
         spendLeaf: hex.decode(spendLeaf as string),
+        ...tweaks,
     };
 }
 

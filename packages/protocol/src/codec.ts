@@ -30,6 +30,7 @@ export interface FundingInputValue {
  * package keeps depending on nothing. */
 const TWEAK_BYTES = 32;
 const MAX_TWEAKS = 16;
+const MAX_MERKLE_DEPTH = 128;
 
 export interface CovenantSpendInputValue {
     txid: string;
@@ -78,10 +79,9 @@ export function fundingInputFromWire(input: unknown, label = "fundingInput"): Fu
     };
 }
 
-function operatorKeyTweaksFromWire(value: unknown, label: string): Uint8Array[] {
-    const entries = dataArray(value, `${label}.operatorKeyTweaks`);
-    if (!entries.length || entries.length > MAX_TWEAKS)
-        fail(label, `operatorKeyTweaks must hold 1 to ${MAX_TWEAKS} hashes`);
+export function operatorKeyTweaksFromWire(value: unknown, label: string): Uint8Array[] {
+    const entries = dataArray(value, `${label}.operatorKeyTweaks`, MAX_TWEAKS);
+    if (!entries.length) fail(label, `operatorKeyTweaks must hold 1 to ${MAX_TWEAKS} hashes`);
     return entries.map((entry, index) => {
         const hash = hexToBytes(entry as string, `${label}.operatorKeyTweaks[${index}]`);
         if (hash.length !== TWEAK_BYTES)
@@ -162,10 +162,12 @@ const record = (input: unknown, label: string): Record<string, unknown> => {
     return input as Record<string, unknown>;
 };
 
-const dataArray = (input: unknown, label: string): unknown[] => {
+const dataArray = (input: unknown, label: string, max: number): unknown[] => {
     if (!Array.isArray(input)) fail(label, "expected array");
     const array = input as unknown[];
     if (Object.getPrototypeOf(array) !== Array.prototype) fail(label, "expected plain array");
+    // Before the walk: one array filling a 4 MiB body would hold the event loop for seconds.
+    if (array.length > max) fail(label, `holds more than ${max} entries`);
     const descriptors = Object.getOwnPropertyDescriptors(array);
     const keys = Reflect.ownKeys(descriptors).filter((key) => key !== "length");
     if (
@@ -220,7 +222,11 @@ export function covenantSpendInputFromWire(
         `${label}.controlBlock.internalKey`,
     );
     if (internalKey.length !== 32) fail(label, "control-block internal key must be 32 bytes");
-    const encodedMerklePath = dataArray(control.merklePath, `${label}.controlBlock.merklePath`);
+    const encodedMerklePath = dataArray(
+        control.merklePath,
+        `${label}.controlBlock.merklePath`,
+        MAX_MERKLE_DEPTH,
+    );
     const merklePath = encodedMerklePath.map((path: unknown, index: number) => {
         const decoded = hexToBytes(path as string, `${label}.controlBlock.merklePath[${index}]`);
         if (decoded.length !== 32) fail(label, "control-block merkle node must be 32 bytes");

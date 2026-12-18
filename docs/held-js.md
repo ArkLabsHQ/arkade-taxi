@@ -37,14 +37,20 @@ export async function collectFreeHeld(options: {
 }
 ```
 
-`collectHeld` checks the release before signing: your coin is the last input, and vout 1 pays your
-coin's own script its sats and units plus what `held` says is owed net of the fare. It signs only
-your coin and its checkpoint; a failed check throws `COLLECT_REFUSED` before anything is sent.
+`collectHeld` checks the release before signing: your coin is the last input and carries exactly
+its operator key tweaks in the SDK's `0xDE` field, no Taxi input carries any there, and vout 1 pays
+your coin's own script its sats and units plus what `held` says is owed net of the fare. arkd also
+reads a legacy bare `arkadetweak` key that this check does not; a Taxi that writes one can only stall
+its own release. `heldCoin` takes an Executor renewal coin like any other: the release carries its
+tweaks, so arkd co-signs its input. It signs only your coin and its checkpoint; a failed check
+throws `COLLECT_REFUSED` before anything is sent.
 Once it tries to send the signed release, a failure throws `CollectSent`, and the entry's state,
 not the error, says what happened:
 
 - `releasing` or `released`: a release committed. Keep the coins you collected with out of other
-  payments until `releaseTxid` appears; any of them still unspent then is free.
+  payments until `releaseTxid` appears; any of them still unspent then is free. Bound that wait
+  (minutes, not forever): a Taxi that never names its release must not pin your coins, and freeing
+  them early costs at most a failed spend.
 - `held` and `collectable`: none has yet. Collect again with backoff, with the same coin until the
   Taxi refuses it as `custody_owner_coin_invalid`, which frees it, then with another.
 - Any other state frees the coins.

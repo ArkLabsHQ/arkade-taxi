@@ -28,6 +28,7 @@ export {
     fundingInputFromWire,
     fundingInputToWire,
     type FundingInputValue,
+    operatorKeyTweaksFromWire,
     covenantSpendInputFromWire,
     covenantSpendInputToWire,
     type CovenantSpendInputValue,
@@ -407,7 +408,14 @@ export interface ClaimsChangedEvent {
 
 /** `POST /v1/claims/{id}/collect`: the coin the owner adds as the payout's last input. */
 export interface CollectRequestBody {
-    ownerCoin: { txid: string; vout: number; tapTree: string; spendLeaf: string };
+    ownerCoin: {
+        txid: string;
+        vout: number;
+        tapTree: string;
+        spendLeaf: string;
+        /** As a funding input's: absent, never empty, for a coin with no tweaked leaf. */
+        operatorKeyTweaks?: string[];
+    };
 }
 
 /** The Taxi's unsigned release graph: its change at vout 0, the owner's payout at vout 1. */

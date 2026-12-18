@@ -101,6 +101,14 @@ const txid: Schema = {
     description: "Transaction id, lowercase hex.",
 };
 const base64: Schema = { type: "string", contentEncoding: "base64" };
+const operatorKeyTweaks: Schema = {
+    type: "array",
+    items: { ...hex, minLength: 64, maxLength: 64 },
+    minItems: 1,
+    maxItems: 16,
+    description:
+        "Arkade Script hashes spending this coin reveals, so arkd recognizes its own key tweaked by a function leaf the spend does not take. Omitted for a coin on an ordinary wallet script.",
+};
 const oneOfStrings = (...values: string[]): Schema => ({ type: "string", enum: values });
 const constant = (value: string): Schema => ({ type: "string", const: value });
 const expiresAt: Schema = {
@@ -237,14 +245,7 @@ const schemas: Record<string, Schema> = {
                     ...hex,
                     description: "Canonical asset packet of the holdings at this input.",
                 },
-                operatorKeyTweaks: {
-                    type: "array",
-                    items: { ...hex, minLength: 64, maxLength: 64 },
-                    minItems: 1,
-                    maxItems: 16,
-                    description:
-                        "Arkade Script hashes spending this coin reveals, so arkd recognizes its own key tweaked by a function leaf the spend does not take. Omitted for a coin on an ordinary wallet script.",
-                },
+                operatorKeyTweaks,
             },
         ),
     },
@@ -623,7 +624,7 @@ const schemas: Record<string, Schema> = {
         ownerCoin: {
             description:
                 "An unspent coin the owner can spend: the payout's last input, and the script vout 1 pays. A receiver's coin sits at the receiver address; a sender's names the sender key in its spend leaf.",
-            ...object({ txid, vout, tapTree: hex, spendLeaf: hex }),
+            ...object({ txid, vout, tapTree: hex, spendLeaf: hex }, { operatorKeyTweaks }),
         },
     }),
     CollectGraph: {

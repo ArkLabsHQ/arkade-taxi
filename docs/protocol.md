@@ -256,8 +256,14 @@ that verification or the caller's payment authorization.
 
 Builds the payout of funds the Taxi holds, as one Arkade transaction that also
 spends a coin of the owner's. The body names that coin:
-`{ "ownerCoin": { "txid", "vout", "tapTree", "spendLeaf" } }`. The Taxi reads
-its value, assets and expiry from its indexer, never from the request. The
+`{ "ownerCoin": { "txid", "vout", "tapTree", "spendLeaf", "operatorKeyTweaks"? } }`.
+A coin with a leaf naming the Arkade Service under an operator key tweak, such
+as an Executor renewal coin, lists those Arkade Script hashes as a funding input
+does. The Taxi refuses the coin as `custody_owner_coin_invalid` unless every
+collaborative leaf names the Arkade Service, at most once plain and at most once
+under a declared tweak, as arkd requires, and each tweak is used; it puts them
+on the owner's ark input. It reads
+the coin's value, assets and expiry from its indexer, never from the request. The
 answer is the unsigned graph `{ transferId, graphId, arkTx, checkpoints,
 payoutSats, units? }`: the Taxi's coins first and the owner's coin last; the
 Taxi's change at vout 0 and the payout at vout 1, to the owner coin's own

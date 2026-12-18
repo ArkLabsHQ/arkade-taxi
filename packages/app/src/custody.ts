@@ -1,6 +1,7 @@
 import {
     asset,
     buildOffchainTx,
+    decodeTapscript,
     Extension,
     MultisigTapscript,
     Transaction,
@@ -10,6 +11,8 @@ import {
     type CSVMultisigTapscript,
     type VirtualCoin,
 } from "@arkade-os/sdk";
+import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js";
+import { bytesToNumberBE } from "@noble/curves/utils.js";
 import { assessSolvency, type CustodySolvency, type Outpoint } from "@arkade-taxi/core";
 import {
     sealCustodyGraph,
@@ -273,7 +276,12 @@ export function buildCustodyReleaseGraph(args: {
     const { arkTx, checkpoints } = buildOffchainTx(
         [
             ...taxiCoins.map((coin) => input(coin, args.taxiSignerKey)),
-            input(ownerCoin, args.ownerSignerKey),
+            {
+                ...input(ownerCoin, args.ownerSignerKey),
+                ...(ownerCoin.operatorKeyTweaks?.length
+                    ? { operatorKeyTweaks: [...ownerCoin.operatorKeyTweaks] }
+                    : {}),
+            },
         ],
         outputs,
         args.unroll,
@@ -284,15 +292,33 @@ export function buildCustodyReleaseGraph(args: {
     });
 }
 
+/** arkd's `ComputeArkadeScriptPublicKey`, from the Arkade Script hash a coin declares. */
+const tweakedKey = (key: Uint8Array, hash: Uint8Array): Uint8Array =>
+    schnorr.utils.pointToBytes(
+        schnorr.utils
+            .lift_x(bytesToNumberBE(key))
+            .add(secp256k1.Point.BASE.multiply(bytesToNumberBE(hash) % secp256k1.Point.CURVE().n)),
+    );
+
+// `TapscriptType` is a declared enum the SDK ships no value for.
+const FORFEIT_LEAVES: ReadonlySet<string> = new Set([
+    "multisig",
+    "cltv-multisig",
+    "condition-multisig",
+]);
+
 /**
  * The key that signs for the row's owner, and the script their payout returns to.
  * A receiver row names the receiver's address key, so the coin must sit at that
  * address; a sender row names the sender's signing identity, so the coin's leaf
  * must name it. Either way the payout goes to the coin's own script (spec 3.1).
+ * Each collaborative leaf must name the Arkade Service, at most once plain and
+ * at most once under a declared tweak (arkd's `Validate`), and every tweak must
+ * be used, so a missing or wrong tweak is refused before anything commits.
  */
 export function entitleCustodyOwner(args: {
     row: Pick<CustodyRecord, "owner" | "ownerKey">;
-    coin: { tapTree: Uint8Array; spendLeaf: Uint8Array };
+    coin: Pick<CustodyCoin, "tapTree" | "spendLeaf" | "operatorKeyTweaks">;
     serverKey: Uint8Array;
 }): { signerKey: Uint8Array; ownerScript: Uint8Array } {
     const { row, coin, serverKey } = args;
@@ -317,6 +343,39 @@ export function entitleCustodyOwner(args: {
             ? sameBytes(leaf.tree.pkScript, new Uint8Array([0x51, 0x20, ...row.ownerKey]))
             : sameBytes(signerKey, row.ownerKey);
     if (!entitled) invalid(`the coin does not belong to this row's ${row.owner}`);
+    const tweaks = coin.operatorKeyTweaks ?? [];
+    const tweaked = (() => {
+        try {
+            return tweaks.map((hash) => tweakedKey(serverKey, hash));
+        } catch {
+            return invalid("an operator key tweak is not a valid scalar");
+        }
+    })();
+    const used = new Set<number>();
+    for (const script of leaf.tree.scripts) {
+        const tapscript = (() => {
+            try {
+                return decodeTapscript(script);
+            } catch {
+                return invalid("a leaf of the coin's tree is not one arkd can read");
+            }
+        })();
+        if (!FORFEIT_LEAVES.has(tapscript.type)) continue;
+        let plain = 0;
+        let named = 0;
+        for (const key of tapscript.params.pubkeys as Uint8Array[]) {
+            const at = tweaked.findIndex((candidate) => sameBytes(candidate, key));
+            if (sameBytes(key, serverKey)) plain++;
+            else if (at >= 0) {
+                named++;
+                used.add(at);
+            }
+        }
+        if (plain > 1 || named > 1 || plain + named === 0)
+            invalid("a collaborative leaf names the Arkade Service twice, or not at all");
+    }
+    if (used.size !== tweaks.length)
+        invalid("the coin declares an operator key tweak no leaf of its tree uses");
     return { signerKey, ownerScript: leaf.tree.pkScript };
 }
 
@@ -409,6 +468,8 @@ export interface CustodyCoin {
     tapTree: Uint8Array;
     spendLeaf: Uint8Array;
     assets: readonly { assetId: string; amount: bigint }[];
+    /** Arkade Script hashes spending the coin reveals; only an owner coin carries any. */
+    operatorKeyTweaks?: readonly Uint8Array[];
 }
 
 /** What the ledger says about a submitted release (`observeSubmission`). */
