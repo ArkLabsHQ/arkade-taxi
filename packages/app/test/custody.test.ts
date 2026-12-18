@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
     buildOffchainTx,
     CSVMultisigTapscript,
+    decodeTapscript,
     ExecutorContractHandler,
     Extension,
     getArkPsbtFields,
@@ -336,6 +337,29 @@ describe("entitleCustodyOwner", () => {
             expect(() => entitle(sender, renewal, renewalLeaf, declared)).toThrow(
                 /custody_owner_coin_invalid/,
             );
+        });
+
+        it("takes a leaf naming the Arkade Service once plain and once tweaked, as arkd does, but not twice either way", () => {
+            const tweakedX = renewal.scripts
+                .flatMap((script) => decodeTapscript(script).params.pubkeys as Uint8Array[])
+                .find(
+                    (key) =>
+                        ![ownerX, serverX].some((known) => hex.encode(known) === hex.encode(key)),
+                )!;
+            const withLeaf = (...keys: Uint8Array[]) =>
+                new VtxoScript([
+                    tree.scripts[0]!,
+                    MultisigTapscript.encode({ pubkeys: [ownerX, ...keys] }).script,
+                ]);
+            const both = withLeaf(serverX, tweakedX);
+            expect(entitle(sender, both, tree.scripts[0]!, tweaks)).toEqual({
+                signerKey: ownerX,
+                ownerScript: both.pkScript,
+            });
+            for (const twice of [withLeaf(serverX, serverX), withLeaf(tweakedX, tweakedX)])
+                expect(() => entitle(sender, twice, tree.scripts[0]!, tweaks)).toThrow(
+                    /custody_owner_coin_invalid/,
+                );
         });
 
         it("lends its tweak to no coin without the tweaked leaf", () => {

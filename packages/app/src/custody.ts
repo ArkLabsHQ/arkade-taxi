@@ -312,9 +312,9 @@ const FORFEIT_LEAVES: ReadonlySet<string> = new Set([
  * A receiver row names the receiver's address key, so the coin must sit at that
  * address; a sender row names the sender's signing identity, so the coin's leaf
  * must name it. Either way the payout goes to the coin's own script (spec 3.1).
- * Each collaborative leaf must name the Arkade Service once, plain or under a
- * declared tweak, and every tweak must be used: arkd's signer-key rule, applied
- * here so a missing or wrong tweak is refused before anything commits.
+ * Each collaborative leaf must name the Arkade Service, at most once plain and
+ * at most once under a declared tweak (arkd's `Validate`), and every tweak must
+ * be used, so a missing or wrong tweak is refused before anything commits.
  */
 export function entitleCustodyOwner(args: {
     row: Pick<CustodyRecord, "owner" | "ownerKey">;
@@ -372,7 +372,7 @@ export function entitleCustodyOwner(args: {
             }
         }
         if (plain > 1 || named > 1 || plain + named === 0)
-            invalid("a collaborative leaf does not name the Arkade Service exactly once");
+            invalid("a collaborative leaf names the Arkade Service twice, or not at all");
     }
     if (used.size !== tweaks.length)
         invalid("the coin declares an operator key tweak no leaf of its tree uses");
