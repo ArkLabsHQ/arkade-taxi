@@ -383,6 +383,20 @@ describe("funding input wire", () => {
             fundingCodec.fundingInputFromWire({ ...wire, operatorKeyTweaks: tweaks }),
         ).toThrow(/operatorKeyTweaks/);
     });
+
+    it("refuses an oversized tweak list before it reads a single entry", () => {
+        const unread = new Proxy(
+            Array.from({ length: 17 }, () => tweak),
+            {
+                ownKeys: () => {
+                    throw new Error("read its entries");
+                },
+            },
+        );
+        expect(() =>
+            fundingCodec.fundingInputFromWire({ ...wire, operatorKeyTweaks: unread }),
+        ).toThrow(/operatorKeyTweaks/);
+    });
 });
 
 describe("covenant spend input wire", () => {
