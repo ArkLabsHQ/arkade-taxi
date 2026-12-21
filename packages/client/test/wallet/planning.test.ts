@@ -230,19 +230,23 @@ describe("planning a receive request", () => {
             vi.fn(async () => new Response(JSON.stringify(body))),
         );
     const taxiUrl = () => `https://taxi-planning-${++taxis}.test`;
+    const tip = vi.fn(async () => 0n);
     const ctx = (assetId = ASSET) => ({
         serverKey: SERVER,
         hrp: "tark",
         dust: 330n,
         vtxoMinAmount: 1n,
-        locktimeDomain: "time" as const,
-        clock: async () => 0n,
+        locktimeDomain: "height" as const,
+        clock: tip,
         assetId,
         receiverAddress: RECEIVER,
         fetch: boundedFetch,
         pageProtocol: "https:",
     });
-    afterEach(() => vi.unstubAllGlobals());
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        expect(tip).not.toHaveBeenCalled();
+    });
 
     it("asks the receiver to repay an asset request that can fund a free recycle", async () => {
         serve(

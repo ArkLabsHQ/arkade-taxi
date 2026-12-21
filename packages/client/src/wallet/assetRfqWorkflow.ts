@@ -15,6 +15,7 @@ export interface AssetPaymentTerms {
     assetId: string;
     assetAmount: bigint;
     refreshed?: true;
+    deliveryChanged?: true;
 }
 export interface PayRailUi {
     confirmPayment(terms: AssetPaymentTerms): Promise<boolean>;
@@ -188,20 +189,23 @@ export const payAssetRequest = async <Q extends AssetFundingQuote, R>(
     deps: AssetRfqSendDeps<Q, R>,
 ): Promise<R> => {
     let request = req;
+    let wasReceiverPaid = false;
     for (let lapsed = 0; ; lapsed++) {
         const quote = await negotiate(request, deps);
+        const receiverPaid = quote.assetPayment?.carrier?.mode === "recycle_receiver";
         if (
             !(await deps.ui.confirmPayment({
                 payAmountSats: quote.give.amount,
                 assetId: req.assetId,
                 assetAmount: req.amount,
                 ...(lapsed ? { refreshed: true } : {}),
+                ...(wasReceiverPaid && !receiverPaid ? { deliveryChanged: true } : {}),
             }))
         )
             throw new PaymentDeclined();
         if (expired(fundingDeadline(quote))) {
-            if (quote.assetPayment?.carrier?.mode === "recycle_receiver")
-                dropTaxi(deps, "confirmed too late for the solver to fill");
+            wasReceiverPaid = receiverPaid;
+            if (receiverPaid) dropTaxi(deps, "confirmed too late for the solver to fill");
             if (lapsed > 0) request = { ...request, taxi: undefined };
             continue;
         }

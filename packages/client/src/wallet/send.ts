@@ -40,7 +40,7 @@ import {
     type TaxiInfo,
 } from "./context";
 import type { TaxiActivity } from "./activity";
-import { allowsMode, fareBasis, isCanonicalTxid, isHttpUrl, priceFare } from "./wire";
+import { MAX_SATS, allowsMode, fareBasis, isCanonicalTxid, isHttpUrl, priceFare } from "./wire";
 
 export type DirectTaxiMode = "recycle" | "purchase" | "sponsored";
 
@@ -374,7 +374,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
     const readPending = (network: string, senderKey: string): PendingTaxiRecord | undefined => {
         const key = pendingKey(network, senderKey);
         const raw = deps.storage.getItem(key);
-        if (!raw) return;
+        if (raw === null) return;
         try {
             const record = JSON.parse(raw) as PendingTaxiRecord;
             if (
@@ -390,9 +390,11 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 !Number.isSafeInteger(record.expectedVout) ||
                 record.expectedVout < 0 ||
                 typeof record.receiverAddress !== "string" ||
-                (record.assetId !== undefined && typeof record.assetId !== "string") ||
+                (record.assetId !== undefined &&
+                    (typeof record.assetId !== "string" || !record.assetId)) ||
                 typeof record.assetAmount !== "string" ||
-                !/^[1-9][0-9]*$/.test(record.assetAmount)
+                !/^[1-9][0-9]*$/.test(record.assetAmount) ||
+                (record.assetId === undefined && BigInt(record.assetAmount) > MAX_SATS)
             )
                 throw new Error("The stored record has the wrong shape");
             return record;

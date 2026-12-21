@@ -172,11 +172,18 @@ describe("native exact-out asset payment", () => {
             return true;
         });
         vi.useFakeTimers();
-        quoteAssetPayment.mockImplementation(async () =>
-            quoted({
-                assetPayment: { validUntil: Date.now() / 1000 + (confirmations < 2 ? 0.5 : 20) },
-            } as Partial<Quote>),
-        );
+        quoteAssetPayment.mockImplementation(async (_request, payment) => {
+            const mode = payment.carrier?.mode;
+            return quoted({
+                give: { amount: confirmations < 2 ? 1000n : 1200n },
+                assetPayment: {
+                    validUntil: Date.now() / 1000 + (confirmations < 2 ? 0.5 : 20),
+                    ...(mode && {
+                        carrier: { mode: mode === "recycleReceiver" ? "recycle_receiver" : mode },
+                    }),
+                },
+            });
+        });
         await payAssetRequest({ ...request, taxi: { url: "https://taxi.example" } }, deps);
         expect(quoteAssetPayment.mock.calls.map(([, payment]) => payment.carrier?.mode)).toEqual([
             "recycleReceiver",
@@ -184,6 +191,19 @@ describe("native exact-out asset payment", () => {
             "purchase",
         ]);
         expect(confirmPayment).toHaveBeenCalledTimes(3);
+        expect(confirmPayment.mock.calls[1][0]).toMatchObject({ refreshed: true });
+        expect(confirmPayment.mock.calls[1][0]).not.toHaveProperty("deliveryChanged");
+        expect(confirmPayment.mock.calls[2][0]).toEqual({
+            payAmountSats: 1200n,
+            assetId: request.assetId,
+            assetAmount: 500n,
+            refreshed: true,
+            deliveryChanged: true,
+        });
+        expect(acceptAssetPayment.mock.calls[0][0].give.amount).toBe(1200n);
+        expect(confirmPayment.mock.invocationCallOrder[2]).toBeLessThan(
+            acceptAssetPayment.mock.invocationCallOrder[0],
+        );
         expect(acceptAssetPayment).toHaveBeenCalledOnce();
     });
 });
