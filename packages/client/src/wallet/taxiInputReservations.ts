@@ -43,8 +43,13 @@ export const createTaxiInputReservations = (deps: TaxiInputReservationDeps) => {
 
     const readJournal = (key: string): TaxiInputReservation[] => {
         const raw = storage.getItem(key);
-        if (!raw) return [];
-        const entries: unknown = JSON.parse(raw);
+        if (raw === null) return [];
+        let entries: unknown;
+        try {
+            entries = JSON.parse(raw);
+        } catch (cause) {
+            throw new Error("Taxi payment recovery records are invalid", { cause });
+        }
         if (
             !Array.isArray(entries) ||
             entries.some(

@@ -176,6 +176,25 @@ describe("Taxi receiver input recovery", () => {
         ).resolves.toBeDefined();
     });
 
+    it.each(["", "{"])("fails closed for invalid journal %j", async (raw) => {
+        const { wallet, reserveVtxos } = setup();
+        await taxi.reserve(wallet, "regtest", server, "taxi-send:delivery", [outpoint]);
+        const key = storage.key(0)!;
+        storage.setItem(key, raw);
+        const writes = [vi.spyOn(storage, "setItem"), vi.spyOn(storage, "removeItem")];
+        for (const run of [
+            () => taxi.reconcile(wallet, "regtest", server),
+            () => taxi.reserve(wallet, "regtest", server, "taxi-send:delivery", [outpoint]),
+        ])
+            await expect(run()).rejects.toMatchObject({
+                message: "Taxi payment recovery records are invalid",
+                cause: expect.any(SyntaxError),
+            });
+        expect(writes.map((spy) => spy.mock.calls.length)).toEqual([0, 0]);
+        expect(reserveVtxos).toHaveBeenCalledOnce();
+        expect(storage.getItem(key)).toBe(raw);
+    });
+
     it("keeps recovery evidence when releasing the durable SDK hold fails", async () => {
         const { wallet, release, getVtxos } = setup();
         const hold = await taxi.reserveClaim(wallet, "regtest", server, offer, plan);

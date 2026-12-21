@@ -343,7 +343,7 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
             emitHeld(url);
         };
         const onClaims = ({ claims }: { claims: ReceiverClaim[] }) => {
-            if (stopped) return;
+            if (stopped || own.size === 0) return;
             for (const claim of claims) consider(url, taxis, client, claim).catch(reportError);
         };
         let unsubscribe = () => {};
@@ -359,6 +359,7 @@ export const watchReceiverClaims = (watch: ClaimWatch): (() => void) => {
                         if (stopped) return;
                         outage = false;
                         delay = FIRST_RETRY_MS;
+                        if (!own.size) return onHeld(snapshot.held, true);
                         // A snapshot is every active claim of its addresses, so a verified one it leaves out ended while the feed was down.
                         const listed = new Set(
                             snapshot.claims.map((claim) => claimKey(url, claim.transferId)),

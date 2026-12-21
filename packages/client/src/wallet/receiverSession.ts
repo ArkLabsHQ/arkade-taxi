@@ -201,6 +201,7 @@ export const watchSenderHeldSession = (args: WatchSenderHeldSessionArgs): (() =>
                 if (stopped) return;
                 const stop = watchReceiverClaims({
                     ...args.createWatch(url, senderKey),
+                    // The payee chose this URL. Subscribe only for sender holds without trusting its operator.
                     taxis: [{ network, url, operatorKey: "" }],
                     receiverAddresses: [],
                     senderKey,

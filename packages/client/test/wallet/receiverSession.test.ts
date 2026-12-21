@@ -70,7 +70,7 @@ interface Stream {
     addresses: readonly string[];
     senderKeys?: readonly string[];
     snapshot: (claims: ReceiverClaim[], held?: HeldWire[]) => void;
-    changed: (held: HeldWire[]) => void;
+    changed: (held: HeldWire[], claims?: ReceiverClaim[]) => void;
     closed: boolean;
 }
 
@@ -101,7 +101,7 @@ const fakeWatch = (urls: string[] = [TAXI], over: Partial<ClaimWatch> = {}) => {
                         senderKeys,
                         snapshot: (claims, entries) =>
                             onSnapshot({ claims, ...(entries ? { held: entries } : {}) }),
-                        changed: (entries) => onChanged({ claims: [], held: entries }),
+                        changed: (entries, claims = []) => onChanged({ claims, held: entries }),
                         closed: false,
                     };
                     streams.push(stream);
@@ -368,9 +368,23 @@ describe("watchSenderHeldSession", () => {
 
         const free = held("t7");
         const invented = held("t9");
-        const charging = held("t7", { fareSats: "5" });
-        streams.streams[0]!.changed([free, invented]);
+        const foreign = held("t7", { ownerKey: "08".repeat(32), updatedAt: 2 });
+        const receiver = held("t7", {
+            owner: "receiver",
+            ownerKey: undefined,
+            receiverAddress: OWN,
+            updatedAt: 3,
+        });
+        const inspected = vi.fn(() => "t7");
+        const unsolicited = Object.defineProperty({}, "transferId", {
+            get: inspected,
+        }) as ReceiverClaim;
+        streams.streams[0]!.snapshot([unsolicited], [free, invented, foreign, receiver]);
         expect(onHeld).toHaveBeenLastCalledWith(PAYEE, [free]);
+        streams.streams[0]!.changed([free], [unsolicited]);
+        expect(inspected).not.toHaveBeenCalled();
+
+        const charging = held("t7", { fareSats: "5" });
         expect(recordRelease).not.toHaveBeenCalled();
 
         streams.streams[0]!.changed([charging]);
