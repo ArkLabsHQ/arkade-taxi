@@ -589,6 +589,18 @@ describe("collecting what a Taxi holds for this wallet", () => {
         expect(calls(collect)).toBe(1);
     });
 
+    it("can resume after an acknowledged return never reaches the wallet", async () => {
+        const profile = browser();
+        const collect = vi.fn(async () => RELEASE);
+        const queue = tab(profile, collect, { onCollected: undefined });
+        queue.update(TAXI, [held()]);
+        await vi.waitFor(() => expect(journal(profile)).toMatchObject([{ phase: "submitted" }]));
+        await vi.advanceTimersByTimeAsync(
+            COLLECT_ORPHAN_MS + COLLECT_CAP_BACKOFF_MS + COLLECT_RETRY_MS,
+        );
+        expect(collect).toHaveBeenCalledTimes(2);
+    });
+
     it("runs one collect at a time across tabs", async () => {
         const profile = browser();
         const lock = mutex();

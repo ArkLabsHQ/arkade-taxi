@@ -1,3 +1,5 @@
+import type { HeldWire } from "@arkade-taxi/protocol";
+import { heldAssetId } from "./collect";
 import { ClientErrorCode, streamHealth, TaxiClient, TaxiError, type StreamHealth } from "../index";
 import { FIRST_RETRY_MS, MAX_RETRY_MS, MAX_TRANSFER_BATCH, feedClosed } from "../client";
 import { claimKey } from "./claims";
@@ -26,6 +28,7 @@ export interface TaxiActivity {
     lockupTxid?: string;
     claimTxid?: string;
     spentTxid?: string;
+    expectedReleaseTxid?: string;
     releaseTxid?: string;
     state: string;
     submissionPhase?: string;
@@ -96,7 +99,9 @@ export const isTaxiActivity = (value: unknown): value is TaxiActivity => {
         }) &&
         optional(r.destination, isText) &&
         optional(r.returnsTo, (to) => to === "sender" || to === "receiver") &&
-        [r.lockupTxid, r.claimTxid, r.spentTxid].every((txid) => optional(txid, isCanonicalTxid)) &&
+        [r.lockupTxid, r.claimTxid, r.spentTxid, r.releaseTxid, r.expectedReleaseTxid].every(
+            (txid) => optional(txid, isCanonicalTxid),
+        ) &&
         (r.state === "gone" || RANK.has(r.state as string)) &&
         [r.submissionPhase, r.failureCode, r.failureDetail].every((text) =>
             optional(text, isText),
@@ -104,6 +109,15 @@ export const isTaxiActivity = (value: unknown): value is TaxiActivity => {
         isTime(r.updatedAt) &&
         isTime(r.createdAt)
     );
+};
+
+// Older records may have invalid release metadata. Keep the underlying payment recoverable.
+const storedActivity = (r: Partial<TaxiActivity> | null): r is TaxiActivity => {
+    if (!r || typeof r !== "object") return false;
+    if (!optional(r.releaseTxid, isCanonicalTxid)) delete r.releaseTxid;
+    if (!optional(r.expectedReleaseTxid, isCanonicalTxid)) delete r.expectedReleaseTxid;
+    if (r.role === "sender" && r.releaseTxid !== r.expectedReleaseTxid) delete r.releaseTxid;
+    return isTaxiActivity(r);
 };
 
 export const taxiActivityKey = ({
@@ -204,6 +218,7 @@ export function mergeTaxiActivity<Row>(
 
 export class TaxiActivityStore {
     private version = 0;
+    private generation = 0;
     private readonly listeners = new Set<() => void>();
     private readonly inFlight = new Map<string, Promise<void>>();
     private readonly failing = new Set<string>();
@@ -223,7 +238,7 @@ export class TaxiActivityStore {
         try {
             const raw = this.options.storage.getItem(STORAGE_KEY);
             const stored: unknown = raw === null ? [] : JSON.parse(raw);
-            return Array.isArray(stored) ? stored.filter(isTaxiActivity) : [];
+            return Array.isArray(stored) ? stored.filter(storedActivity) : [];
         } catch {
             return [];
         }
@@ -262,13 +277,64 @@ export class TaxiActivityStore {
         }
     };
 
+    /** Bind the checked payout to the local payment before handing over the signature. */
+    readonly expectSenderRelease = (
+        network: string,
+        url: string,
+        held: HeldWire,
+        txid: string,
+    ): void => {
+        if (held.owner !== "sender") return;
+        const key = claimKey(url, held.transferId);
+        const find = () =>
+            this.read(network).find(
+                (r) => r.role === "sender" && claimKey(r.taxiUrl, r.transferId) === key,
+            );
+        const r = find();
+        if (!r) return;
+        if (
+            !isCanonicalTxid(txid) ||
+            r.releaseTxid ||
+            r.returnsTo === "receiver" ||
+            (r.assetId
+                ? heldAssetId(held) !== r.assetId || held.asset?.owedUnits !== r.units
+                : held.owedSats !== r.units) ||
+            this.read(network).some(
+                (other) =>
+                    other.expectedReleaseTxid === txid &&
+                    taxiActivityKey(other) !== taxiActivityKey(r),
+            )
+        )
+            throw new Error("Taxi return does not match the recorded payment");
+        this.record({ ...r, expectedReleaseTxid: txid });
+        if (find()?.expectedReleaseTxid !== txid)
+            throw new Error("Could not save the expected Taxi return");
+    };
+
+    /** Only the wallet's own output feed can confirm a sender payout, including after reload. */
+    readonly confirmSenderReleases = (
+        network: string,
+        coins: readonly { txid: string; vout: number }[],
+    ): void => {
+        for (const r of this.read(network)) {
+            const txid = r.expectedReleaseTxid;
+            if (
+                r.role === "sender" &&
+                !r.releaseTxid &&
+                isCanonicalTxid(txid) &&
+                coins.some((coin) => coin.txid === txid && coin.vout === 1)
+            )
+                this.record({ ...r, releaseTxid: txid });
+        }
+    };
+
     readonly recordRelease = (
         network: string,
         url: string,
         held: { owner: TaxiActivity["role"]; transferId: string },
         releaseTxid: string,
     ): void => {
-        if (!isCanonicalTxid(releaseTxid)) return;
+        if (held.owner === "sender" || !isCanonicalTxid(releaseTxid)) return;
         const record = this.read(network).find(
             (r) => r.role === held.owner && r.taxiUrl === url && r.transferId === held.transferId,
         );
@@ -299,6 +365,7 @@ export class TaxiActivityStore {
     };
 
     readonly forget = (): void => {
+        this.generation += 1;
         this.options.storage.removeItem(STORAGE_KEY);
         this.notify();
     };
@@ -309,8 +376,17 @@ export class TaxiActivityStore {
 
     readonly refresh = (r: TaxiActivity, client?: StatusClient): Promise<void> => {
         const key = taxiActivityKey(r);
-        const running = this.inFlight.get(key);
+        const generation = this.generation;
+        const identity = `${generation}\0${r.network}\0${key}\0${r.createdAt}`;
+        const running = this.inFlight.get(identity);
         if (running) return running;
+        const live = () =>
+            generation === this.generation
+                ? this.read(r.network).find(
+                      (record) =>
+                          taxiActivityKey(record) === key && record.createdAt === r.createdAt,
+                  )
+                : undefined;
         const run = Promise.resolve()
             .then(() => {
                 client ??= this.clientFor(r.taxiUrl);
@@ -319,11 +395,16 @@ export class TaxiActivityStore {
                     : client.status(r.transferId);
             })
             .then(
-                (status) => this.recordStatus(r, status),
+                (status) => {
+                    const record = live();
+                    if (record) this.recordStatus(record, status);
+                },
                 (error) => {
                     if (!(error instanceof TaxiError && error.code === "not_found")) throw error;
+                    const record = live();
+                    if (!record) return;
                     this.record({
-                        ...r,
+                        ...record,
                         state: "gone",
                         submissionPhase: undefined,
                         failureCode: undefined,
@@ -332,8 +413,10 @@ export class TaxiActivityStore {
                     });
                 },
             )
-            .finally(() => this.inFlight.delete(key));
-        this.inFlight.set(key, run);
+            .finally(() => {
+                if (this.inFlight.get(identity) === run) this.inFlight.delete(identity);
+            });
+        this.inFlight.set(identity, run);
         return run;
     };
 

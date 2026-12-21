@@ -404,6 +404,7 @@ export class HeldCollectQueue {
     /** Frees a coin a failing or stalled Taxi kept, and lets that Taxi take none for a while. */
     private async expire(key: string, slot: Slot): Promise<void> {
         this.expired.add(key);
+        slot.done = false;
         await this.free(key);
         slot.attempts = 0;
         if (this.expired.has(key)) this.cool(key, Date.now() + COLLECT_CAP_BACKOFF_MS);

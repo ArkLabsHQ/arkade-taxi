@@ -1,10 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TaxiClient } from "../../src/index";
-import { releaseTxidOf, TaxiActivityStore, type TaxiActivity } from "../../src/wallet/index";
+import { asset } from "@arkade-os/sdk";
+import { assetIdToWire, type HeldWire } from "@arkade-taxi/protocol";
+import { TaxiClient, TaxiError } from "../../src/index";
+import { taxiAssetId } from "../../src/lockup";
+import {
+    isTaxiActivity,
+    releaseTxidOf,
+    TaxiActivityStore,
+    type TaxiActivity,
+} from "../../src/wallet/index";
 import { FakeEventSource, jsonResponse, NOW } from "../fixtures";
 
 const TAXI = "https://taxi.example";
 const LOCKUP = "ab".repeat(32);
+const ASSET = asset.AssetId.create(`${"12".repeat(31)}34`, 7).toString();
 const activity = (over: Partial<TaxiActivity> = {}): TaxiActivity => ({
     role: "sender",
     network: "regtest",
@@ -16,6 +25,19 @@ const activity = (over: Partial<TaxiActivity> = {}): TaxiActivity => ({
     state: "locking",
     updatedAt: NOW,
     createdAt: NOW,
+    ...over,
+});
+const held = (over: Partial<HeldWire> = {}): HeldWire => ({
+    transferId: "tr_01",
+    owner: "sender",
+    ownerKey: "07".repeat(32),
+    state: "held",
+    owedSats: "50",
+    fareSats: "0",
+    neededSats: "0",
+    collectable: true,
+    expiresAt: NOW,
+    updatedAt: NOW,
     ...over,
 });
 const locking = (transferId = "tr_01") => ({ transferId, state: "locking", updatedAt: NOW });
@@ -59,6 +81,20 @@ const setup = (records: TaxiActivity[], connect: (source: FakeEventSource) => vo
 
 const settle = async () => {
     for (let i = 0; i < 10; i++) await new Promise((resolve) => setImmediate(resolve));
+};
+
+const pendingStatus = () => {
+    let resolve!: (status: unknown) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<unknown>((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    return {
+        resolve,
+        reject,
+        client: { status: () => promise, sponsoredStatus: () => promise } as never,
+    };
 };
 
 const heartbeats = (source: FakeEventSource, until = Infinity) => {
@@ -205,7 +241,7 @@ describe("TaxiActivityStore.watch", () => {
 });
 
 it("retains the release when a later status comes from a snapshot without it", () => {
-    const r = activity({ state: "recovered" });
+    const r = activity({ role: "receiver", state: "recovered" });
     const { store } = setup([r]);
     const held = { owner: r.role, transferId: r.transferId };
     store.recordRelease("regtest", TAXI, held, "ee".repeat(32));
@@ -219,4 +255,109 @@ it("retains the release when a later status comes from a snapshot without it", (
     expect(releaseTxidOf(stored)).toBe("ee".repeat(32));
     expect(store.isReleased("regtest", `${TAXI} tr_01`)).toBe(true);
     expect(store.isReleased("regtest", `${TAXI} tr_10`)).toBe(false);
+});
+
+it("confirms only the locally signed sender payout in the owner's wallet", () => {
+    const txid = "de".repeat(32);
+    const r = activity({ state: "recovered", releaseTxid: txid });
+    const { store } = setup([r]);
+    const entry = held();
+    store.recordRelease(r.network, TAXI, entry, txid);
+    const seen = [{ txid, vout: 1 }];
+    store.confirmSenderReleases(r.network, seen);
+    expect(store.read(r.network)[0]!.releaseTxid).toBeUndefined();
+    expect(() =>
+        store.expectSenderRelease(r.network, TAXI, held({ owedSats: "1" }), txid),
+    ).toThrow();
+    store.expectSenderRelease(r.network, TAXI, entry, txid);
+    const reopened = setup(store.read(r.network)).store;
+    reopened.confirmSenderReleases(r.network, [
+        { txid, vout: 0 },
+        { txid: LOCKUP, vout: 1 },
+    ]);
+    expect(reopened.read(r.network)[0]!.releaseTxid).toBeUndefined();
+    reopened.confirmSenderReleases(r.network, seen);
+    expect(reopened.read(r.network)[0]!.releaseTxid).toBe(txid);
+});
+
+it("rejects malformed release IDs but keeps the payment when reading old history", () => {
+    const txid = "ef".repeat(32);
+    const bad = "bad";
+    expect(isTaxiActivity(activity({ releaseTxid: bad }))).toBe(false);
+    expect(isTaxiActivity(activity({ expectedReleaseTxid: bad }))).toBe(false);
+    const { store } = setup([
+        activity({ releaseTxid: bad, expectedReleaseTxid: txid }),
+        activity({ transferId: "tr_02", releaseTxid: bad, expectedReleaseTxid: bad }),
+        activity({ transferId: "tr_03", releaseTxid: txid, expectedReleaseTxid: bad }),
+    ]);
+    expect(store.read("regtest")).toEqual([
+        activity({ expectedReleaseTxid: txid }),
+        activity({ transferId: "tr_02" }),
+        activity({ transferId: "tr_03" }),
+    ]);
+});
+
+it("binds an asset sender release to the recorded asset and units", () => {
+    const txid = "de".repeat(32);
+    const r = activity({ assetId: ASSET, units: "9", state: "recovered" });
+    const { store } = setup([r]);
+    const payout = (id: string, owedUnits: string) => {
+        const asset = { assetId: assetIdToWire(taxiAssetId(id)), owedUnits, fareUnits: "0" };
+        store.expectSenderRelease(r.network, TAXI, held({ asset }), txid);
+    };
+    const other = asset.AssetId.create("12".repeat(32), 7).toString();
+    expect(() => payout(other, "9")).toThrow(/does not match/);
+    expect(() => payout(ASSET, "8")).toThrow(/does not match/);
+    expect(store.read(r.network)[0]!.expectedReleaseTxid).toBeUndefined();
+    payout(ASSET, "9");
+    expect(store.read(r.network)[0]!.expectedReleaseTxid).toBe(txid);
+});
+
+it("does not recreate a record erased while its status refresh is in flight", async () => {
+    const r = activity();
+    const { store } = setup([r]);
+    const held = pendingStatus();
+    const refreshing = store.refresh(r, held.client);
+    store.forget();
+    held.resolve(locking());
+    await refreshing;
+    expect(store.read("regtest")).toEqual([]);
+
+    const other = setup([r]);
+    const gone = pendingStatus();
+    const otherRefresh = other.store.refresh(r, gone.client);
+    other.storage.delete("taxiActivity");
+    gone.reject(new TaxiError("not_found", "gone"));
+    await otherRefresh;
+    expect(other.store.read("regtest")).toEqual([]);
+});
+
+it("applies a held refresh to the live record and starts a fresh one after forget", async () => {
+    const r = activity({ role: "receiver", state: "locked" });
+    const { store } = setup([r]);
+    const held = pendingStatus();
+    const refreshing = store.refresh(r, held.client);
+    store.recordRelease(
+        "regtest",
+        TAXI,
+        { owner: "receiver", transferId: r.transferId },
+        "ee".repeat(32),
+    );
+    held.resolve({ transferId: r.transferId, state: "recovered", updatedAt: NOW + 1 });
+    await refreshing;
+    const [stored] = store.read("regtest");
+    expect(releaseTxidOf(stored)).toBe("ee".repeat(32));
+    expect(stored.state).toBe("recovered");
+
+    const old = pendingStatus();
+    const oldRefresh = store.refresh(stored, old.client);
+    store.forget();
+    store.record(r);
+    const fresh = pendingStatus();
+    const freshRefresh = store.refresh(r, fresh.client);
+    expect(freshRefresh).not.toBe(oldRefresh);
+    old.resolve({ transferId: r.transferId, state: "recovered", updatedAt: NOW + 2 });
+    fresh.resolve({ ...locking(), state: "locked" });
+    await Promise.all([oldRefresh, freshRefresh]);
+    expect(store.read("regtest")).toEqual([r]);
 });
