@@ -96,6 +96,7 @@ export class UnreadableTaxiPayment extends Error {
     constructor(
         readonly key: string,
         cause: unknown,
+        readonly snapshot?: () => string,
     ) {
         super("Stored Taxi payment is invalid; new payments are blocked", { cause });
         this.name = "UnreadableTaxiPayment";
@@ -396,7 +397,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 throw new Error("The stored record has the wrong shape");
             return record;
         } catch (cause) {
-            throw new UnreadableTaxiPayment(key, cause);
+            throw new UnreadableTaxiPayment(key, cause, () => raw);
         }
     };
 

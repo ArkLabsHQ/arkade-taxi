@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaxiClient } from "../../src/index";
-import { TaxiActivityStore, type TaxiActivity } from "../../src/wallet/index";
+import { releaseTxidOf, TaxiActivityStore, type TaxiActivity } from "../../src/wallet/index";
 import { FakeEventSource, jsonResponse, NOW } from "../fixtures";
 
 const TAXI = "https://taxi.example";
@@ -202,4 +202,21 @@ describe("TaxiActivityStore.watch", () => {
             ["other.example", 1],
         ]);
     });
+});
+
+it("retains the release when a later status comes from a snapshot without it", () => {
+    const r = activity({ state: "recovered" });
+    const { store } = setup([r]);
+    const held = { owner: r.role, transferId: r.transferId };
+    store.recordRelease("regtest", TAXI, held, "ee".repeat(32));
+    store.recordStatus(r, {
+        transferId: r.transferId,
+        state: "recovered",
+        updatedAt: r.updatedAt + 1,
+    } as never);
+    const [stored] = store.read("regtest");
+    expect(stored.updatedAt).toBe(r.updatedAt + 1);
+    expect(releaseTxidOf(stored)).toBe("ee".repeat(32));
+    expect(store.isReleased("regtest", `${TAXI} tr_01`)).toBe(true);
+    expect(store.isReleased("regtest", `${TAXI} tr_10`)).toBe(false);
 });

@@ -2,12 +2,16 @@
 
 Import wallet orchestration from `@arkade-taxi/client/wallet`. The root client entry retains its low-level protocol and verification API. The wallet entry provides verified sends, sequential receiver claims, Bitcoin-to-asset RFQ routing and persisted activity.
 
+- `planAssetSend` and `planSubdustSend` choose a delivery from the request and verified offers. Use `planAssetRequest` and `planBitcoinRequest` with a fresh check of the receiver's available coins.
+- `createTaxiInputReservations` binds a synchronous storage adapter to the SDK wallet. Use its `reserve` and `reserveClaim` for direct payments and claims. Pass `collectReservations(wallet, network, serverUrl)` to `HeldCollectQueue` for the separate collection journal.
+- `checkTaxiPayments` checks both the sender and asset payment journals. Block new payments until it reports `clear`. Cancel the check when the wallet changes.
+- `watchReceiverSession` subscribes to wallet and renewal addresses. Use `watchSenderHeldSession` for previous destinations outside the trusted receiver list. It accepts only free releases of recorded transfers. Dispose both watches on lock or wallet change.
 - `createTaxiSender` takes trusted Arkade context, the server checkpoint script, storage, fresh unreserved coins and transaction coordination. `reserveInputs` must durably exclude selected inputs from every wallet spend before signing. Key the hold by wallet/network, Taxi and `record.transferId`: repeated calls for the same transfer and exact inputs must reacquire its existing hold across retries and restarts. Reject changed inputs under that key. Its journal precedes submission and retains uncertain payments for reconciliation.
 - Sender and claim reservation adapters release without a txid only for a proven unsent attempt. A release carrying the successful txid must retain the hold until every selected input is observed spent. Never release an ambiguous submission on a timeout or tab closure.
 - `createClaimWatch` verifies configured server and operator keys before exposing offers.
 - `TaxiClaimQueue` coordinates claims against fresh unreserved coins. Free verified claims are automatic with coordination enabled; paid claims require `claim(key)`. `setActive(false)` revokes in-flight authorization, and `dispose()` revokes the departed wallet context.
 - `TaxiActivityStore` persists and reconciles activity without turning a history failure into a payment failure.
-- `payAssetRequest` negotiates receiver-paid carriers, falls back before funding and preserves uncertain funding results.
+- `payAssetRequest` negotiates receiver-paid carriers, falls back before funding and preserves uncertain funding results. Supply the quote, confirmation and acceptance callbacks from the swap client and UI. Acceptance gets the exact quote object the user confirmed.
 
 Pending-send recovery keeps the original `PendingTaxiRecord` and uses the same wallet, network, Taxi and durable reservation adapter. Restore the hold from `record.attempt.senderInputs`, then call `resumePendingDirectTaxi(wallet, network, transferId)` to reconcile the original transfer under the payment lock. Missing reservation support rejects recovery before submission; restore the adapter and retry that same record. A record without its original authorization can only observe the original transfer's status. Do not clear an uncertain record or create a replacement payment to bypass this guard.
 
