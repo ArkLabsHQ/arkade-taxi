@@ -99,7 +99,9 @@ export const isTaxiActivity = (value: unknown): value is TaxiActivity => {
         }) &&
         optional(r.destination, isText) &&
         optional(r.returnsTo, (to) => to === "sender" || to === "receiver") &&
-        [r.lockupTxid, r.claimTxid, r.spentTxid].every((txid) => optional(txid, isCanonicalTxid)) &&
+        [r.lockupTxid, r.claimTxid, r.spentTxid, r.releaseTxid, r.expectedReleaseTxid].every(
+            (txid) => optional(txid, isCanonicalTxid),
+        ) &&
         (r.state === "gone" || RANK.has(r.state as string)) &&
         [r.submissionPhase, r.failureCode, r.failureDetail].every((text) =>
             optional(text, isText),
@@ -107,6 +109,15 @@ export const isTaxiActivity = (value: unknown): value is TaxiActivity => {
         isTime(r.updatedAt) &&
         isTime(r.createdAt)
     );
+};
+
+// Older records may have invalid release metadata. Keep the underlying payment recoverable.
+const storedActivity = (r: Partial<TaxiActivity> | null): r is TaxiActivity => {
+    if (!r || typeof r !== "object") return false;
+    if (!optional(r.releaseTxid, isCanonicalTxid)) delete r.releaseTxid;
+    if (!optional(r.expectedReleaseTxid, isCanonicalTxid)) delete r.expectedReleaseTxid;
+    if (r.role === "sender" && r.releaseTxid !== r.expectedReleaseTxid) delete r.releaseTxid;
+    return isTaxiActivity(r);
 };
 
 export const taxiActivityKey = ({
@@ -227,11 +238,7 @@ export class TaxiActivityStore {
         try {
             const raw = this.options.storage.getItem(STORAGE_KEY);
             const stored: unknown = raw === null ? [] : JSON.parse(raw);
-            const records = Array.isArray(stored) ? stored.filter(isTaxiActivity) : [];
-            for (const r of records)
-                if (r.role === "sender" && r.releaseTxid !== r.expectedReleaseTxid)
-                    delete r.releaseTxid;
-            return records;
+            return Array.isArray(stored) ? stored.filter(storedActivity) : [];
         } catch {
             return [];
         }

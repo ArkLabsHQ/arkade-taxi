@@ -403,6 +403,37 @@ describe("watchSenderHeldSession", () => {
         expect(onHeld).toHaveBeenLastCalledWith(PAYEE, []);
     });
 
+    it("keeps watching a missing entry until the local sender release is confirmed", async () => {
+        const streams = fakeWatch([PAYEE]);
+        const onHeld = vi.fn();
+        const records = [activity()];
+        const stop = watchSenderHeldSession({
+            network: "regtest",
+            urls: [PAYEE],
+            wallet: wallet(),
+            createWatch: () => streams.watch,
+            readActivity: () => records,
+            recordRelease: () => {},
+            onHeld,
+        });
+        await settle();
+        const stream = streams.streams[0]!;
+
+        stream.snapshot([], [held("t7")]);
+        expect(stream.closed).toBe(false);
+        stream.snapshot([], []);
+        await settle();
+        expect(stream.closed).toBe(false);
+        expect(onHeld).toHaveBeenLastCalledWith(PAYEE, []);
+
+        const releaseTxid = "ab".repeat(32);
+        records[0] = activity({ expectedReleaseTxid: releaseTxid, releaseTxid });
+        stream.snapshot([], []);
+        await settle();
+        expect(stream.closed).toBe(true);
+        stop();
+    });
+
     it("opens one watch per Taxi and clears every URL on disposal", async () => {
         const streams = new Map([PAYEE, OTHER].map((url) => [url, fakeWatch([url])]));
         const onHeld = vi.fn();
