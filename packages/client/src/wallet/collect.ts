@@ -56,6 +56,20 @@ export class CollectSent extends Error {
     }
 }
 
+export const heldAssetId = (entry: HeldWire): string | undefined => {
+    try {
+        return (
+            entry.asset &&
+            sdkAssetId({
+                txid: hex.decode(entry.asset.assetId.txid),
+                groupIndex: entry.asset.assetId.groupIndex,
+            })
+        );
+    } catch {
+        return undefined;
+    }
+};
+
 /** Free to its owner: no sats fare, and any asset fare is zero. */
 export const isFreeHeld = (held: HeldWire): boolean =>
     held.fareSats === "0" && (held.asset?.fareUnits ?? "0") === "0";
@@ -110,6 +124,7 @@ export async function collectHeld(args: {
     held: HeldWire;
     coin: ExtendedVirtualCoin;
     identity: Identity;
+    beforeSubmit?: (txid: string) => void;
 }): Promise<string> {
     const { client, held, coin, identity } = args;
     if (!held.collectable) refuse(`transfer ${held.transferId} is not collectable`);
@@ -163,8 +178,11 @@ export async function collectHeld(args: {
         expected: sealed,
         bindings: [{ inputIndex: last, identity }],
     });
+    args.beforeSubmit?.(ark.id);
     try {
-        return (await client.completeCollect(held.transferId, graph.graphId, signed)).txid;
+        const { txid } = await client.completeCollect(held.transferId, graph.graphId, signed);
+        if (txid !== ark.id) refuse("the receipt does not name the signed release");
+        return txid;
     } catch (error) {
         throw new CollectSent(error);
     }

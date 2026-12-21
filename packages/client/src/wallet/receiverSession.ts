@@ -1,10 +1,9 @@
 import { toXOnlySignerHex, type IWallet } from "@arkade-os/sdk";
 import { hex } from "@scure/base";
 import type { HeldWire } from "@arkade-taxi/protocol";
-import { sdkAssetId } from "../index";
 import { releaseTxidOf, type RememberedTaxi, type TaxiActivity } from "./activity";
 import { watchReceiverClaims, type ClaimWatch } from "./claims";
-import { isFreeHeld } from "./collect";
+import { heldAssetId, isFreeHeld } from "./collect";
 import { isCanonicalTxid } from "./wire";
 
 export type ReceiverWallet = Pick<IWallet, "getAddress" | "identity" | "getContractManager">;
@@ -55,20 +54,6 @@ const boundedSats = (value: string): boolean => {
     }
 };
 
-const assetOf = (entry: HeldWire): string | undefined => {
-    try {
-        return (
-            entry.asset &&
-            sdkAssetId({
-                txid: hex.decode(entry.asset.assetId.txid),
-                groupIndex: entry.asset.assetId.groupIndex,
-            })
-        );
-    } catch {
-        return undefined;
-    }
-};
-
 export interface AcceptHeldEntriesArgs {
     network: string;
     url: string;
@@ -96,13 +81,21 @@ export const acceptHeldEntries = ({
                 candidate.taxiUrl === url &&
                 candidate.transferId === entry.transferId,
         );
-        const id = assetOf(entry);
+        const id = heldAssetId(entry);
         return id !== undefined && record?.assetId === id;
     };
-    const accepted = entries.filter(
-        (entry) =>
-            [entry.owedSats, entry.fareSats, entry.neededSats].every(boundedSats) && named(entry),
-    );
+    const accepted = entries
+        .filter(
+            (entry) =>
+                [entry.owedSats, entry.fareSats, entry.neededSats].every(boundedSats) &&
+                named(entry),
+        )
+        .map((entry) => {
+            if (entry.owner !== "sender" || !entry.releaseTxid) return entry;
+            const copy = { ...entry };
+            delete copy.releaseTxid;
+            return copy;
+        });
     for (const entry of accepted)
         if (isCanonicalTxid(entry.releaseTxid))
             recordRelease(network, url, entry, entry.releaseTxid);
@@ -224,11 +217,7 @@ export const watchSenderHeldSession = (args: WatchSenderHeldSessionArgs): (() =>
                         });
                         const open = [...sent].some((id) => {
                             const entry = entries.find((listed) => listed.transferId === id);
-                            return (
-                                !entry ||
-                                (isFreeHeld(entry) &&
-                                    (entry.state === "held" || entry.state === "releasing"))
-                            );
+                            return !entry || isFreeHeld(entry);
                         });
                         if (!open) queueMicrotask(() => stop());
                     },

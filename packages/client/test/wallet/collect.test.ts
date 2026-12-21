@@ -191,7 +191,9 @@ const taxi = (
             checkpoints: [...graph.checkpoints],
             payoutSats: over.payout ?? payout.toString(),
         })),
-        completeCollect: vi.fn(async () => ({ txid: "ee".repeat(32) })),
+        completeCollect: vi.fn(async () => ({
+            txid: Transaction.fromPSBT(base64.decode(graph.arkTx)).id,
+        })),
     };
 };
 
@@ -200,19 +202,37 @@ const identity = SingleKey.fromPrivateKey(OWNER);
 describe("collectHeld", () => {
     it("signs only its own coin and its checkpoint, then completes", async () => {
         const client = taxi(release(coin()));
-        await expect(collectHeld({ client, held: held(), coin: coin(), identity })).resolves.toBe(
-            "ee".repeat(32),
-        );
+        const beforeSubmit = vi.fn();
+        const txid = await collectHeld({
+            client,
+            held: held(),
+            coin: coin(),
+            identity,
+            beforeSubmit,
+        });
+        expect(beforeSubmit).toHaveBeenCalledWith(txid);
+        expect(beforeSubmit).toHaveBeenCalledBefore(client.completeCollect);
         const [, , signed] = client.completeCollect.mock.calls[0]! as unknown as [
             string,
             string,
             { arkTx: string; checkpoints: string[] },
         ];
         const tx = Transaction.fromPSBT(base64.decode(signed.arkTx));
+        expect(txid).toBe(tx.id);
         expect(tx.getInput(0).tapScriptSig ?? []).toHaveLength(0);
         expect(tx.getInput(1).tapScriptSig).toHaveLength(1);
         const checkpoint = Transaction.fromPSBT(base64.decode(signed.checkpoints[1]!));
         expect(checkpoint.getInput(0).tapScriptSig).toHaveLength(1);
+    });
+
+    it("keeps an ambiguous submission when the Taxi substitutes the release id", async () => {
+        const client = taxi(release(coin()));
+        client.completeCollect.mockResolvedValueOnce({ txid: "ee".repeat(32) });
+        await expect(
+            collectHeld({ client, held: held(), coin: coin(), identity }),
+        ).rejects.toMatchObject({
+            mayHaveSubmitted: true,
+        });
     });
 
     it("signs when the payout returns the coin's units", async () => {
