@@ -1,5 +1,6 @@
 import { ClientErrorCode, streamHealth, TaxiClient, TaxiError, type StreamHealth } from "../index";
 import { FIRST_RETRY_MS, MAX_RETRY_MS, MAX_TRANSFER_BATCH, feedClosed } from "../client";
+import { claimKey } from "./claims";
 import { boundedFetch } from "./context";
 import { DECIMAL, isCanonicalTxid, isHttpUrl, isTransferId } from "./wire";
 
@@ -25,6 +26,7 @@ export interface TaxiActivity {
     lockupTxid?: string;
     claimTxid?: string;
     spentTxid?: string;
+    releaseTxid?: string;
     state: string;
     submissionPhase?: string;
     failureCode?: string;
@@ -150,8 +152,55 @@ const withinCap = (records: TaxiActivity[]): TaxiActivity[] => {
 
 export const taxiActivityTxids = (r: TaxiActivity): string[] => {
     const locked = (RANK.get(r.state) ?? 0) >= 2 && r.state !== "expired";
-    return [locked ? r.lockupTxid : undefined, r.claimTxid, r.spentTxid].filter(isCanonicalTxid);
+    return [locked ? r.lockupTxid : undefined, r.claimTxid, r.spentTxid, r.releaseTxid].filter(
+        isCanonicalTxid,
+    );
 };
+
+export const releaseTxidOf = (r: TaxiActivity): string | undefined =>
+    isCanonicalTxid(r.releaseTxid) ? r.releaseTxid : undefined;
+
+export const taxiPaymentTxids = (record: TaxiActivity): string[] =>
+    (record.role === "sender"
+        ? [
+              record.lockupTxid,
+              ["refunded", "recovered"].includes(record.state) ? record.spentTxid : undefined,
+          ]
+        : [record.claimTxid, record.spentTxid]
+    ).filter((id): id is string => Boolean(id));
+
+/** Join only the wallet owner's transactions. A release pays an existing transfer. */
+export function mergeTaxiActivity<Row>(
+    rows: readonly Row[],
+    records: readonly TaxiActivity[],
+    view: {
+        transactions: (row: Row) => { txids: readonly string[]; releaseCandidate?: string };
+        attach: (row: Row, record: TaxiActivity) => Row;
+        standalone: (record: TaxiActivity) => Row;
+    },
+): Row[] {
+    const releases = new Set(records.map(releaseTxidOf).filter(isCanonicalTxid));
+    const output: Row[] = [];
+    const positions = new Map<string, number[]>();
+    for (const row of rows) {
+        const { txids, releaseCandidate } = view.transactions(row);
+        if (releaseCandidate && releases.has(releaseCandidate)) continue;
+        for (const id of new Set(txids)) {
+            if (!id) continue;
+            const indices = positions.get(id);
+            if (indices) indices.push(output.length);
+            else positions.set(id, [output.length]);
+        }
+        output.push(row);
+    }
+    for (const record of records) {
+        const ids = taxiPaymentTxids(record);
+        const matches = new Set(ids.flatMap((id) => positions.get(id) ?? []));
+        for (const i of matches) output[i] = view.attach(output[i], record);
+        if (!matches.size) output.push(view.standalone(record));
+    }
+    return output;
+}
 
 export class TaxiActivityStore {
     private version = 0;
@@ -213,6 +262,22 @@ export class TaxiActivityStore {
         }
     };
 
+    readonly recordRelease = (
+        network: string,
+        url: string,
+        held: { owner: TaxiActivity["role"]; transferId: string },
+        releaseTxid: string,
+    ): void => {
+        if (!isCanonicalTxid(releaseTxid)) return;
+        const record = this.read(network).find(
+            (r) => r.role === held.owner && r.taxiUrl === url && r.transferId === held.transferId,
+        );
+        if (record && record.releaseTxid !== releaseTxid) this.record({ ...record, releaseTxid });
+    };
+    readonly isReleased = (network: string, key: string): boolean =>
+        this.read(network).some(
+            (r) => claimKey(r.taxiUrl, r.transferId) === key && !!releaseTxidOf(r),
+        );
     readonly recordStatus = (r: TaxiActivity, status: Status): void => {
         if (status.transferId !== r.transferId) return;
         if (r.role === "sender" && status.outpoint && status.outpoint.txid !== r.lockupTxid) return;

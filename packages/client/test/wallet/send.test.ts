@@ -21,6 +21,7 @@ import {
     PendingDirectTaxi,
     probeBitcoinTaxi,
     ReturnedDirectTaxi,
+    taxiSendTarget,
     UnreadableTaxiPayment,
     type ArkadeContext,
     type TaxiSenderDependencies,
@@ -378,6 +379,23 @@ describe("sender round trips", () => {
                 "regtest",
             );
             expect(restored?.record).toEqual(pending.record);
+            const amount = 9_007_199_254_740_993n;
+            const read = (assetId?: string) => {
+                const raw = JSON.stringify({
+                    ...pending.record,
+                    assetId,
+                    assetAmount: String(amount),
+                });
+                return sender({ storage: { ...storage, getItem: () => raw } }).getPendingDirectTaxi(
+                    wallet,
+                    "regtest",
+                );
+            };
+            await expect(read("")).rejects.toBeInstanceOf(UnreadableTaxiPayment);
+            if (mode === "recycle")
+                await expect(read()).rejects.toBeInstanceOf(UnreadableTaxiPayment);
+            else
+                expect(taxiSendTarget((await read(ASSET))!.record).assets?.[0].amount).toBe(amount);
             await expect(drive(restored!.resume())).resolves.toBe(pending.record.expectedTxid);
             expect(reserve).toHaveBeenCalledTimes(2);
             expect(acquisitions).toBe(1);
@@ -593,11 +611,11 @@ describe("sender round trips", () => {
 });
 
 describe("the payment journal", () => {
-    it("names the storage key of a journal it cannot read", async () => {
+    it.each(["", "{"])("names the storage key of a journal it cannot read (%j)", async (raw) => {
         const key = `directTaxiPending:regtest:${hex.encode(await senderIdentity.xOnlyPublicKey())}`;
         const service = sender({
             storage: {
-                getItem: (k) => (k === key ? "{" : null),
+                getItem: (k) => (k === key ? raw : null),
                 setItem: () => {},
                 removeItem: () => {},
             },
@@ -610,5 +628,6 @@ describe("the payment journal", () => {
             key,
             message: "Stored Taxi payment is invalid; new payments are blocked",
         });
+        expect((error as UnreadableTaxiPayment).snapshot?.()).toBe(raw);
     });
 });
