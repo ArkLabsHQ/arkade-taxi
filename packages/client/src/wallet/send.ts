@@ -468,7 +468,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 !status.spentTxid &&
                 (!status.submissionPhase || status.submissionPhase === "failed")
             ) {
-                // The row goes only once the coins are free, so a failed release leaves a resume to free them.
+                // The record stays until the coins are free, so the next resume retries a failed release.
                 if (await releaseInputs(reservation)) clearPending(record);
                 throw new ReturnedDirectTaxi(
                     record,

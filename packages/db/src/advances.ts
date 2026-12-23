@@ -1166,7 +1166,8 @@ export class AdvanceRepository {
                     return "disagreement" as const;
                 }
                 // The reclaim this row prepared is the spend being observed, so the
-                // reply it never received is recorded by the observation itself.
+                // observation records the reply that was lost. Its own time stands in
+                // for the submission time, which nobody knows.
                 const lostReply =
                     current.recoveryPhase === "prepared" &&
                     current.recoveryExpectedTxid === spentTxid;
