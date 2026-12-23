@@ -1165,6 +1165,12 @@ export class AdvanceRepository {
                     );
                     return "disagreement" as const;
                 }
+                // The reclaim this row prepared is the spend being observed, so the
+                // observation records the reply that was lost. Its own time stands in
+                // for the submission time, which nobody knows.
+                const lostReply =
+                    current.recoveryPhase === "prepared" &&
+                    current.recoveryExpectedTxid === spentTxid;
                 const changed = this.#db
                     .prepare(
                         `UPDATE advances SET state = ?, spent_txid = ?, last_observed_at = ?,
@@ -1173,6 +1179,9 @@ export class AdvanceRepository {
                          observation_stable_tip_height = NULL, observation_stable_count = 0,
                          recovery_lease_owner = NULL, recovery_lease_token = NULL,
                          recovery_lease_until = NULL, recovery_next_attempt_at = NULL,
+                         recovery_phase = COALESCE(?, recovery_phase),
+                         recovery_txid = COALESCE(?, recovery_txid),
+                         recovery_submitted_at = COALESCE(?, recovery_submitted_at),
                          failure_code = NULL, failure_detail = NULL, updated_at = max(updated_at, ?)
                          WHERE id = ? AND state = ? AND spent_txid IS NULL`,
                     )
@@ -1182,6 +1191,9 @@ export class AdvanceRepository {
                         at,
                         tip.hash,
                         tip.height,
+                        lostReply ? "submitted" : null,
+                        lostReply ? spentTxid : null,
+                        lostReply ? at : null,
                         at,
                         id,
                         expectedState,

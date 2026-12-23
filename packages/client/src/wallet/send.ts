@@ -273,8 +273,9 @@ export interface TaxiSenderDependencies {
     /**
      * Persist the exact input hold before signing. Scope transferId to this wallet/Taxi;
      * reacquire the same hold idempotently across retries and restarts, rejecting changed inputs.
-     * Release only on proven non-submission or verified spent inputs. After confirmation,
-     * release failures go to onHistoryError without replacing the successful payment result.
+     * A release without a txid means the lockup can never land; one with its txid keeps each
+     * input held until it is seen spent. A failed release goes to onHistoryError and never
+     * replaces the payment's own outcome.
      */
     reserveInputs?: (
         wallet: IWallet,
@@ -288,7 +289,7 @@ export interface TaxiSenderDependencies {
         activity: TaxiActivity,
         status: Awaited<ReturnType<TaxiClient["status"]>>,
     ) => void;
-    /** Reports history and reservation-release failures without changing a confirmed payment. */
+    /** Reports history and reservation-release failures, which never change the payment's outcome. */
     onHistoryError?: (error: unknown) => void;
 }
 
@@ -358,14 +359,15 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
     };
     const releaseInputs = async (
         reservation: { release(txid?: string): void | Promise<void> } | undefined,
-        txid: string,
-    ): Promise<string> => {
+        txid?: string,
+    ): Promise<boolean> => {
         try {
             await reservation?.release(txid);
+            return true;
         } catch (error) {
             reportHistoryError(error);
+            return false;
         }
-        return txid;
     };
 
     const pendingKey = (network: string, senderKey: string) =>
@@ -423,6 +425,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
     const waitForSettlement = async (
         record: PendingTaxiRecord,
         client: TaxiClient,
+        reservation: { release(txid?: string): void | Promise<void> } | undefined,
         submit?: () => Promise<void>,
         wallet?: IWallet,
         feed?: StatusFeed,
@@ -450,6 +453,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 ["locked", "recycled", "purchased", "recovered", "refunded"].includes(status.state)
             ) {
                 clearPending(record);
+                await releaseInputs(reservation, record.expectedTxid);
                 if (status.state === "refunded") throw new ReturnedDirectTaxi(record);
                 if (status.state === "recovered")
                     throw new ReturnedDirectTaxi(
@@ -462,12 +466,15 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 status.state === "expired" &&
                 !status.outpoint &&
                 !status.spentTxid &&
-                !status.submissionPhase
+                (!status.submissionPhase || status.submissionPhase === "failed")
             ) {
-                clearPending(record);
+                // The record stays until the coins are free, so the next resume retries a failed release.
+                if (await releaseInputs(reservation)) clearPending(record);
                 throw new ReturnedDirectTaxi(
                     record,
-                    "Taxi quote expired before payment submission; no payment was sent.",
+                    status.submissionPhase === "failed"
+                        ? "A coin of this payment was spent elsewhere, so the Taxi dropped it; no payment was sent."
+                        : "Taxi quote expired before payment submission; no payment was sent.",
                 );
             }
             // A failure code on any other phase is a retry the Taxi has scheduled.
@@ -542,6 +549,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
         return waitForSettlement(
             record,
             client,
+            reservation,
             async () => {
                 if (!attempt)
                     throw new Error("The original Taxi payment authorization is unavailable");
@@ -627,9 +635,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
             },
             wallet,
             feed,
-        )
-            .then((txid) => releaseInputs(reservation, txid))
-            .finally(() => feed?.close());
+        ).finally(() => feed?.close());
     };
 
     const restorePending = (record: PendingTaxiRecord, wallet: IWallet) =>
@@ -927,7 +933,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
             };
             journalDirectTaxi(record);
         } catch (error) {
-            await reservation.release();
+            await releaseInputs(reservation);
             throw error;
         }
         const submit = async () => {
@@ -949,15 +955,9 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 await submit();
             } catch (cause) {
                 if (!(cause instanceof TaxiError && cause.code === "not_ready")) throw cause;
-                return await releaseInputs(
-                    reservation,
-                    await waitForSettlement(record, client, submit, wallet, feed),
-                );
+                return await waitForSettlement(record, client, reservation, submit, wallet, feed);
             }
-            return await releaseInputs(
-                reservation,
-                await waitForSettlement(record, client, undefined, wallet, feed),
-            );
+            return await waitForSettlement(record, client, reservation, undefined, wallet, feed);
         } catch (cause) {
             if (cause instanceof ReturnedDirectTaxi || cause instanceof FailedDirectTaxi)
                 throw cause;

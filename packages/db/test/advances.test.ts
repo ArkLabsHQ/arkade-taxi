@@ -1130,3 +1130,113 @@ describe("sponsored locktime sentinel", () => {
         expect(repo.get("sp-sentinel")?.locktime).toBe(500_000_000n);
     });
 });
+
+describe("a lost reclaim reply", () => {
+    const RECLAIM = "12".repeat(32);
+    const SUBMITTED_AT = 1_757_000_400;
+    const OBSERVED_AT = 1_757_000_500;
+
+    const reclaiming = (database: Database): AdvanceRepository => {
+        const store = new AdvanceRepository(database, { custodyWindowSeconds: 8_640_000 });
+        store.insert(
+            advance({
+                state: "recovering",
+                outpoint: { txid: "ef".repeat(32), vout: 0 },
+                recoveryPhase: "prepared",
+                recoveryGraphDigest: "11".repeat(32),
+                recoveryExpectedTxid: RECLAIM,
+                recoveryPreparedArkTx: "prepared-recovery",
+                recoveryPreparedCheckpoints: ["checkpoint"],
+                recoveryLeaseOwner: "worker",
+                recoveryLeaseToken: "token",
+                recoveryLeaseUntil: 1_757_000_600,
+            }),
+        );
+        return store;
+    };
+
+    const observe = (store: AdvanceRepository, spentTxid = RECLAIM): void => {
+        expect(
+            store.recordSpendObservation(
+                "adv-1",
+                "recovering",
+                "recovered",
+                spentTxid,
+                OBSERVED_AT,
+                { hash: "34".repeat(32), height: 700_000 },
+            ),
+        ).toBe("recorded");
+    };
+
+    const row = (database: Database): Record<string, unknown> =>
+        database
+            .prepare<[], Record<string, unknown>>("SELECT * FROM advances WHERE id = 'adv-1'")
+            .get()!;
+
+    it("settles by observation into the same row as a reply that arrived", () => {
+        const answered = new DatabaseCtor(":memory:");
+        try {
+            migrate(answered);
+            const store = reclaiming(answered);
+            store.recordRecoveryResponse("adv-1", "worker", "token", RECLAIM, SUBMITTED_AT);
+            observe(store);
+            observe(reclaiming(db));
+
+            const { recovery_submitted_at: answeredAt, ...answeredRow } = row(answered);
+            const { recovery_submitted_at: lostAt, ...lostRow } = row(db);
+            expect(lostRow).toEqual(answeredRow);
+            expect(answeredAt).toBe(SUBMITTED_AT);
+            expect(lostAt).toBe(OBSERVED_AT);
+        } finally {
+            answered.close();
+        }
+    });
+
+    it("settles a row whose worker recorded the lost reply as a failed attempt", () => {
+        const store = reclaiming(db);
+        store.recordRecoveryAttemptFailure(
+            "adv-1",
+            "worker",
+            "token",
+            "recovery_submission_pending_unfinalized",
+            "the covenant is spent by this reclaim, whose payout is not indexed yet",
+            SUBMITTED_AT,
+            SUBMITTED_AT + 30,
+        );
+        observe(store);
+        expect(row(db)).toMatchObject({
+            state: "recovered",
+            recovery_phase: "submitted",
+            recovery_txid: RECLAIM,
+            recovery_submitted_at: OBSERVED_AT,
+            recovery_attempts: 1,
+            recovery_last_attempt_at: SUBMITTED_AT,
+            recovery_next_attempt_at: null,
+            failure_code: null,
+        });
+    });
+
+    it("stays prepared when another transaction spent the lockup", () => {
+        observe(reclaiming(db), "56".repeat(32));
+        expect(row(db)).toMatchObject({
+            state: "recovered",
+            recovery_phase: "prepared",
+            recovery_txid: null,
+            recovery_submitted_at: null,
+        });
+    });
+
+    it("keeps a permanent failure on record when the reclaim landed anyway", () => {
+        const store = reclaiming(db);
+        store.recordPermanentRecoveryFailure(
+            "adv-1",
+            "worker",
+            "token",
+            "recovery_artifact_invalid",
+            "signer unavailable",
+            SUBMITTED_AT,
+        );
+        observe(store);
+        expect(row(db)).toMatchObject({ state: "recovered", recovery_phase: "failed" });
+    });
+});

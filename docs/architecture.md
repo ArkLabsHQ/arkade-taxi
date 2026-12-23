@@ -138,7 +138,9 @@ the exact recovery intent changes `locked` to `recovering` with phase `prepared`
 before the reclaim goes to arkd. The Taxi signs the reclaim and its checkpoint,
 so arkd finalizes it inside one `submitTx`. A reply naming the expected txid
 advances the phase to `submitted` while the state remains `recovering`; the
-canonical watcher alone establishes `recovered`. After any other reply or error
+canonical watcher alone establishes `recovered`. If it sees the prepared reclaim
+land before a reply is on record, it records `submitted` with it, at the time of
+that observation. After any other reply or error
 the worker reads the ledger instead. An indexed output at the expected txid is
 also `submitted`. An unspent covenant means arkd holds nothing, since a refused
 submit persists nothing, so the exact graph is resent. A covenant spent by the
