@@ -315,6 +315,46 @@ it("confirms only the locally signed sender payout in the owner's wallet", () =>
     expect(reopened.read(r.network)[0]!.releaseTxid).toBe(txid);
 });
 
+it.each(["first", "retry"])("recognizes the %s return after retry, refresh and reload", (paid) => {
+    const first = "de".repeat(32);
+    const retry = "ef".repeat(32);
+    const r = activity({ state: "recovered", expectedReleaseTxid: first });
+    const other = activity({ transferId: "tr_02" });
+    const { store } = setup([r, other]);
+    store.expectSenderRelease(r.network, TAXI, held(), retry);
+    const version = store.getVersion();
+    store.expectSenderRelease(r.network, TAXI, held(), retry);
+    expect(store.getVersion()).toBe(version);
+    const reopened = setup(store.read(r.network)).store;
+    expect(() =>
+        reopened.expectSenderRelease(
+            r.network,
+            TAXI,
+            held({ transferId: other.transferId }),
+            first,
+        ),
+    ).toThrow(/does not match/);
+    reopened.recordStatus(r, {
+        transferId: r.transferId,
+        state: "recovered",
+        updatedAt: NOW + 1,
+    } as never);
+    const fresh = setup(reopened.read(r.network)).store;
+    fresh.confirmSenderReleases(r.network, [
+        { txid: first, vout: 0 },
+        { txid: retry, vout: 0 },
+        { txid: LOCKUP, vout: 1 },
+    ]);
+    expect(fresh.isReleased(r.network, `${TAXI} tr_01`)).toBe(false);
+    const txid = paid === "first" ? first : retry;
+    fresh.confirmSenderReleases(r.network, [{ txid, vout: 1 }]);
+    const finished = setup(fresh.read(r.network)).store;
+    expect(
+        finished.read(r.network).find((row) => row.transferId === r.transferId)?.releaseTxid,
+    ).toBe(txid);
+    expect(finished.isReleased(r.network, `${TAXI} tr_02`)).toBe(false);
+});
+
 it("rejects malformed release IDs but keeps the payment when reading old history", () => {
     const txid = "ef".repeat(32);
     const bad = "bad";

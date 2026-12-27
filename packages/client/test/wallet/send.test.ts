@@ -20,6 +20,7 @@ import {
     boundedFetch,
     createTaxiInputReservations,
     createTaxiSender,
+    createTaxiWallet,
     PendingDirectTaxi,
     probeBitcoinTaxi,
     ReturnedDirectTaxi,
@@ -376,6 +377,97 @@ afterEach(() => {
 
 // Quotes are refused until 2.5 s in; the lockup locks 1.5 s after it lands.
 describe("sender round trips", () => {
+    it.each(["reserve", "settle", "other tab", "resume"] as const)(
+        "keeps a reset wallet's send out of the next wallet during %s",
+        async (when) => {
+            const browser = new EventTarget();
+            vi.stubGlobal("window", browser);
+            const data = new Map<string, string>();
+            const storage = {
+                get length() {
+                    return data.size;
+                },
+                key: (i: number) => [...data.keys()][i] ?? null,
+                getItem: (key: string) => data.get(key) ?? null,
+                setItem: (key: string, value: string) => void data.set(key, value),
+                removeItem: (key: string) => void data.delete(key),
+            };
+            const taxi = createTaxiWallet({
+                storage,
+                locks: { request: (_key, run) => run() },
+                tipHeight: async () => 700_000,
+            });
+            const reset = vi.fn(() => {
+                if (when !== "other tab") taxi.activity.forget();
+                data.clear();
+                if (when === "other tab")
+                    browser.dispatchEvent(Object.assign(new Event("storage"), { key: null }));
+            });
+            const api = fakeTaxi({
+                end: (outpoint) => {
+                    if (when !== "reserve") reset();
+                    return { outpoint };
+                },
+            });
+            vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
+                const response = await api.fetch(input, init);
+                if (when === "resume" && String(input).endsWith("/lockup"))
+                    throw new Error("response lost");
+                return response;
+            });
+            const payer = {
+                identity: senderIdentity,
+                getSpendableVtxos: async () => [coin(1_000)],
+                reserveVtxos: async () => {
+                    if (when === "reserve") reset();
+                    return { release };
+                },
+            } as unknown as IWallet;
+            const outcome = await caught(
+                taxi.sendDirectTaxi({
+                    wallet: payer,
+                    operatorInfo: {
+                        network: "bitcoin",
+                        url: "https://ark.example",
+                        signerPubkey: hex.encode(serverKey),
+                        checkpointTapscript: hex.encode(unroll.script),
+                        dust: ctx.dust,
+                        vtxoMinAmount: VTXO_MIN,
+                        vtxoTreeExpiry: 144n,
+                    },
+                    taxi: { url: taxiUrl },
+                    receiverAddress,
+                    amount: 50n,
+                    mode: "recycle",
+                    confirmPayment: async () => true,
+                }),
+            );
+            if (when === "resume") {
+                if (!(outcome instanceof PendingDirectTaxi)) throw outcome;
+                const restored = await taxi.getPendingDirectTaxi(
+                    payer,
+                    "bitcoin",
+                    "https://ark.example",
+                );
+                expect(restored?.record).toEqual(outcome.record);
+                reset();
+                const before = api.count();
+                await expect(outcome.resume()).rejects.toBeInstanceOf(PendingDirectTaxi);
+                await expect(restored!.resume()).rejects.toBeInstanceOf(PendingDirectTaxi);
+                expect(api.count()).toEqual(before);
+            }
+            expect(reset, String(outcome)).toHaveBeenCalledOnce();
+            expect(taxi.activity.read("bitcoin")).toEqual([]);
+            expect([...data.keys()]).toEqual([]);
+            expect(api.count()["POST /v1/transfers/tr_01/lockup"] ?? 0).toBe(
+                when === "reserve" ? 0 : 1,
+            );
+            expect(await taxi.withTaxiPaymentLock(payer, "bitcoin", async () => "ready")).toBe(
+                "ready",
+            );
+        },
+    );
+
     it("requires a wallet reservation adapter before authorizing a transfer", async () => {
         const taxi = fakeTaxi();
         vi.stubGlobal("fetch", taxi.fetch);

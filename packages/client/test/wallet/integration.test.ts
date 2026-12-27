@@ -93,6 +93,15 @@ describe("Taxi wallet", () => {
         expect(accept).toHaveBeenCalledOnce();
         expect(adapter.funded).toHaveBeenCalledWith(funded);
         expect(await taxi.getPendingAssetPayment(wallet, network)).toBeUndefined();
+
+        await payments.quote(request, { receiveAddress: payment.arkAddress });
+        taxi.activity.forget();
+        await expect(payments.accept("q")).rejects.toMatchObject({ name: "AbortError" });
+        const fresh = taxi.swapPayments(adapter);
+        await expect(fresh.accept("q")).rejects.toThrow("no longer available");
+        expect(accept).toHaveBeenCalledOnce();
+        await fresh.quote(request, { receiveAddress: payment.arkAddress });
+        await expect(fresh.accept("q")).resolves.toEqual(funded);
     });
 
     it("checks a lost acceptance after restart without submitting a second offer", async () => {

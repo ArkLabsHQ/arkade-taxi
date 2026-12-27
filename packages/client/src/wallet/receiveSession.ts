@@ -305,6 +305,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
             : undefined,
         reload,
         recordClaim: (offer, plan, txid) => {
+            if (options.signal?.aborted) return;
             try {
                 activity.record({
                     ...taxiActivityFromOffer(offer),
@@ -419,8 +420,10 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
                             held: entry,
                             coin,
                             identity,
-                            beforeSubmit: (txid) =>
-                                activity.expectSenderRelease(network, url, entry, txid),
+                            beforeSubmit: (txid) => {
+                                options.signal?.throwIfAborted();
+                                activity.expectSenderRelease(network, url, entry, txid);
+                            },
                         }),
                     collected: (key) => {
                         try {
@@ -431,6 +434,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
                         }
                     },
                     onCollected: (url, entry, txid) => {
+                        if (options.signal?.aborted) return;
                         if (entry.owner === "receiver") {
                             activity.recordRelease(network, url, entry, txid);
                         }
