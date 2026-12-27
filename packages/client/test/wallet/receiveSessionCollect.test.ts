@@ -280,6 +280,41 @@ beforeEach(() => {
 });
 
 describe("receive session held collection", () => {
+    it("reads again on unlock without letting the old snapshot consume queued updates", async () => {
+        const activity = makeActivity();
+        activity.store.record(activityRecord({ expectedReleaseTxid: RELEASE }));
+        type Output = { txid: string; vout: number };
+        const finish: ((coins: Output[]) => void)[] = [];
+        const session = createReceiveSession(
+            options({
+                activity: activity.store,
+                getWalletCoins: () => new Promise<Output[]>((resolve) => finish.push(resolve)),
+                locks: null,
+            }),
+        );
+        const paid = [{ txid: RELEASE, vout: 1 }];
+        try {
+            await flush();
+            session.setActive(false);
+            session.setActive(true);
+            await flush();
+            expect(finish).toHaveLength(2);
+            session.wake();
+            finish[0](paid);
+            await flush();
+            expect(activity.last()?.releaseTxid).toBeUndefined();
+            expect(finish).toHaveLength(2);
+            finish[1]([]);
+            await flush();
+            expect(finish).toHaveLength(3);
+            finish[2](paid);
+            await flush();
+            expect(activity.last()?.releaseTxid).toBe(RELEASE);
+        } finally {
+            session.dispose();
+        }
+    });
+
     it("rechecks a payout reported while the previous coin snapshot is still loading", async () => {
         const activity = makeActivity();
         activity.store.record(activityRecord({ expectedReleaseTxid: RELEASE }));

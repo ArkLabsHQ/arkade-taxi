@@ -376,6 +376,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
                 if (authorized(wanted)) report(error, "could not confirm Taxi returns");
             })
             .finally(() => {
+                if (wanted !== epoch) return;
                 const queued = confirmation === "queued";
                 confirmation = "idle";
                 if (queued) confirmReleases();
@@ -632,6 +633,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
 
     const stopLifecycle = () => {
         epoch++;
+        confirmation = "idle";
         stopActivityWatch();
         stopActivityWatch = () => {};
         stopConfigured();

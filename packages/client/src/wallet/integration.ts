@@ -131,12 +131,17 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
         wallet: IWallet | undefined,
         serverUrl: string,
     ) => {
+        const key = taxiActivityKey(record);
+        const current = () =>
+            activity
+                .read(record.network)
+                .find((r) => r.createdAt === record.createdAt && taxiActivityKey(r) === key);
+        const stored = current();
+        if (!stored) return;
         const signal = activity.resetSignal;
-        await activity.refresh(record);
-        if (signal.aborted || record.role !== "sender" || !wallet) return;
-        const fresh = activity
-            .read(record.network)
-            .find((other) => taxiActivityKey(other) === taxiActivityKey(record));
+        await activity.refresh(stored);
+        if (signal.aborted || stored.role !== "sender" || !wallet) return;
+        const fresh = current();
         if (!fresh || fresh.state === "gone") return;
         if (fresh.submissionPhase === "failed" && fresh.state !== "expired") return;
         await resumePendingDirectTaxi(wallet, record.network, record.transferId, serverUrl);

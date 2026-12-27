@@ -355,20 +355,31 @@ it.each(["first", "retry"])("recognizes the %s return after retry, refresh and r
     expect(finished.isReleased(r.network, `${TAXI} tr_02`)).toBe(false);
 });
 
+it("does not rewrite a single signed return when a snapshot has no other attempts", () => {
+    const r = activity({ expectedReleaseTxid: "ef".repeat(32) });
+    const { store } = setup([r]);
+    store.record({ ...r, otherReleaseTxids: [] });
+    expect(store.getVersion()).toBe(0);
+    expect(store.read(r.network)).toEqual([r]);
+});
+
 it("rejects malformed release IDs but keeps the payment when reading old history", () => {
     const txid = "ef".repeat(32);
     const bad = "bad";
     expect(isTaxiActivity(activity({ releaseTxid: bad }))).toBe(false);
     expect(isTaxiActivity(activity({ expectedReleaseTxid: bad }))).toBe(false);
+    expect(isTaxiActivity(activity({ otherReleaseTxids: [txid] }))).toBe(false);
     const { store } = setup([
         activity({ releaseTxid: bad, expectedReleaseTxid: txid }),
         activity({ transferId: "tr_02", releaseTxid: bad, expectedReleaseTxid: bad }),
         activity({ transferId: "tr_03", releaseTxid: txid, expectedReleaseTxid: bad }),
+        activity({ transferId: "tr_04", otherReleaseTxids: [txid] }),
     ]);
     expect(store.read("regtest")).toEqual([
         activity({ expectedReleaseTxid: txid }),
         activity({ transferId: "tr_02" }),
         activity({ transferId: "tr_03" }),
+        activity({ transferId: "tr_04" }),
     ]);
 });
 

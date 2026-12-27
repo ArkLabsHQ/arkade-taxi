@@ -219,8 +219,13 @@ describe("Taxi wallet", () => {
                 updatedAt: 1,
             };
             taxi.activity.record(record);
-            vi.spyOn(taxi.activity, "refresh").mockResolvedValue(undefined);
+            const refresh = vi.spyOn(taxi.activity, "refresh").mockResolvedValue(undefined);
             await taxi.checkTaxiPayment(record, wallet, operatorInfo.url);
+            taxi.activity.forget();
+            await taxi.checkTaxiPayment(record, wallet, operatorInfo.url);
+            taxi.activity.record({ ...record, createdAt: 2, updatedAt: 2 });
+            await taxi.checkTaxiPayment(record, wallet, operatorInfo.url);
+            expect(refresh).toHaveBeenCalledOnce();
             expect(keys).toEqual(attempts ? [`directTaxiPending:${network}:${sender}`] : []);
         },
     );

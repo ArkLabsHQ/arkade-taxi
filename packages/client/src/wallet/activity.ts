@@ -77,7 +77,12 @@ const isTime = (value: unknown): value is number =>
     Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= MAX_TIME;
 const optional = (value: unknown, check: (value: unknown) => boolean): boolean =>
     value === undefined || check(value);
-const txids = (value: unknown) => Array.isArray(value) && value.every(isCanonicalTxid);
+const validOtherReturns = (r: Partial<TaxiActivity>) =>
+    r.otherReleaseTxids === undefined ||
+    (r.role === "sender" &&
+        r.expectedReleaseTxid !== undefined &&
+        Array.isArray(r.otherReleaseTxids) &&
+        r.otherReleaseTxids.every(isCanonicalTxid));
 const signedReturns = (r: TaxiActivity) =>
     r.expectedReleaseTxid ? [r.expectedReleaseTxid, ...(r.otherReleaseTxids ?? [])] : [];
 
@@ -103,7 +108,7 @@ export const isTaxiActivity = (value: unknown): value is TaxiActivity => {
         }) &&
         optional(r.destination, isText) &&
         optional(r.returnsTo, (to) => to === "sender" || to === "receiver") &&
-        optional(r.otherReleaseTxids, txids) &&
+        validOtherReturns(r) &&
         [r.lockupTxid, r.claimTxid, r.spentTxid, r.releaseTxid, r.expectedReleaseTxid].every(
             (txid) => optional(txid, isCanonicalTxid),
         ) &&
@@ -121,7 +126,7 @@ const storedActivity = (r: Partial<TaxiActivity> | null): r is TaxiActivity => {
     if (!r || typeof r !== "object") return false;
     if (!optional(r.releaseTxid, isCanonicalTxid)) delete r.releaseTxid;
     if (!optional(r.expectedReleaseTxid, isCanonicalTxid)) delete r.expectedReleaseTxid;
-    if (!optional(r.otherReleaseTxids, txids)) delete r.otherReleaseTxids;
+    if (!validOtherReturns(r)) delete r.otherReleaseTxids;
     if (r.role === "sender" && r.releaseTxid !== r.expectedReleaseTxid) delete r.releaseTxid;
     return isTaxiActivity(r);
 };
@@ -168,6 +173,7 @@ const merge = (current: TaxiActivity, next: TaxiActivity): TaxiActivity => {
             current.releaseTxid ?? next.expectedReleaseTxid ?? current.expectedReleaseTxid;
         ids.delete(merged.expectedReleaseTxid);
         if (ids.size) merged.otherReleaseTxids = [...ids];
+        else delete merged.otherReleaseTxids;
     }
     return merged;
 };
