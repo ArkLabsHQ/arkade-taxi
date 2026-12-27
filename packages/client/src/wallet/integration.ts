@@ -38,6 +38,28 @@ export interface TaxiWalletOptions {
     onError?: (error: unknown, message: string) => void;
 }
 
+const paymentStorage = (
+    storage: ReceiveSessionStorage,
+    lifetime: AbortSignal,
+): ReceiveSessionStorage => ({
+    get length() {
+        return storage.length;
+    },
+    key: (index) => storage.key(index),
+    getItem: (key) => {
+        lifetime.throwIfAborted();
+        return storage.getItem(key);
+    },
+    setItem: (key, value) => {
+        lifetime.throwIfAborted();
+        storage.setItem(key, value);
+    },
+    removeItem: (key) => {
+        lifetime.throwIfAborted();
+        storage.removeItem(key);
+    },
+});
+
 /** Shares the activity store, input holds, payment journals and lock across send and receive. */
 export function createTaxiWallet(options: TaxiWalletOptions) {
     const { storage, onError, urlForNetwork } = options;
@@ -55,9 +77,12 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
             if (!options.tipHeight) throw new Error("Trusted chain height is unavailable");
             return options.tipHeight(operator.network);
         });
-    const sender = (operator?: Server, serverUrl = operator?.url) =>
-        createTaxiSender({
-            storage,
+    const sender = (operator?: Server, serverUrl = operator?.url) => {
+        const signal = activity.resetSignal;
+        const guarded = paymentStorage(storage, signal);
+        return createTaxiSender({
+            signal,
+            storage: guarded,
             pageProtocol,
             runExclusive: async (key, run) => {
                 const locks =
@@ -78,7 +103,7 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
             reserveInputs: (wallet, record, inputs) => {
                 if (!serverUrl)
                     throw new Error("Trusted Arkade server is unavailable for payment recovery");
-                return reservations.reserve(
+                return createTaxiInputReservations({ storage: guarded, onError }).reserve(
                     wallet,
                     record.network,
                     serverUrl,
@@ -92,6 +117,7 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
             onHistoryError: (error) =>
                 onError?.(error, "cannot record the Taxi payment in history"),
         });
+    };
     const getPendingDirectTaxi = (wallet: IWallet, network: string, serverUrl: string) =>
         sender(undefined, serverUrl).getPendingDirectTaxi(wallet, network);
     const resumePendingDirectTaxi = (
@@ -105,11 +131,17 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
         wallet: IWallet | undefined,
         serverUrl: string,
     ) => {
-        await activity.refresh(record);
-        if (record.role !== "sender" || !wallet) return;
-        const fresh = activity
-            .read(record.network)
-            .find((other) => taxiActivityKey(other) === taxiActivityKey(record));
+        const key = taxiActivityKey(record);
+        const current = () =>
+            activity
+                .read(record.network)
+                .find((r) => r.createdAt === record.createdAt && taxiActivityKey(r) === key);
+        const stored = current();
+        if (!stored) return;
+        const signal = activity.resetSignal;
+        await activity.refresh(stored);
+        if (signal.aborted || stored.role !== "sender" || !wallet) return;
+        const fresh = current();
         if (!fresh || fresh.state === "gone") return;
         if (fresh.submissionPhase === "failed" && fresh.state !== "expired") return;
         await resumePendingDirectTaxi(wallet, record.network, record.transferId, serverUrl);
@@ -117,7 +149,7 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
     const receive = ({ operatorInfo, wallet, ...overrides }: Receive) =>
         createReceiveSession({
             wallet,
-            storage,
+            storage: paymentStorage(storage, activity.resetSignal),
             activity,
             pageProtocol,
             onError,
@@ -150,16 +182,29 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
         unreservedCoins: () => taxiSpendableCoins(wallet),
         onError: (error, message) => onError?.(error, message ?? "cannot pay the asset request"),
     });
-    const { withTaxiPaymentLock } = sender();
+    const withTaxiPaymentLock: ReturnType<typeof createTaxiSender>["withTaxiPaymentLock"] = (
+        ...args
+    ) => sender().withTaxiPaymentLock(...args);
+    let payments: { signal: AbortSignal; bind: ReturnType<typeof bindSwapPayments> } | undefined;
+    const swapPayments: ReturnType<typeof bindSwapPayments> = (adapter) => {
+        if (!payments || payments.signal.aborted) {
+            const signal = activity.resetSignal;
+            payments = {
+                signal,
+                bind: bindSwapPayments({
+                    journal: assetPaymentJournal(paymentStorage(storage, signal)),
+                    lock: sender().withTaxiPaymentLock,
+                    pending: getPendingDirectTaxi,
+                    onError,
+                }),
+            };
+        }
+        return payments.bind(adapter);
+    };
     return {
         activity,
         journal,
-        swapPayments: bindSwapPayments({
-            journal,
-            lock: withTaxiPaymentLock,
-            pending: getPendingDirectTaxi,
-            onError,
-        }),
+        swapPayments,
         reservations,
         receive,
         assetPayment,

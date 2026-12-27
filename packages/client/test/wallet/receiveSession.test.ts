@@ -91,7 +91,7 @@ const control = vi.hoisted(() => ({
     autoSnapshot: true,
     purchaseCalls: 0,
     purchaseError: null as unknown,
-    purchaseResult: "33".repeat(32),
+    purchaseResult: "33".repeat(32) as string | Promise<string>,
     taxiInfo: { serverKey: "", operatorKey: "" },
 }));
 
@@ -519,6 +519,34 @@ describe("receive session", () => {
         expect(control.purchaseCalls).toBe(1);
         expect(new Set(locks.names)).toEqual(new Set([`directTaxiPending:regtest:${SENDER}`]));
         session.dispose();
+    });
+
+    it("does not restore a claim that settles after wallet reset", async () => {
+        const activity = fakeActivity();
+        const reset = new AbortController();
+        const onClaimed = vi.fn();
+        control.claims = [CLAIM];
+        let settle!: (txid: string) => void;
+        control.purchaseResult = new Promise((resolve) => (settle = resolve));
+        const session = createReceiveSession(
+            options({
+                storage: memoryStorage({ receiverTaxis: JSON.stringify([REMEMBERED]) }),
+                activity: activity.store,
+                locks: fakeLocks(),
+                signal: reset.signal,
+                automatic: false,
+                onClaimed,
+            }),
+        );
+        await vi.waitFor(() => expect(session.snapshot().claims.offers).toHaveLength(1));
+        const pending = session.claim(offerKey(session.snapshot().claims.offers[0]!));
+        await vi.waitFor(() => expect(control.purchaseCalls).toBe(1));
+        reset.abort();
+        vi.mocked(activity.store.record).mockClear();
+        settle(CLAIM_TXID);
+        await pending;
+        expect(activity.store.record).not.toHaveBeenCalled();
+        expect(onClaimed).not.toHaveBeenCalled();
     });
 
     it("keeps a busy claim offered and unspent so the user can retry", async () => {

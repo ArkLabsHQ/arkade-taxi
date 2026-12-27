@@ -245,7 +245,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
     let receiverGeneration = 0;
     let foreground: (() => void) | undefined;
     let reservationTimer: ReturnType<typeof setInterval> | undefined;
-    let confirming = false;
+    let confirmation: "idle" | "reading" | "queued" = "idle";
 
     const senderKey = () => {
         senderKeyPromise ??= Promise.resolve()
@@ -305,6 +305,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
             : undefined,
         reload,
         recordClaim: (offer, plan, txid) => {
+            if (options.signal?.aborted) return;
             try {
                 activity.record({
                     ...taxiActivityFromOffer(offer),
@@ -355,22 +356,30 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
     };
 
     const confirmReleases = () => {
-        if (!alive || !active || confirming) return;
+        if (!authorized()) return;
+        if (confirmation !== "idle") {
+            confirmation = "queued";
+            return;
+        }
         if (!activity.read(network).some((r) => r.expectedReleaseTxid && !r.releaseTxid)) return;
-        confirming = true;
+        const wanted = epoch;
+        confirmation = "reading";
         Promise.resolve()
             .then(walletCoins)
             .then((coins) => {
-                if (alive && active) {
+                if (authorized(wanted)) {
                     activity.confirmSenderReleases(network, coins);
                     collector?.wake();
                 }
             })
             .catch((error) => {
-                if (alive && active) report(error, "could not confirm Taxi returns");
+                if (authorized(wanted)) report(error, "could not confirm Taxi returns");
             })
             .finally(() => {
-                confirming = false;
+                if (wanted !== epoch) return;
+                const queued = confirmation === "queued";
+                confirmation = "idle";
+                if (queued) confirmReleases();
             });
     };
 
@@ -419,8 +428,10 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
                             held: entry,
                             coin,
                             identity,
-                            beforeSubmit: (txid) =>
-                                activity.expectSenderRelease(network, url, entry, txid),
+                            beforeSubmit: (txid) => {
+                                options.signal?.throwIfAborted();
+                                activity.expectSenderRelease(network, url, entry, txid);
+                            },
                         }),
                     collected: (key) => {
                         try {
@@ -431,6 +442,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
                         }
                     },
                     onCollected: (url, entry, txid) => {
+                        if (options.signal?.aborted) return;
                         if (entry.owner === "receiver") {
                             activity.recordRelease(network, url, entry, txid);
                         }
@@ -621,6 +633,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
 
     const stopLifecycle = () => {
         epoch++;
+        confirmation = "idle";
         stopActivityWatch();
         stopActivityWatch = () => {};
         stopConfigured();

@@ -29,6 +29,7 @@ export interface TaxiActivity {
     claimTxid?: string;
     spentTxid?: string;
     expectedReleaseTxid?: string;
+    otherReleaseTxids?: string[];
     releaseTxid?: string;
     state: string;
     submissionPhase?: string;
@@ -76,6 +77,14 @@ const isTime = (value: unknown): value is number =>
     Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= MAX_TIME;
 const optional = (value: unknown, check: (value: unknown) => boolean): boolean =>
     value === undefined || check(value);
+const validOtherReturns = (r: Partial<TaxiActivity>) =>
+    r.otherReleaseTxids === undefined ||
+    (r.role === "sender" &&
+        r.expectedReleaseTxid !== undefined &&
+        Array.isArray(r.otherReleaseTxids) &&
+        r.otherReleaseTxids.every(isCanonicalTxid));
+const signedReturns = (r: TaxiActivity) =>
+    r.expectedReleaseTxid ? [r.expectedReleaseTxid, ...(r.otherReleaseTxids ?? [])] : [];
 
 export const isTaxiActivity = (value: unknown): value is TaxiActivity => {
     const r = value as Partial<TaxiActivity> | null;
@@ -99,6 +108,7 @@ export const isTaxiActivity = (value: unknown): value is TaxiActivity => {
         }) &&
         optional(r.destination, isText) &&
         optional(r.returnsTo, (to) => to === "sender" || to === "receiver") &&
+        validOtherReturns(r) &&
         [r.lockupTxid, r.claimTxid, r.spentTxid, r.releaseTxid, r.expectedReleaseTxid].every(
             (txid) => optional(txid, isCanonicalTxid),
         ) &&
@@ -116,6 +126,7 @@ const storedActivity = (r: Partial<TaxiActivity> | null): r is TaxiActivity => {
     if (!r || typeof r !== "object") return false;
     if (!optional(r.releaseTxid, isCanonicalTxid)) delete r.releaseTxid;
     if (!optional(r.expectedReleaseTxid, isCanonicalTxid)) delete r.expectedReleaseTxid;
+    if (!validOtherReturns(r)) delete r.otherReleaseTxids;
     if (r.role === "sender" && r.releaseTxid !== r.expectedReleaseTxid) delete r.releaseTxid;
     return isTaxiActivity(r);
 };
@@ -148,12 +159,24 @@ const statusOf = ({
     failureDetail,
     updatedAt,
 }: TaxiActivity) => ({ state, submissionPhase, failureCode, failureDetail, updatedAt });
-const merge = (current: TaxiActivity, next: TaxiActivity): TaxiActivity => ({
-    ...current,
-    ...Object.fromEntries(Object.entries(next).filter(([, value]) => value !== undefined)),
-    ...statusOf(advances(current, next) ? next : current),
-    createdAt: current.createdAt,
-});
+const merge = (current: TaxiActivity, next: TaxiActivity): TaxiActivity => {
+    const merged = {
+        ...current,
+        ...Object.fromEntries(Object.entries(next).filter(([, value]) => value !== undefined)),
+        ...statusOf(advances(current, next) ? next : current),
+        createdAt: current.createdAt,
+    };
+    if (current.role === "sender" && current.expectedReleaseTxid) {
+        const ids = new Set([...signedReturns(current), ...signedReturns(next)]);
+        // Keep the paid transaction in the original field for readers that know only one attempt.
+        merged.expectedReleaseTxid =
+            current.releaseTxid ?? next.expectedReleaseTxid ?? current.expectedReleaseTxid;
+        ids.delete(merged.expectedReleaseTxid);
+        if (ids.size) merged.otherReleaseTxids = [...ids];
+        else delete merged.otherReleaseTxids;
+    }
+    return merged;
+};
 const withinCap = (records: TaxiActivity[]): TaxiActivity[] => {
     const evicted = new Set(
         records
@@ -219,7 +242,7 @@ export function mergeTaxiActivity<Row>(
 export class TaxiActivityStore {
     private version = 0;
     private generation = 0;
-    private lifetime = new AbortController();
+    private lifetime?: AbortController;
     private readonly listeners = new Set<() => void>();
     private readonly inFlight = new Map<string, Promise<void>>();
     private readonly failing = new Set<string>();
@@ -254,14 +277,19 @@ export class TaxiActivityStore {
         this.readAll().filter((r) => r.network === network);
     readonly getVersion = (): number => this.version;
     get resetSignal(): AbortSignal {
+        if (!this.lifetime) {
+            this.lifetime = new AbortController();
+            globalThis.window?.addEventListener("storage", this.onStorage);
+        }
         return this.lifetime.signal;
     }
 
     private reset(): void {
         const previous = this.lifetime;
         this.generation += 1;
-        this.lifetime = new AbortController();
-        previous.abort();
+        this.lifetime = undefined;
+        if (!this.listeners.size) globalThis.window?.removeEventListener("storage", this.onStorage);
+        previous?.abort();
     }
 
     private readonly onStorage = (event: StorageEvent): void => {
@@ -275,7 +303,7 @@ export class TaxiActivityStore {
         this.listeners.add(listener);
         return () => {
             this.listeners.delete(listener);
-            if (!this.listeners.size)
+            if (!this.listeners.size && !this.lifetime)
                 globalThis.window?.removeEventListener("storage", this.onStorage);
         };
     };
@@ -322,11 +350,12 @@ export class TaxiActivityStore {
                 : held.owedSats !== r.units) ||
             this.read(network).some(
                 (other) =>
-                    other.expectedReleaseTxid === txid &&
+                    signedReturns(other).includes(txid) &&
                     taxiActivityKey(other) !== taxiActivityKey(r),
             )
         )
             throw new Error("Taxi return does not match the recorded payment");
+        if (signedReturns(r).includes(txid)) return;
         this.record({ ...r, expectedReleaseTxid: txid });
         if (find()?.expectedReleaseTxid !== txid)
             throw new Error("Could not save the expected Taxi return");
@@ -337,15 +366,11 @@ export class TaxiActivityStore {
         network: string,
         coins: readonly { txid: string; vout: number }[],
     ): void => {
+        const paid = new Set(coins.filter((coin) => coin.vout === 1).map((coin) => coin.txid));
         for (const r of this.read(network)) {
-            const txid = r.expectedReleaseTxid;
-            if (
-                r.role === "sender" &&
-                !r.releaseTxid &&
-                isCanonicalTxid(txid) &&
-                coins.some((coin) => coin.txid === txid && coin.vout === 1)
-            )
-                this.record({ ...r, releaseTxid: txid });
+            if (r.role !== "sender" || r.releaseTxid) continue;
+            const txid = signedReturns(r).find((id) => paid.has(id));
+            if (txid) this.record({ ...r, expectedReleaseTxid: txid, releaseTxid: txid });
         }
     };
 

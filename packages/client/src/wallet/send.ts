@@ -269,6 +269,7 @@ export const taxiPaymentKey = (network: string, senderKey: string) =>
 
 export interface TaxiSenderDependencies {
     storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+    signal?: AbortSignal;
     runExclusive: TaxiPaymentCoordinator;
     checkAssetPayment?: (senderKey: string, network: string) => void;
     getContext: () => Promise<ArkadeContext>;
@@ -354,6 +355,7 @@ const statusFeed = (client: TaxiClient, transferId: string): StatusFeed | undefi
 };
 
 export const createTaxiSender = (deps: TaxiSenderDependencies) => {
+    const active = () => deps.signal?.throwIfAborted();
     const reportHistoryError = (error: unknown): void => {
         try {
             deps.onHistoryError?.(error);
@@ -375,6 +377,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
     };
 
     const readPending = (network: string, senderKey: string): PendingTaxiRecord | undefined => {
+        active();
         const key = taxiPaymentKey(network, senderKey);
         const raw = deps.storage.getItem(key);
         if (raw === null) return;
@@ -440,6 +443,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
         let last: TransferStatusResponse | undefined;
         /** The txid once paid, undefined while the outcome is open; throws on any other end. */
         const settle = async (status: TransferStatusResponse): Promise<string | undefined> => {
+            active();
             last = status;
             if (status.transferId !== record.transferId)
                 throw new Error("Taxi returned a different transfer");
@@ -511,6 +515,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
             return undefined;
         };
         while (Date.now() < deadline) {
+            active();
             // A stream is silent while the transfer stays quoted, so a pending submit retries on the timer.
             const status =
                 feed?.take() ??
@@ -535,8 +540,10 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
     };
 
     const resumeStoredPayment = async (record: PendingTaxiRecord, wallet?: IWallet) => {
+        active();
         const client = (deps.client ?? taxiClient)(record.taxiUrl, boundedFetch);
         const info = await client.info();
+        active();
         if (info.operatorKey !== record.operatorKey) throw new Error("Taxi operator key changed");
         const attempt = record.attempt;
         if (attempt && info.serverKey !== attempt.serverKey)
@@ -649,6 +656,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
 
     /** Journals a signed payment and records it at once: a submit that throws never reaches waitForSettlement. */
     const journalDirectTaxi = (record: PendingTaxiRecord): void => {
+        active();
         deps.storage.setItem(
             taxiPaymentKey(record.network, record.senderKey),
             JSON.stringify(record),
@@ -667,7 +675,10 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
         run: (senderKey: string) => Promise<T>,
     ): Promise<T> => {
         const senderKey = hex.encode(await wallet.identity.xOnlyPublicKey());
-        return deps.runExclusive(taxiPaymentKey(network, senderKey), () => run(senderKey));
+        return deps.runExclusive(taxiPaymentKey(network, senderKey), () => {
+            active();
+            return run(senderKey);
+        });
     };
 
     /** Resumes the journaled payment only when it is this transfer, under the lock a new send takes. */
@@ -793,7 +804,10 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
 
     /** A Taxi predating paymentSats quotes its own advance; no response field says so, only the client's binding. */
     const exactly = <T>(quote: () => Promise<T>): Promise<T> =>
-        requestQuoteWhenReady(quote).catch((cause: unknown) => {
+        requestQuoteWhenReady(() => {
+            active();
+            return quote();
+        }).catch((cause: unknown) => {
             if (
                 cause instanceof QuoteVerificationError &&
                 cause.code === VerificationErrorCode.PaymentSats
@@ -877,7 +891,9 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
             carrierSats:
                 "topup" in verified.params ? verified.params.topup : verified.params.contribution,
         };
+        active();
         if (!(await args.confirmPayment(terms))) throw new PaymentDeclined();
+        active();
         if (Date.now() / 1000 >= verified.quote.expiresAt)
             throw new Error("Taxi quote expired; request a new quote");
         const fresh = await deps.unreservedCoins(wallet);
@@ -906,9 +922,11 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
         };
         if (!deps.reserveInputs)
             throw new Error("Wallet input reservation is required for Taxi sends");
+        active();
         const reservation = await deps.reserveInputs(wallet, record, quoted.senderInputs);
         let signed: string;
         try {
+            active();
             signed =
                 quoted.kind === "sponsored"
                     ? await signSponsoredPayment({
@@ -942,6 +960,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
             throw error;
         }
         const submit = async () => {
+            active();
             const result =
                 quoted.kind === "sponsored"
                     ? await client.submitSponsoredLockup(quoted.verified, signed)
@@ -964,6 +983,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
             }
             return await waitForSettlement(record, client, reservation, undefined, wallet, feed);
         } catch (cause) {
+            active();
             if (cause instanceof ReturnedDirectTaxi || cause instanceof FailedDirectTaxi)
                 throw cause;
             throw new PendingDirectTaxi(record, () => resumeStoredPayment(record, wallet), cause);
