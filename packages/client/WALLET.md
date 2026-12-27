@@ -1,6 +1,44 @@
 # Wallet integration
 
-Import wallet orchestration from `@arkade-taxi/client/wallet`. The root client entry retains its low-level protocol and verification API. The wallet entry provides verified sends, sequential receiver claims, Bitcoin-to-asset RFQ routing and persisted activity.
+Use one `createTaxiWallet` per storage scope. It shares the payment lock, activity store and input reservations across direct sends, swap payments and claims. Supply the trusted Arkade operator and chain height from your wallet. Configure a default Taxi only on networks you support.
+
+```ts
+// wallet-session.ts
+import type { ArkadeInfo, IWallet } from "@arkade-os/sdk";
+import {
+    createTaxiWallet,
+    type TaxiWalletOptions,
+    type WalletSend,
+} from "@arkade-taxi/client/wallet";
+
+export function openWallet(
+    options: TaxiWalletOptions,
+    wallet: IWallet,
+    operatorInfo: ArkadeInfo & { url: string; checkpointTapscript: string },
+    reload: () => Promise<void>,
+) {
+    const taxi = createTaxiWallet(options);
+    const session = taxi.receive({ wallet, operatorInfo, reload });
+    const operator = taxi.forOperator(operatorInfo, wallet);
+    return {
+        taxi,
+        session,
+        request: operator.request,
+        plan: (send: Omit<WalletSend, "approvedUrl">, approvedUrl?: string) =>
+            operator.plan({ ...send, approvedUrl }),
+    };
+}
+```
+
+Call `session.subscribe` to refresh your view from `session.snapshot()`. Call `setActive(false)` when locked, `wake()` when wallet coins change and `dispose()` on sign-out or operator change. The session follows transfer and claim streams. It rechecks on foreground and uses timed status reads when a stream goes stale. Verified free claims are automatic by default. A paid claim needs a user action.
+
+Generate a QR with `request({ receiverAddress, satoshis, assetId })`, then use `taxiParamsFor` and `encodeTaxiParams` with the result. For a received link use `decodeTaxiParams` and `taxiTargetFor`. If `plan` returns `approval`, show that full service URL and explain who will handle delayed payments and returns. Ask once for this payment before contacting that service. Discard approval on a new link, recipient or wallet. Feed the approved URL back to `plan` only for that request.
+
+For a direct route, observe terms with `taxiClient(route.url).observeInfo` and pass each result to `route.resolve`. A `taxi` plan supplies the payment fields for `taxi.sendDirectTaxi`. Let the user review a fee before paying. For a `swap` route use `taxi.assetPayment` with your swap driver's quote and accept callbacks. Bind the driver with `taxi.swapPayments` to journal the original request before funding. Use its `check` after a lost reply. The driver's `fundingNotSubmitted` must only accept evidence for the same offer or a confirmed missing record when the driver always persists before funding. Failed storage reads leave the payment pending.
+
+## Lower-level adapters
+
+These are the components used by the wallet entry point. The root client entry exposes protocol and verification APIs.
 
 - `planAssetSend` and `planSubdustSend` choose a delivery from the request and verified offers. Use `planAssetRequest` and `planBitcoinRequest` with a fresh check of the receiver's available coins.
 - `createTaxiInputReservations` binds a synchronous storage adapter to the SDK wallet. Use its `reserve` and `reserveClaim` for direct payments and claims. Pass `collectReservations(wallet, network, serverUrl)` to `HeldCollectQueue` for the separate collection journal.

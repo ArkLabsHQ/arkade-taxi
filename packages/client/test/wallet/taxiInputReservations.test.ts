@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RecyclePlan, VerifiedClaim } from "../../src/wallet/claims";
 import { createTaxiInputReservations } from "../../src/wallet/taxiInputReservations";
+import { COLLECT_JOURNAL } from "../../src/wallet/heldCollect";
 
 const server = "http://arkd.test";
 const txid = "11".repeat(32);
@@ -260,22 +261,33 @@ describe("Taxi receiver input recovery", () => {
         expect(storage.length).toBe(1);
     });
 
-    it("retains the hold when a refresh silently leaves the local input unspent", async () => {
-        const { wallet, getVtxos, release, getStoredContractsWithVtxos } = setup();
-        const hold = await taxi.reserveClaim(wallet, "regtest", server, offer, plan);
-        getVtxos.mockResolvedValue({ vtxos: [{ ...outpoint, isSpent: true }] });
-        getStoredContractsWithVtxos.mockResolvedValue([
-            { vtxos: [{ ...outpoint, isSpent: false }] },
-        ]);
-        await hold.release(claimTxid);
-        expect(release).not.toHaveBeenCalled();
-        expect(storage.length).toBe(1);
-        getStoredContractsWithVtxos.mockResolvedValue([
-            { vtxos: [{ ...outpoint, isSpent: true }] },
-        ]);
-        await taxi.reconcile(wallet, "regtest", server);
-        expect(release).toHaveBeenCalledOnce();
-    });
+    it.each(["claim", "collect"])(
+        "retains the %s hold when a refresh silently leaves the local input unspent",
+        async (kind) => {
+            const { wallet, getVtxos, release, getStoredContractsWithVtxos } = setup();
+            const journal = kind === "collect" ? COLLECT_JOURNAL : undefined;
+            const hold =
+                kind === "collect"
+                    ? await taxi
+                          .collectReservations(wallet, "regtest", server)
+                          .reserve("taxi-collect:https://taxi.test t1", outpoint, false)
+                    : await taxi.reserveClaim(wallet, "regtest", server, offer, plan);
+            getVtxos.mockResolvedValue({ vtxos: [{ ...outpoint, isSpent: true }] });
+            getStoredContractsWithVtxos.mockResolvedValue([
+                { vtxos: [{ ...outpoint, isSpent: false }] },
+            ]);
+            await hold.release(claimTxid);
+            expect(release).not.toHaveBeenCalled();
+            expect(storage.length).toBe(1);
+            expect(await taxi.read(wallet, "regtest", server, journal)).toHaveLength(1);
+            getStoredContractsWithVtxos.mockResolvedValue([
+                { vtxos: [{ ...outpoint, isSpent: true }] },
+            ]);
+            await taxi.reconcile(wallet, "regtest", server, journal);
+            expect(release).toHaveBeenCalledOnce();
+            expect(await taxi.read(wallet, "regtest", server, journal)).toEqual([]);
+        },
+    );
 
     it("keeps the originally selected inputs when caller-owned objects change", async () => {
         const { wallet, getVtxos, reserveVtxos, refreshOutpoints } = setup();

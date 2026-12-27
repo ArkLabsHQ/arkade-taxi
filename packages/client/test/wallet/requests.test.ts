@@ -35,4 +35,13 @@ describe("Taxi request params", () => {
         expect(params).toBe(`&taxi=sender&taxiurl=${encodeURIComponent(TAXI)}`);
         expect(decode(params.slice(1))).toEqual({ payer: "sender", url: TAXI });
     });
+
+    it("trims padding and ignores ambiguous base URLs", () => {
+        const request = (url: string) =>
+            decode(`taxi=receiver&taxiurl=+${encodeURIComponent(url)}+`);
+        expect(request(TAXI)?.url).toBe(TAXI);
+        for (const url of ["https://a.test/wrong service", "https://a@b.test", TAXI + "#x"]) {
+            expect(request(url)).toBeUndefined();
+        }
+    });
 });

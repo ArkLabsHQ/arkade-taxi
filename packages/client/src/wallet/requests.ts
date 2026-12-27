@@ -1,5 +1,3 @@
-import { isHttpUrl } from "./wire";
-
 /** A Taxi to probe or send through, resolved from a request's params and the wallet's default. */
 export interface Bip21Taxi {
     url: string;
@@ -17,6 +15,22 @@ export interface TaxiParams {
     url?: string;
 }
 
+export const taxiBaseUrl = (value: string): string | undefined => {
+    try {
+        const url = new URL(value);
+        if (
+            !["http:", "https:"].includes(url.protocol) ||
+            url.username ||
+            url.password ||
+            /[\s#]/.test(value)
+        )
+            return undefined;
+        return url.origin + url.pathname.replace(/\/+$/, "") + url.search;
+    } catch {
+        return undefined;
+    }
+};
+
 /** Never throws: a request with params it cannot read is paid without a Taxi. */
 export const decodeTaxiParams = (params: URLSearchParams): TaxiParams | undefined => {
     const first = (name: string): string | undefined => {
@@ -25,9 +39,9 @@ export const decodeTaxiParams = (params: URLSearchParams): TaxiParams | undefine
     };
     const payer = first("taxi")?.toLowerCase();
     if (payer !== "receiver" && payer !== "sender") return undefined;
-    const url = first("taxiurl");
+    const url = first("taxiurl")?.trim();
     if (url === undefined) return { payer };
-    return isHttpUrl(url) ? { payer, url } : undefined;
+    return taxiBaseUrl(url) ? { payer, url } : undefined;
 };
 
 export const encodeTaxiParams = (taxi?: TaxiParams): string =>

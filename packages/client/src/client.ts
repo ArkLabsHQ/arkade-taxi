@@ -336,19 +336,62 @@ const errorFrom = (status: number, text: string, where: string): TaxiError => {
 
 export class TaxiClient {
     private readonly baseUrl: string;
+    private readonly baseQuery: string;
     private readonly fetchImpl: typeof fetch;
     private readonly eventSourceFactory: ((url: string) => EventSourceLike) | undefined;
-    private lastInfo: { at: number; read: Promise<InfoResponse> } | undefined;
+    private lastInfo: { at: number; read: Promise<InfoResponse>; ready: boolean } | undefined;
 
     constructor(opts: TaxiClientOptions) {
-        this.baseUrl = opts.baseUrl.replace(/\/+$/, "");
+        const query = opts.baseUrl.indexOf("?");
+        const base = query < 0 ? opts.baseUrl : opts.baseUrl.slice(0, query);
+        this.baseUrl = base.replace(/\/+$/, "");
+        this.baseQuery = query < 0 ? "" : opts.baseUrl.slice(query + 1);
         this.fetchImpl = opts.fetch ?? globalThis.fetch;
         this.eventSourceFactory = opts.eventSourceFactory;
+    }
+
+    private endpoint(path: string): string {
+        const url = this.baseUrl + path;
+        if (!this.baseQuery) return url;
+        return url + (path.includes("?") ? "&" : "?") + this.baseQuery;
     }
 
     /** A fresh read unless `maxAgeMs` accepts this client's latest one; a failed read is never kept. */
     async info({ maxAgeMs = 0 }: { maxAgeMs?: number } = {}): Promise<InfoResponse> {
         return copyInfo(await this.readInfo(maxAgeMs).read);
+    }
+
+    /** Display cached terms while refreshing them once. An in-flight read already counts as fresh. */
+    observeInfo(
+        update: (terms?: InfoResponse) => void,
+        options: { fresh?: boolean; onError?: (error: unknown) => void } = {},
+    ): () => void {
+        let active = true;
+        const { read, reused } = this.readInfo(options.fresh ? 0 : INFO_TTL_MS);
+        const refresh = reused && this.lastInfo?.ready;
+        void read.then(
+            async (terms) => {
+                if (!active) return;
+                update(copyInfo(terms));
+                if (!active || !refresh) return;
+                try {
+                    const next = this.lastInfo?.read;
+                    const current = await (next && next !== read ? next : this.readInfo(0).read);
+                    if (active && JSON.stringify(terms) !== JSON.stringify(current))
+                        update(copyInfo(current));
+                } catch (error) {
+                    if (active) options.onError?.(error);
+                }
+            },
+            (error) => {
+                if (!active) return;
+                update(undefined);
+                options.onError?.(error);
+            },
+        );
+        return () => {
+            active = false;
+        };
     }
 
     private readInfo(maxAgeMs: number): { read: Promise<InfoResponse>; reused: boolean } {
@@ -359,11 +402,16 @@ export class TaxiClient {
             decodeInfo(body as InfoResponse);
             return body as InfoResponse;
         });
-        const entry = { at: Date.now(), read };
+        const entry = { at: Date.now(), read, ready: false };
         this.lastInfo = entry;
-        read.catch(() => {
-            if (this.lastInfo === entry) this.lastInfo = undefined;
-        });
+        read.then(
+            () => {
+                entry.ready = true;
+            },
+            () => {
+                if (this.lastInfo === entry) this.lastInfo = undefined;
+            },
+        );
         return { read, reused: false };
     }
 
@@ -754,7 +802,7 @@ export class TaxiClient {
 
         let source: EventSourceLike;
         try {
-            source = eventSourceFactory(`${this.baseUrl}${path}`);
+            source = eventSourceFactory(this.endpoint(path));
         } catch (cause) {
             throw new TaxiError(
                 ClientErrorCode.Network,
@@ -907,7 +955,7 @@ export class TaxiClient {
         let res: Response;
         let text: string;
         try {
-            res = await this.fetchImpl(`${this.baseUrl}${path}`, init);
+            res = await this.fetchImpl(this.endpoint(path), init);
             text = await res.text();
         } catch (cause) {
             throw new TaxiError(ClientErrorCode.Network, `taxi: ${where} could not be sent`, {

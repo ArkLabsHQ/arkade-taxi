@@ -372,12 +372,14 @@ export class HeldCollectQueue {
                 await hold.release().catch((error) => this.report(error, key));
             return this.backoff(key, slot, error);
         }
-        slot.done = true;
+        slot.done = current.entry.owner === "receiver";
         try {
             this.options.onCollected?.(url, current.entry, txid);
         } catch (error) {
             this.report(error, key);
         }
+        if (!slot.done && this.options.collected?.(key)) slot.done = true;
+        if (!slot.done) slot.nextAt = Math.max(slot.nextAt, Date.now() + COLLECT_ORPHAN_MS);
         await hold.release(txid).catch((error) => this.report(error, key));
     }
 

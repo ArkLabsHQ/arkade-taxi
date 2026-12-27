@@ -601,6 +601,46 @@ describe("collecting what a Taxi holds for this wallet", () => {
         expect(collect).toHaveBeenCalledTimes(2);
     });
 
+    it("does not let a sender acknowledgement become a permanent in-tab completion", async () => {
+        const profile = browser();
+        const collect = vi.fn(async () => RELEASE);
+        const unverified = { collected: () => false, onCollected: undefined };
+        const first = tab(profile, collect, unverified);
+        first.update(TAXI, [held()]);
+        await vi.waitFor(() => expect(collect).toHaveBeenCalledOnce());
+        await vi.waitFor(() =>
+            expect(
+                JSON.parse(profile.storage.getItem("taxiCollectKept") ?? "{}") as Record<
+                    string,
+                    number
+                >,
+            ).toHaveProperty(KEY),
+        );
+        await vi.waitFor(() =>
+            expect(journal(profile)).toMatchObject([{ phase: "submitted", claimTxid: RELEASE }]),
+        );
+        expect(profile.holds.get(ID)).toEqual([keyOf(A)]);
+        first.setActive(false);
+
+        const second = tab(profile, vi.fn(), unverified);
+        second.update(TAXI, [held({ state: "releasing", collectable: false, updatedAt: 2 })]);
+        await vi.advanceTimersByTimeAsync(COLLECT_ORPHAN_MS + COLLECT_RETRY_MS);
+        await freed(profile);
+        expect(calls(collect)).toBe(1);
+        const cooling = JSON.parse(profile.storage.getItem("taxiCollectCooling") ?? "{}") as Record<
+            string,
+            number
+        >;
+        expect(cooling[TAXI]).toBeGreaterThan(Date.now());
+
+        first.update(TAXI, [held({ updatedAt: 3 })]);
+        first.setActive(true);
+        await vi.advanceTimersByTimeAsync(COLLECT_MAX_RETRY_MS);
+        expect(calls(collect)).toBe(1);
+        await vi.advanceTimersByTimeAsync(COLLECT_CAP_BACKOFF_MS);
+        await vi.waitFor(() => expect(collect).toHaveBeenCalledTimes(2));
+    });
+
     it("runs one collect at a time across tabs", async () => {
         const profile = browser();
         const lock = mutex();
