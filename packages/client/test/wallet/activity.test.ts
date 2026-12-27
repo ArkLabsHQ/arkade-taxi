@@ -116,6 +116,41 @@ afterEach(() => {
 });
 
 describe("TaxiActivityStore.watch", () => {
+    it("follows other tabs immediately without an idle browser timer", async () => {
+        const browser = new EventTarget();
+        vi.stubGlobal("window", browser);
+        const changed = (key: string | null) =>
+            browser.dispatchEvent(Object.assign(new Event("storage"), { key }));
+        const { store, sources, storage } = setup([]);
+        const listener = vi.fn();
+        const unsubscribe = store.subscribe(listener);
+        const stop = store.watch("regtest");
+        try {
+            expect(vi.getTimerCount()).toBe(0);
+            storage.set("taxiActivity", JSON.stringify([activity()]));
+            changed("unrelated");
+            expect(listener).not.toHaveBeenCalled();
+            changed("taxiActivity");
+            await settle();
+            expect(listener).toHaveBeenCalledOnce();
+            expect(sources).toHaveLength(1);
+            storage.clear();
+            changed(null);
+            await settle();
+            expect(sources[0].close).toHaveBeenCalledOnce();
+            stop();
+            changed("taxiActivity");
+            expect(listener).toHaveBeenCalledTimes(3);
+            unsubscribe();
+            changed(null);
+            expect(store.getVersion()).toBe(3);
+        } finally {
+            stop();
+            unsubscribe();
+            vi.unstubAllGlobals();
+        }
+    });
+
     it("makes no status GET in ten minutes while the stream beats every 15 s", async () => {
         const { store, sources, gets } = setup([activity()], (source) => {
             source.emit("transfers-snapshot", snapshot(locking()));

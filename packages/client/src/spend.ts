@@ -166,7 +166,7 @@ interface SpendLifecycle {
 let spendLifecycles: WeakValueRegistry<string, SpendLifecycle> | undefined;
 const lifecycleRegistry = (): WeakValueRegistry<string, SpendLifecycle> =>
     (spendLifecycles ??= new WeakValueRegistry());
-type AssetPacket = ReturnType<typeof Packet.create>;
+type AssetPacket = ReturnType<typeof asset.Packet.create>;
 
 interface SpendDependencies {
     arkProvider: Pick<RestArkProvider, "getInfo" | "submitTx" | "finalizeTx">;
@@ -1151,7 +1151,7 @@ const exactFundingInput = async (
     return { tree, key, holdings: holdingsFromPacket(funding.input) };
 };
 
-const packetForSpend = (
+export const packetForSpend = (
     sources: readonly Holding[][],
     destinationVout: number,
     fare?: { id: string; vout: number; units: bigint },

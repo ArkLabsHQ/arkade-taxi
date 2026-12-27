@@ -1,0 +1,289 @@
+import { describe, expect, it, vi } from "vitest";
+import { base64 } from "@scure/base";
+import {
+    CarrierReplayUnsentError,
+    createCarrierPinLedger,
+    createTaxiReceiveCarrierObserver,
+    decodeTaxiAttempt,
+    encodeTaxiAttempt,
+    restoreCarrierAttemptPins,
+    storedFillRequest,
+    type CarrierOutpoint,
+    type TaxiAttempt,
+    type TaxiAttemptRecord,
+} from "../../src/fills";
+import {
+    DEPOSIT_TXID,
+    FUNDING_TXID,
+    MemoryAttemptStore,
+    observerFor,
+    rowFor,
+    seedSubmitting,
+    settlementChain,
+    txOf,
+} from "./carrierFixture";
+
+describe("the carrier fill proof observer", () => {
+    it.each(["prepared", "quoted"] as const)(
+        "refuses a restored %s attempt without posting, cancelling or looking up a fill",
+        async (phase) => {
+            const {
+                attempt: { snapshot, binding },
+            } = seedSubmitting(new MemoryAttemptStore());
+            const bytes = encodeTaxiAttempt({
+                phase,
+                snapshot,
+                ...(phase === "quoted" ? { binding } : {}),
+            });
+            const store = new MemoryAttemptStore();
+            const attempt = decodeTaxiAttempt(bytes);
+            store.attempts.set("row", attempt);
+            const pins = createCarrierPinLedger();
+            const release = vi.fn();
+            const row = rowFor();
+            await restoreCarrierAttemptPins({
+                attempts: async () => [{ row, attempt }],
+                reserve: () => release,
+                pins,
+            });
+            expect(pins.heldFor(row.id)).toHaveLength(1);
+            const unused = vi.fn(async () => {
+                throw new Error("unexpected remote operation");
+            });
+            const reconcile = observerFor(store, {
+                pins,
+                cancel: unused,
+                resubmit: unused,
+                unanswered: new Set([row.id]),
+                chain: { getVtxos: unused, getVirtualTxs: unused },
+            });
+            await reconcile(row);
+            expect(store.attempts.get(row.id)?.phase).toBe("not_submitted");
+            expect(pins.heldFor(row.id)).toHaveLength(0);
+            await reconcile(row);
+            expect(release).toHaveBeenCalledOnce();
+            expect(unused).not.toHaveBeenCalled();
+        },
+    );
+
+    it("replays stored bytes once when the fill is not yet seen, and leaves the rest to the conflict", async () => {
+        const store = new MemoryAttemptStore();
+        const { attempt } = seedSubmitting(store);
+        const pins = createCarrierPinLedger();
+        pins.adopt("row", () => {});
+        const unanswered = new Set(["row"]);
+        const cancel = vi.fn(async () => ({ status: "pending" as const }));
+        const posted: unknown[] = [];
+        const resubmit = vi.fn(async (row, sent: TaxiAttempt) => {
+            posted.push(storedFillRequest(row, sent));
+        });
+        const reconcile = createTaxiReceiveCarrierObserver({
+            store,
+            chain: {
+                getVtxos: async () => ({ vtxos: [] }),
+                getVirtualTxs: async () => ({ txs: [] }),
+            },
+            pins,
+            cancel,
+            resubmit,
+            unanswered,
+        }).reconcile;
+        const row = rowFor();
+        expect(await reconcile(row)).toEqual({ status: "pending" });
+        expect(await reconcile(row)).toEqual({ status: "pending" });
+        expect(resubmit).toHaveBeenCalledOnce();
+        expect(cancel).toHaveBeenCalledOnce();
+        expect(posted).toEqual([storedFillRequest(row, attempt)]);
+    });
+
+    it("posts nothing when it reconciles with no replay, and keeps the pin for the conflict", async () => {
+        const store = new MemoryAttemptStore();
+        seedSubmitting(store);
+        const pins = createCarrierPinLedger();
+        pins.adopt("row", () => {});
+        const cancel = vi.fn(async () => ({ status: "pending" as const }));
+        const reconcile = observerFor(store, { pins, cancel });
+        expect(await reconcile(rowFor())).toEqual({ status: "pending" });
+        expect(cancel).toHaveBeenCalledOnce();
+        expect(pins.heldFor("row")).toHaveLength(1);
+    });
+
+    it("settles only once the maker output is indexed", async () => {
+        const store = new MemoryAttemptStore();
+        const { graph } = seedSubmitting(store);
+        const finalTx = txOf(graph.arkTx);
+        const checkpoint = txOf(graph.checkpoints[0]!);
+        let delivered = false;
+        const pins = createCarrierPinLedger();
+        pins.adopt("row", () => {});
+        const cancel = vi.fn(async () => ({ status: "pending" as const }));
+        const reconcile = observerFor(store, {
+            chain: settlementChain(finalTx, checkpoint, () => (delivered ? 0 : 1)),
+            pins,
+            cancel,
+        });
+        expect(await reconcile(rowFor())).toEqual({ status: "pending" });
+        expect(cancel).toHaveBeenCalledOnce();
+        expect((await store.readCarrierAttempt("row"))?.phase).toBe("submitting");
+        expect(pins.heldFor("row")).toHaveLength(1);
+        delivered = true;
+        expect(await reconcile(rowFor())).toEqual({ status: "settled", txid: finalTx.id });
+        expect((await store.readCarrierAttempt("row"))?.phase).toBe("settled");
+        expect(pins.heldFor("row")).toHaveLength(0);
+    });
+
+    it("forgets the replay token of a settled row, also when it reads the attempt already settled", async () => {
+        const store = new MemoryAttemptStore();
+        const { graph } = seedSubmitting(store);
+        const finalTx = txOf(graph.arkTx);
+        const checkpoint = txOf(graph.checkpoints[0]!);
+        const base = settlementChain(finalTx, checkpoint);
+        const getVtxos = vi.fn(base.getVtxos);
+        const unanswered = new Set(["row"]);
+        const resubmit = vi.fn(async () => {});
+        const reconcile = observerFor(store, {
+            chain: { getVtxos, getVirtualTxs: base.getVirtualTxs },
+            resubmit,
+            unanswered,
+        });
+        expect(await reconcile(rowFor())).toEqual({ status: "settled", txid: finalTx.id });
+        expect(unanswered.size).toBe(0);
+        const reads = getVtxos.mock.calls.length;
+        unanswered.add("row");
+        expect(await reconcile(rowFor())).toEqual({ status: "settled", txid: finalTx.id });
+        expect(unanswered.size).toBe(0);
+        expect(getVtxos).toHaveBeenCalledTimes(reads);
+    });
+
+    it("raises the same read error again once a read in between has succeeded", async () => {
+        const store = new MemoryAttemptStore();
+        seedSubmitting(store);
+        let down = true;
+        const reconcile = observerFor(store, {
+            chain: {
+                getVtxos: async () => {
+                    if (down) throw new Error("indexer unavailable");
+                    return { vtxos: [] };
+                },
+                getVirtualTxs: async () => ({ txs: [] }),
+            },
+        });
+        await expect(reconcile(rowFor())).rejects.toThrow("indexer unavailable");
+        expect(await reconcile(rowFor())).toEqual({ status: "pending" });
+        down = false;
+        expect(await reconcile(rowFor())).toEqual({ status: "pending" });
+        down = true;
+        await expect(reconcile(rowFor())).rejects.toThrow("indexer unavailable");
+    });
+
+    it("keeps the replay available when the replay provably sent nothing", async () => {
+        const store = new MemoryAttemptStore();
+        seedSubmitting(store);
+        const pins = createCarrierPinLedger();
+        const unanswered = new Set(["row"]);
+        const cancel = vi.fn(async () => ({ status: "pending" as const }));
+        let resubmit = async (): Promise<void> => {
+            throw new CarrierReplayUnsentError("bound to another Taxi");
+        };
+        const reconcile = createTaxiReceiveCarrierObserver({
+            store,
+            chain: {
+                getVtxos: async () => ({ vtxos: [] }),
+                getVirtualTxs: async () => ({ txs: [] }),
+            },
+            pins,
+            cancel,
+            resubmit: () => resubmit(),
+            unanswered,
+        }).reconcile;
+        const row = rowFor();
+        await expect(reconcile(row)).rejects.toThrow("bound to another Taxi");
+        expect(unanswered).toEqual(new Set(["row"]));
+        resubmit = async () => {
+            throw new Error("the POST may have landed");
+        };
+        await expect(reconcile(row)).rejects.toThrow("may have landed");
+        expect(unanswered.size).toBe(0);
+        expect(cancel).not.toHaveBeenCalled();
+    });
+
+    it("raises a contradiction even after a transient read error was raised for the row", async () => {
+        const store = new MemoryAttemptStore();
+        const { graph } = seedSubmitting(store);
+        const forged = txOf(graph.checkpoints[0]!);
+        forged.updateInput(
+            0,
+            { witnessUtxo: { ...forged.getInput(0).witnessUtxo!, amount: 1n } },
+            true,
+        );
+        let down = true;
+        const reconcile = observerFor(store, {
+            chain: {
+                getVtxos: async () => {
+                    if (down) throw new Error("indexer unavailable");
+                    return {
+                        vtxos: [{ txid: DEPOSIT_TXID, vout: 0, spentBy: forged.id }],
+                    };
+                },
+                getVirtualTxs: async () => ({
+                    txs: [
+                        base64.encode(forged.toPSBT()),
+                        base64.encode(txOf(graph.arkTx).toPSBT()),
+                    ],
+                }),
+            },
+        });
+        const row = rowFor();
+        await expect(reconcile(row)).rejects.toThrow("indexer unavailable");
+        down = false;
+        await expect(reconcile(row)).rejects.toThrow("input 0 prevout value");
+        expect(await reconcile(row)).toEqual({ status: "pending" });
+    });
+});
+
+describe("restoring carrier pins", () => {
+    const inputs = [{ txid: FUNDING_TXID, vout: 0 }];
+    const record: TaxiAttemptRecord = {
+        row: rowFor(),
+        attempt: { phase: "submitting", snapshot: { inputs } },
+    };
+
+    it("adopts pins for unresolved and quarantined attempts", async () => {
+        const pins = createCarrierPinLedger();
+        const reserve = vi.fn((_outpoints: readonly CarrierOutpoint[]) => () => {});
+        const quarantinedInputs = [{ txid: "7f".repeat(32), vout: 3 }];
+        expect(
+            await restoreCarrierAttemptPins({
+                attempts: async () => [record],
+                quarantined: [
+                    {
+                        id: "unreadable",
+                        snapshot: { inputs: quarantinedInputs },
+                        reason: "phase unknown",
+                    },
+                ],
+                reserve,
+                pins,
+            }),
+        ).toEqual(["row", "unreadable"]);
+        expect(reserve).toHaveBeenNthCalledWith(1, inputs);
+        expect(reserve).toHaveBeenNthCalledWith(2, quarantinedInputs);
+        expect(pins.heldFor("row")).toHaveLength(1);
+        expect(pins.heldFor("unreadable")).toHaveLength(1);
+    });
+
+    it("pins nothing when a quarantined row does not name its inputs either", async () => {
+        const pins = createCarrierPinLedger();
+        const reserve = vi.fn((_outpoints: readonly CarrierOutpoint[]) => () => {});
+        await expect(
+            restoreCarrierAttemptPins({
+                attempts: async () => [record],
+                quarantined: [{ id: "unreadable", snapshot: {}, reason: "phase unknown" }],
+                reserve,
+                pins,
+            }),
+        ).rejects.toThrow("unreadable");
+        expect(reserve).not.toHaveBeenCalled();
+        expect(pins.heldFor("row")).toHaveLength(0);
+    });
+});

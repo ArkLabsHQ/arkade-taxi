@@ -264,9 +264,13 @@ export interface DirectTaxiSendArgs {
 
 export type TaxiPaymentCoordinator = <T>(key: string, run: () => Promise<T>) => Promise<T>;
 
+export const taxiPaymentKey = (network: string, senderKey: string) =>
+    `directTaxiPending:${network}:${senderKey}`;
+
 export interface TaxiSenderDependencies {
     storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
     runExclusive: TaxiPaymentCoordinator;
+    checkAssetPayment?: (senderKey: string, network: string) => void;
     getContext: () => Promise<ArkadeContext>;
     serverUnrollScript: Uint8Array;
     unreservedCoins: (wallet: IWallet) => Promise<ExtendedVirtualCoin[]>;
@@ -370,11 +374,8 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
         }
     };
 
-    const pendingKey = (network: string, senderKey: string) =>
-        `directTaxiPending:${network}:${senderKey}`;
-
     const readPending = (network: string, senderKey: string): PendingTaxiRecord | undefined => {
-        const key = pendingKey(network, senderKey);
+        const key = taxiPaymentKey(network, senderKey);
         const raw = deps.storage.getItem(key);
         if (raw === null) return;
         try {
@@ -406,7 +407,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
     };
 
     const clearPending = (record: PendingTaxiRecord) => {
-        const key = pendingKey(record.network, record.senderKey);
+        const key = taxiPaymentKey(record.network, record.senderKey);
         const current = readPending(record.network, record.senderKey);
         if (!current) return;
         if (
@@ -648,7 +649,10 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
 
     /** Journals a signed payment and records it at once: a submit that throws never reaches waitForSettlement. */
     const journalDirectTaxi = (record: PendingTaxiRecord): void => {
-        deps.storage.setItem(pendingKey(record.network, record.senderKey), JSON.stringify(record));
+        deps.storage.setItem(
+            taxiPaymentKey(record.network, record.senderKey),
+            JSON.stringify(record),
+        );
         // History only describes the payment, so a record it cannot read must not stop it.
         try {
             deps.recordActivity?.(taxiActivityFromPending(record, Math.floor(Date.now() / 1000)));
@@ -663,7 +667,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
         run: (senderKey: string) => Promise<T>,
     ): Promise<T> => {
         const senderKey = hex.encode(await wallet.identity.xOnlyPublicKey());
-        return deps.runExclusive(pendingKey(network, senderKey), () => run(senderKey));
+        return deps.runExclusive(taxiPaymentKey(network, senderKey), () => run(senderKey));
     };
 
     /** Resumes the journaled payment only when it is this transfer, under the lock a new send takes. */
@@ -686,6 +690,7 @@ export const createTaxiSender = (deps: TaxiSenderDependencies) => {
                 "This request requires sender-covered delivery without receiver repayment",
             );
         return withTaxiPaymentLock(args.wallet, args.network, async (senderKey) => {
+            deps.checkAssetPayment?.(senderKey, args.network);
             const pending = readPending(args.network, senderKey);
             if (pending) throw restorePending(pending, args.wallet);
             return sendDirectTaxiLocked(args, senderKey);

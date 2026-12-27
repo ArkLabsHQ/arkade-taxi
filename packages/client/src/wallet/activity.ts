@@ -219,6 +219,7 @@ export function mergeTaxiActivity<Row>(
 export class TaxiActivityStore {
     private version = 0;
     private generation = 0;
+    private lifetime = new AbortController();
     private readonly listeners = new Set<() => void>();
     private readonly inFlight = new Map<string, Promise<void>>();
     private readonly failing = new Set<string>();
@@ -252,10 +253,30 @@ export class TaxiActivityStore {
     readonly read = (network: string): TaxiActivity[] =>
         this.readAll().filter((r) => r.network === network);
     readonly getVersion = (): number => this.version;
+    get resetSignal(): AbortSignal {
+        return this.lifetime.signal;
+    }
+
+    private reset(): void {
+        const previous = this.lifetime;
+        this.generation += 1;
+        this.lifetime = new AbortController();
+        previous.abort();
+    }
+
+    private readonly onStorage = (event: StorageEvent): void => {
+        if (event.key !== STORAGE_KEY && event.key !== null) return;
+        if (event.key === null || (event.newValue === null && event.oldValue !== null))
+            this.reset();
+        this.notify();
+    };
     readonly subscribe = (listener: () => void): (() => void) => {
+        if (!this.listeners.size) globalThis.window?.addEventListener("storage", this.onStorage);
         this.listeners.add(listener);
         return () => {
             this.listeners.delete(listener);
+            if (!this.listeners.size)
+                globalThis.window?.removeEventListener("storage", this.onStorage);
         };
     };
 
@@ -365,7 +386,7 @@ export class TaxiActivityStore {
     };
 
     readonly forget = (): void => {
-        this.generation += 1;
+        this.reset();
         this.options.storage.removeItem(STORAGE_KEY);
         this.notify();
     };
@@ -492,8 +513,7 @@ export class TaxiActivityStore {
             queueMicrotask(sync);
         });
         sync();
-        // Another tab's records reach storage without this store's notify.
-        const resync = setInterval(sync, 30_000);
+        const resync = typeof window === "undefined" ? setInterval(sync, 30_000) : undefined;
         return () => {
             stopped = true;
             clearInterval(resync);

@@ -11,7 +11,7 @@ import {
     type TaxiInfo,
     type TaxiProbeContext,
 } from "./context";
-import type { Bip21Taxi, TaxiParams } from "./requests";
+import { taxiBaseUrl, type Bip21Taxi, type TaxiParams } from "./requests";
 import type { DirectTaxiSendArgs, PendingTaxiRecord } from "./send";
 
 type Payer = TaxiParams["payer"];
@@ -106,7 +106,8 @@ export const taxiTargetFor = (
     params: TaxiParams | undefined,
     defaultUrl: string | undefined,
 ): Bip21Taxi | undefined => {
-    const url = params?.url ?? defaultUrl;
+    const raw = params?.url ?? defaultUrl;
+    const url = raw && taxiBaseUrl(raw);
     return params && url ? { url, payer: params.payer } : undefined;
 };
 

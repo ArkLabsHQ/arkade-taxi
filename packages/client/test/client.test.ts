@@ -37,6 +37,53 @@ const client = (reply: (url: string, init: RequestInit) => Response | Promise<Re
 const ok = (body: unknown) => () => jsonResponse(200, body);
 
 describe("info", () => {
+    it("shares a read across displays and refreshes only a cached answer", async () => {
+        let paused = false;
+        const { taxi, fetch } = client(() => jsonResponse(200, { ...info(), paused }));
+        const first = vi.fn();
+        const second = vi.fn();
+        taxi.observeInfo(first);
+        const stop = taxi.observeInfo(second);
+        stop();
+        await vi.waitFor(() => expect(first).toHaveBeenCalledOnce());
+        expect(second).not.toHaveBeenCalled();
+        expect(fetch.calls).toHaveLength(1);
+
+        paused = true;
+        const shown: boolean[] = [];
+        taxi.observeInfo((terms) => shown.push(!!terms?.paused));
+        taxi.observeInfo(second);
+        await vi.waitFor(() => expect(shown).toEqual([false, true]));
+        expect(fetch.calls).toHaveLength(2);
+        expect(second).toHaveBeenCalledTimes(2);
+        expect(second).toHaveBeenLastCalledWith(expect.objectContaining({ paused: true }));
+    });
+
+    it("does not redraw identical terms when the server changes JSON key order", async () => {
+        const terms = info();
+        const reversed = Object.fromEntries(Object.entries(terms).reverse());
+        let body: unknown = terms;
+        const { taxi, fetch } = client(() => jsonResponse(200, body));
+        await taxi.info();
+        body = reversed;
+        const update = vi.fn();
+        const stop = taxi.observeInfo(update);
+        await vi.waitFor(() => expect(fetch.calls).toHaveLength(2));
+        await taxi.info({ maxAgeMs: 30_000 });
+        stop();
+        expect(update).toHaveBeenCalledExactlyOnceWith(terms);
+    });
+
+    it("reports an unavailable Taxi once, without an immediate second request", async () => {
+        const { taxi, fetch } = client(() => jsonResponse(503, {}));
+        const update = vi.fn();
+        const error = vi.fn();
+        taxi.observeInfo(update, { onError: error });
+        await vi.waitFor(() => expect(update).toHaveBeenCalledWith(undefined));
+        expect(error).toHaveBeenCalledOnce();
+        expect(fetch.calls).toHaveLength(1);
+    });
+
     it("GETs /v1/info and returns the wire body", async () => {
         const { taxi, fetch } = client(ok(info()));
         expect(await taxi.info()).toEqual(info());
@@ -48,6 +95,28 @@ describe("info", () => {
         const fetch = recordingFetch(ok(info()));
         await new TaxiClient({ baseUrl: `${BASE}/`, fetch }).info();
         expect(fetch.calls[0]?.url).toBe(`${BASE}/v1/info`);
+    });
+
+    it("keeps the approved service path and query for both requests and streams", async () => {
+        const fetch = recordingFetch(ok(info()));
+        const factory = vi.fn(() => new FakeEventSource("unused"));
+        const service = new TaxiClient({
+            baseUrl: `${BASE}/edge/?region=north%20sea&path=a?b/`,
+            fetch,
+            eventSourceFactory: factory,
+        });
+        await service.info();
+        const close = service.subscribeTransfers({
+            transferIds: ["tr/02"],
+            onSnapshot: vi.fn(),
+            onChanged: vi.fn(),
+            onError: vi.fn(),
+        });
+        close();
+        expect(fetch.calls[0]?.url).toBe(`${BASE}/edge/v1/info?region=north%20sea&path=a?b/`);
+        expect(factory).toHaveBeenCalledWith(
+            `${BASE}/edge/v1/transfers/events?transfer=tr%2F02&region=north%20sea&path=a?b/`,
+        );
     });
 
     it("throws a TaxiError carrying the server's code on a non-2xx ErrorResponse", async () => {

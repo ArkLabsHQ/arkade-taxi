@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ArkAddress } from "@arkade-os/sdk";
 import { hex } from "@scure/base";
+import { arkadeTaxi, TAXI_CHECK_MS } from "../../src/wallet/arkade";
 import { boundedFetch, type AssetTaxiOffer, type BitcoinTaxiOffer } from "../../src/wallet/context";
 import {
     planAssetRequest,
@@ -230,6 +231,62 @@ describe("planning a receive request", () => {
             vi.fn(async () => new Response(JSON.stringify(body))),
         );
     const taxiUrl = () => `https://taxi-planning-${++taxis}.test`;
+    const request = (value: number, assetId?: string, satoshis = 0) => {
+        const script = hex.encode(ArkAddress.decode(RECEIVER).pkScript);
+        const getSpendableVtxos = vi.fn(async () => [{ script, value }]);
+        const service = arkadeTaxi({
+            operator: {
+                network: "regtest",
+                signerPubkey: SIGNER,
+                dust: 330n,
+                vtxoMinAmount: 1n,
+                vtxoTreeExpiry: 144n,
+            },
+            url: taxiUrl(),
+            wallet: { getSpendableVtxos } as never,
+        });
+        return service.request({ assetId, satoshis, receiverAddress: RECEIVER });
+    };
+
+    it.each([
+        [330, ASSET, 0, "receiver"],
+        [329, ASSET, 0, "sender"],
+        [230, undefined, 100, "receiver"],
+        [229, undefined, 100, undefined],
+        [329, undefined, 0, "receiver"],
+    ] as const)(
+        "checks claim coins for %i sats, asset %s, amount %i",
+        async (coin, asset, sats, payer) => {
+            serve(
+                info([
+                    rule("*", "either", [["free", "sats", 0]]),
+                    rule(null, "either", [
+                        ["paid", "sats", 5],
+                        ["free", "sats", 0],
+                    ]),
+                ]),
+            );
+            const result = await request(coin, asset, sats);
+            expect(result?.payer).toBe(payer);
+            if (payer) expect(result?.operatorKey).toBe(OPERATOR);
+        },
+    );
+
+    it("never adds a late Taxi to a request that was already shown", async () => {
+        vi.useFakeTimers();
+        try {
+            let reply!: (response: Response) => void;
+            vi.stubGlobal("fetch", () => new Promise<Response>((resolve) => (reply = resolve)));
+            const result = request(330, ASSET);
+            await vi.advanceTimersByTimeAsync(TAXI_CHECK_MS);
+            expect(await result).toBeUndefined();
+            reply(new Response(JSON.stringify(info([rule("*", "either", [["free", "sats", 0]])]))));
+            await vi.advanceTimersByTimeAsync(1);
+            expect(await result).toBeUndefined();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
     const tip = vi.fn(async () => 0n);
     const ctx = (assetId = ASSET) => ({
         serverKey: SERVER,
