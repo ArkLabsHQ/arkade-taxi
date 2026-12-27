@@ -245,7 +245,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
     let receiverGeneration = 0;
     let foreground: (() => void) | undefined;
     let reservationTimer: ReturnType<typeof setInterval> | undefined;
-    let confirming = false;
+    let confirmation: "idle" | "reading" | "queued" = "idle";
 
     const senderKey = () => {
         senderKeyPromise ??= Promise.resolve()
@@ -356,22 +356,29 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
     };
 
     const confirmReleases = () => {
-        if (!alive || !active || confirming) return;
+        if (!authorized()) return;
+        if (confirmation !== "idle") {
+            confirmation = "queued";
+            return;
+        }
         if (!activity.read(network).some((r) => r.expectedReleaseTxid && !r.releaseTxid)) return;
-        confirming = true;
+        const wanted = epoch;
+        confirmation = "reading";
         Promise.resolve()
             .then(walletCoins)
             .then((coins) => {
-                if (alive && active) {
+                if (authorized(wanted)) {
                     activity.confirmSenderReleases(network, coins);
                     collector?.wake();
                 }
             })
             .catch((error) => {
-                if (alive && active) report(error, "could not confirm Taxi returns");
+                if (authorized(wanted)) report(error, "could not confirm Taxi returns");
             })
             .finally(() => {
-                confirming = false;
+                const queued = confirmation === "queued";
+                confirmation = "idle";
+                if (queued) confirmReleases();
             });
     };
 

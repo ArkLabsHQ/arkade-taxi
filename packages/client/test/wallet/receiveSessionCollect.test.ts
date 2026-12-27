@@ -280,6 +280,34 @@ beforeEach(() => {
 });
 
 describe("receive session held collection", () => {
+    it("rechecks a payout reported while the previous coin snapshot is still loading", async () => {
+        const activity = makeActivity();
+        activity.store.record(activityRecord({ expectedReleaseTxid: RELEASE }));
+        let finish!: () => void;
+        const coins = vi
+            .fn()
+            .mockImplementationOnce(
+                () => new Promise<never[]>((resolve) => (finish = () => resolve([]))),
+            )
+            .mockResolvedValue([{ txid: RELEASE, vout: 1 }]);
+        const session = createReceiveSession(
+            options({ activity: activity.store, getWalletCoins: coins, locks: null }),
+        );
+        try {
+            await flush();
+            expect(coins).toHaveBeenCalledOnce();
+            session.wake();
+            session.wake();
+            expect(coins).toHaveBeenCalledOnce();
+            finish();
+            await flush();
+            expect(activity.last()?.releaseTxid).toBe(RELEASE);
+            expect(coins).toHaveBeenCalledTimes(2);
+        } finally {
+            session.dispose();
+        }
+    });
+
     it("collects a sender hold with a scoped journal but waits for wallet confirmation before releasing it", async () => {
         const activity = makeActivity();
         const wallet = makeWallet();
