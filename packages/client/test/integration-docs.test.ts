@@ -34,7 +34,8 @@ const coordinationGuide = readFileSync(
     "utf8",
 );
 const heldGuide = readFileSync(new URL("../../../docs/held-js.md", import.meta.url), "utf8");
-const examples = [integrationGuide, coordinationGuide, heldGuide].flatMap((guide) =>
+const walletGuide = readFileSync(new URL("../WALLET.md", import.meta.url), "utf8");
+const examples = [integrationGuide, coordinationGuide, heldGuide, walletGuide].flatMap((guide) =>
     [...guide.matchAll(/^```(?:ts|typescript)\s*\r?\n([\s\S]*?)^```\s*$/gm)].map(
         (match) => match[1],
     ),
@@ -101,6 +102,23 @@ describe("JavaScript integration guide", () => {
                 "junction",
             );
             writeFileSync(join(root, "package.json"), JSON.stringify({ type: "module" }));
+            await execFileAsync(
+                process.execPath,
+                [
+                    "--input-type=module",
+                    "-e",
+                    `
+                    import { register } from "node:module";
+                    const guard = 'export function resolve(id, ctx, next) {'
+                        + 'if (["http", "https", "net", "dns", "dns/promises", "tls"].includes(id.replace(/^node:/, ""))) throw Error(id);'
+                        + 'return next(id, ctx); }';
+                    register("data:text/javascript," + encodeURIComponent(guard));
+                    await import("@arkade-taxi/client/wallet");
+                    await import("@arkade-taxi/client/fills/storage");
+                    `,
+                ],
+                { cwd: root, signal, windowsHide: true },
+            );
             const files = examples.map((code, index) => {
                 const name = /^\/\/ ([a-z-]+\.ts)\r?\n/.exec(code)?.[1] ?? `example-${index}.ts`;
                 const file = join(root, name);

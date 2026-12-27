@@ -143,6 +143,14 @@ that is not http(s) reads as no Taxi, and a wallet that ignores them pays a
 plain Arkade send. Trust in the Arkade operator key still comes from pinned
 wallet config, never from the URI.
 
+## Client integrations
+
+Use [the wallet adapter](packages/client/WALLET.md) for QR requests, direct sends, history, claims and returns. The planner withholds a link's custom service until the payer approves its exact URL for that payment.
+
+Solvers can opt into Taxi-funded Bitcoin-to-asset delivery with `createTaxiCarrier` from `@arkade-taxi/client/fills`. The Node adapter provides quoting, signing, settlement, replay and conflict handling. The solver supplies its offer builder, wallet, price policy, durable attempt store and inventory reservations. Restore outstanding pins with `restoreCarrierAttemptPins` before making those coins available to new quotes. When disabling new Taxi quotes, use `createTaxiCarrierObserver` to reconcile existing attempts. Ordinary wallet sends do not require a solver.
+
+Use `@arkade-taxi/client/fills/storage` for persisted attempt codecs without importing the Node network transport. Keep the existing signed transaction and outstanding coin reservations across restarts.
+
 ## Development
 
 ```bash
