@@ -2,7 +2,6 @@ import { base64, hex } from "@scure/base";
 import {
     assertSubmittedArkTxid,
     buildOffchainTx,
-    createAssetPacket,
     Extension,
     Intent,
     matchServerCheckpoints,
@@ -10,8 +9,8 @@ import {
     type ArkProvider,
     type CSVMultisigTapscript,
     type Identity,
-    type Recipient,
 } from "@arkade-os/sdk";
+import { packetForSpend } from "../spend";
 import { CARRIER_FILL_MARGIN_SECONDS } from "./quote";
 import { carrierFillIds, stringField, type CarrierChainReader } from "./proof";
 import { deadlined, messageOf, outpointKey } from "./util";
@@ -184,30 +183,6 @@ const evidenceOf = async (
     return { kind: byConflict ? "conflict" : byFill ? "fill" : "unspent" };
 };
 
-const refundAssetPacket = (
-    funded: readonly {
-        assets?: readonly { assetId: string; amount: bigint | string }[];
-    }[],
-): ReturnType<typeof createAssetPacket> | null => {
-    const inputAssets = new Map<number, { assetId: string; amount: bigint }[]>();
-    funded.forEach((output, vin) => {
-        const assets = (output.assets ?? [])
-            .map((entry) => ({ assetId: entry.assetId, amount: BigInt(entry.amount) }))
-            .filter((entry) => entry.amount > 0n);
-        if (assets.length > 0) inputAssets.set(vin, assets);
-    });
-    if (inputAssets.size === 0) return null;
-    const bucket = new Map<string, bigint>();
-    for (const assets of inputAssets.values()) {
-        for (const entry of assets)
-            bucket.set(entry.assetId, (bucket.get(entry.assetId) ?? 0n) + entry.amount);
-    }
-    const receivers: Omit<Recipient, "address">[] = [
-        { assets: [...bucket].map(([assetId, amount]) => ({ assetId, amount })) },
-    ];
-    return createAssetPacket(inputAssets, receivers as Recipient[]);
-};
-
 const attachExtensionPackets = (
     tx: Transaction,
     packets: Parameters<typeof Extension.create>[0],
@@ -255,7 +230,17 @@ const buildConflict = async (
         [{ script: proceeds, amount: total }],
         deps.serverUnrollScript(),
     );
-    const packet = refundAssetPacket(spent.map(({ coin }) => ({ assets: coin.assets })));
+    const packet = packetForSpend(
+        spent.map(({ coin }) => {
+            const holdings = new Map<string, bigint>();
+            for (const { assetId, amount } of coin.assets ?? []) {
+                const units = BigInt(amount);
+                if (units > 0n) holdings.set(assetId, (holdings.get(assetId) ?? 0n) + units);
+            }
+            return Array.from(holdings, ([id, amount]) => ({ id, amount }));
+        }),
+        0,
+    );
     if (packet) attachExtensionPackets(arkTx, [packet]);
     const signed = await deps.signer.sign(
         arkTx,

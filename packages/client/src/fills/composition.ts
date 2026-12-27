@@ -37,6 +37,7 @@ import type { TaxiUrlPolicy } from "./fetch";
 
 export const CARRIER_RECONCILE_CHAIN_TIMEOUT_MS = 30_000;
 
+/** Serialize settle and reconcile for each row so a lost reply gets at most one replay. */
 export interface TaxiCarrierComposition {
     taxiUrl?: string;
     policy: TaxiUrlPolicy;

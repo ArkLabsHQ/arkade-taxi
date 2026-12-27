@@ -1,4 +1,5 @@
 import { TapTreeCoder, VtxoScript } from "@arkade-os/sdk";
+import { sameBytes } from "../lockup";
 import type { TaxiCoin } from "./types";
 
 export const messageOf = (error: unknown): string =>
@@ -20,21 +21,6 @@ export const deadlined = <T>(timeoutMs: number, call: string, work: Promise<T>):
     return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
 };
 
-const canonical = (value: unknown): unknown => {
-    if (typeof value === "bigint") return value.toString();
-    if (Array.isArray(value)) return value.map(canonical);
-    if (value && typeof value === "object") {
-        return Object.fromEntries(
-            Object.entries(value)
-                .sort(([a], [b]) => a.localeCompare(b))
-                .map(([name, field]) => [name, canonical(field)]),
-        );
-    }
-    return value;
-};
-const same = (a: unknown, b: unknown): boolean =>
-    JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
-
 export const sameVtxoTaprootTrees = (
     actual: readonly Uint8Array[],
     expected: readonly Uint8Array[],
@@ -43,7 +29,7 @@ export const sameVtxoTaprootTrees = (
     const unmatched = [...expected];
     for (const raw of actual) {
         const match = unmatched.findIndex((held) => {
-            if (same(raw, held)) return true;
+            if (sameBytes(raw, held)) return true;
             const tree = VtxoScript.decode(held);
             const arkd = TapTreeCoder.encode(
                 tree.scripts.map((script, index) => ({
@@ -52,7 +38,7 @@ export const sameVtxoTaprootTrees = (
                     script: Uint8Array.from(script),
                 })),
             );
-            return same(raw, tree.encode()) || same(raw, arkd);
+            return sameBytes(raw, tree.encode()) || sameBytes(raw, arkd);
         });
         if (match < 0) return false;
         unmatched.splice(match, 1);

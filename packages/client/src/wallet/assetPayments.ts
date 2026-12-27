@@ -14,6 +14,7 @@ export interface SwapPaymentAdapter<Q extends Quoted, S extends Payment, C exten
     quote(client: C, request: AssetPaymentRequest, payment: AssetPayment): Promise<Q>;
     lookup(id: string): Q | undefined;
     swapId(quoteId: string): string;
+    /** Return true only with proof that funding was never submitted. Uncertainty must retain the payment. */
     fundingNotSubmitted(quoteId: string): Promise<boolean>;
     refusedBeforeFunding(error: unknown, quote: Q): boolean;
     funded(swap: S): Promise<void>;

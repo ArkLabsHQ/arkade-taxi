@@ -43,8 +43,13 @@ import {
     decodeStatus,
 } from "./decode";
 import { ClientErrorCode, QuoteVerificationError, TaxiError } from "./errors";
-import { assertSignedLockup, signLockup } from "./lockup";
-import { activeQuoteStateFor, immutablePlainCopy } from "./lockup";
+import {
+    activeQuoteStateFor,
+    assertSignedLockup,
+    canonical,
+    immutablePlainCopy,
+    signLockup,
+} from "./lockup";
 import { fundingInputsFromVtxos } from "./funding";
 import {
     CovenantSpendBusyError,
@@ -377,7 +382,7 @@ export class TaxiClient {
                 try {
                     const next = this.lastInfo?.read;
                     const current = await (next && next !== read ? next : this.readInfo(0).read);
-                    if (active && JSON.stringify(terms) !== JSON.stringify(current))
+                    if (active && canonical(terms) !== canonical(current))
                         update(copyInfo(current));
                 } catch (error) {
                     if (active) options.onError?.(error);

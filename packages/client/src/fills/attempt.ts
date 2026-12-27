@@ -29,6 +29,7 @@ const ENVELOPE_KEYS: ReadonlySet<string> = new Set([
 ]);
 const CANONICAL_TXID = /^[0-9a-f]{64}$/;
 
+// Normalize key order on both read and write so compare-and-set uses the same bytes.
 const detachJson = (value: unknown, path: string): TaxiJsonValue => {
     if (value === null) return null;
     switch (typeof value) {

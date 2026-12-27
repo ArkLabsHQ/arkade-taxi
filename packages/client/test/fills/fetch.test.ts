@@ -359,6 +359,21 @@ describe("a guarded Taxi fetch", () => {
 });
 
 describe("the pinned Taxi fetch", () => {
+    it("supplies a deadline even without the rate-limiting wrapper", async () => {
+        const deadline = new AbortController();
+        const { port, close } = await serveHttp(() => deadline.abort());
+        const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+        try {
+            await expect(
+                within(pinnedLocal()(`http://taxi.example:${port}/slow`), 2_000, "no deadline"),
+            ).rejects.toThrow(/abort/i);
+            expect(timeout).toHaveBeenCalledWith(5_000);
+        } finally {
+            timeout.mockRestore();
+            await close();
+        }
+    });
+
     it("connects to the address it pinned and carries the request and reply through", async () => {
         const { port, close } = await serveHttp((request, response) => {
             let body = "";

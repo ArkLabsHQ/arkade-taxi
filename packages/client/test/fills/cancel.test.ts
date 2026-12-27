@@ -1,5 +1,5 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { buildOffchainTx, MultisigTapscript, VtxoScript } from "@arkade-os/sdk";
+import { buildOffchainTx, Extension, MultisigTapscript, VtxoScript } from "@arkade-os/sdk";
 import {
     CARRIER_CANCEL_ARK_TIMEOUT_MS,
     createCarrierPinLedger,
@@ -8,6 +8,7 @@ import {
     type TaxiAttempt,
 } from "../../src/fills";
 import {
+    ASSET,
     COIN,
     FUNDING_TXID,
     MemoryAttemptStore,
@@ -23,6 +24,54 @@ import {
 } from "./carrierFixture";
 
 describe("the carrier conflict canceller", () => {
+    it("returns every pinned asset to the stored proceeds output in the signed conflict", async () => {
+        const store = new MemoryAttemptStore();
+        const extra = "34".repeat(32) + "0000";
+        const coins = [
+            COIN,
+            {
+                ...COIN,
+                txid: "73".repeat(32),
+                assets: [
+                    { assetId: ASSET, amount: 23n },
+                    { assetId: extra, amount: 5n },
+                ],
+            },
+        ];
+        const { attempt } = seedSubmitting(store, { inputs: coins });
+        const submitTx = vi.fn(defaultArk.submitTx);
+        const cancel = cancellerFor(store, {
+            coins: async () => coins,
+            chain: {
+                getVtxos: async ({ outpoints }) => ({ vtxos: outpoints }),
+                getVirtualTxs: async () => ({ txs: [] }),
+            },
+            ark: () => ({ ...defaultArk, submitTx }),
+        });
+        await cancel(rowFor(), attempt);
+        expect(submitTx).toHaveBeenCalledOnce();
+        const tx = txOf(submitTx.mock.calls[0]![0]);
+        expect(tx.getOutput(0).script).toEqual(payTo(0xc3));
+        const packet = Extension.fromTx(tx).getAssetPacket()!;
+        expect(
+            packet.groups.map((group) => ({
+                asset: group.assetId?.toString(),
+                inputs: group.inputs.map(({ vin, amount }) => [vin, amount]),
+                outputs: group.outputs.map(({ vout, amount }) => [vout, amount]),
+            })),
+        ).toEqual([
+            {
+                asset: ASSET,
+                inputs: [
+                    [0, 100n],
+                    [1, 23n],
+                ],
+                outputs: [[0, 123n]],
+            },
+            { asset: extra, inputs: [[1, 5n]], outputs: [[0, 5n]] },
+        ]);
+    });
+
     it("spends a pinned coin through the same checkpoint the fill does, so only arkTxId separates them", () => {
         const funding = new VtxoScript([
             MultisigTapscript.encode({ pubkeys: [solverKey, SERVER_KEY] }).script,

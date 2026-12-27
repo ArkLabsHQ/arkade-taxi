@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { MultisigTapscript, VtxoScript } from "@arkade-os/sdk";
+import { MultisigTapscript, Transaction, VtxoScript } from "@arkade-os/sdk";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { hex } from "@scure/base";
 import { buildCarrierFill, type TaxiBuildFill, type TaxiFillBuildRequest } from "../../src/fills";
+import { solverSatsFlow } from "../../src/fills/rebuild";
 
 const leaf = (seed: number) =>
     MultisigTapscript.encode({ pubkeys: [schnorr.getPublicKey(new Uint8Array(32).fill(seed))] })
@@ -37,6 +38,12 @@ const planner = () =>
     });
 
 beforeEach(() => vi.clearAllMocks());
+
+it("rejects a misplaced deposit before counting the solver's proceeds", () => {
+    expect(() =>
+        solverSatsFlow(new Transaction(), [], ["solver", null], 0, tree.pkScript, "fill"),
+    ).toThrow("names no offer deposit at input 0");
+});
 
 describe("Taxi funding spend-leaf admission", () => {
     it("names the outpoint and missing leaf before invoking the planner", async () => {

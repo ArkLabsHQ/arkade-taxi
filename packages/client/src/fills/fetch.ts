@@ -95,6 +95,7 @@ const headersOf = (raw: IncomingHttpHeaders): Headers => {
     return headers;
 };
 
+/** A supplied signal owns the request deadline. Otherwise apply the same bound as guardedTaxiFetch. */
 export const createPinnedTaxiFetch =
     (
         pin: (host: string) => Promise<readonly { address: string; family: number }[]> = (host) =>
@@ -124,7 +125,9 @@ export const createPinnedTaxiFetch =
                 lookup,
                 autoSelectFamily: true,
                 agent: secure ? new HttpsAgent() : new HttpAgent(),
-                signal: target.signal,
+                signal:
+                    init?.signal ??
+                    AbortSignal.any([target.signal, AbortSignal.timeout(TIMEOUT_MS)]),
             };
             const outgoing = send(url, options, (incoming) => {
                 const status = incoming.statusCode ?? 502;

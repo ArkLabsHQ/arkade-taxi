@@ -19,6 +19,8 @@ describe("the carrier attempt envelope", () => {
             '{"v":1,"phase":"quoted","snapshot":{"a":[true,null],"b":1},"binding":{"q":"x"}}',
         );
         expect(decodeTaxiAttempt(encoded)).toEqual(quoted);
+        const unsorted = JSON.stringify({ v: 1, ...quoted });
+        expect(encodeTaxiAttempt(decodeTaxiAttempt(unsorted))).toBe(encoded);
         expect(() => decodeTaxiAttempt('{"v":2,"phase":"prepared","snapshot":{}}')).toThrow(
             "version",
         );

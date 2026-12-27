@@ -4,6 +4,8 @@ import {
     CarrierReplayUnsentError,
     createCarrierPinLedger,
     createTaxiReceiveCarrierObserver,
+    decodeTaxiAttempt,
+    encodeTaxiAttempt,
     restoreCarrierAttemptPins,
     storedFillRequest,
     type CarrierOutpoint,
@@ -22,6 +24,48 @@ import {
 } from "./carrierFixture";
 
 describe("the carrier fill proof observer", () => {
+    it.each(["prepared", "quoted"] as const)(
+        "refuses a restored %s attempt without posting, cancelling or looking up a fill",
+        async (phase) => {
+            const {
+                attempt: { snapshot, binding },
+            } = seedSubmitting(new MemoryAttemptStore());
+            const bytes = encodeTaxiAttempt({
+                phase,
+                snapshot,
+                ...(phase === "quoted" ? { binding } : {}),
+            });
+            const store = new MemoryAttemptStore();
+            const attempt = decodeTaxiAttempt(bytes);
+            store.attempts.set("row", attempt);
+            const pins = createCarrierPinLedger();
+            const release = vi.fn();
+            const row = rowFor();
+            await restoreCarrierAttemptPins({
+                attempts: async () => [{ row, attempt }],
+                reserve: () => release,
+                pins,
+            });
+            expect(pins.heldFor(row.id)).toHaveLength(1);
+            const unused = vi.fn(async () => {
+                throw new Error("unexpected remote operation");
+            });
+            const reconcile = observerFor(store, {
+                pins,
+                cancel: unused,
+                resubmit: unused,
+                unanswered: new Set([row.id]),
+                chain: { getVtxos: unused, getVirtualTxs: unused },
+            });
+            await reconcile(row);
+            expect(store.attempts.get(row.id)?.phase).toBe("not_submitted");
+            expect(pins.heldFor(row.id)).toHaveLength(0);
+            await reconcile(row);
+            expect(release).toHaveBeenCalledOnce();
+            expect(unused).not.toHaveBeenCalled();
+        },
+    );
+
     it("replays stored bytes once when the fill is not yet seen, and leaves the rest to the conflict", async () => {
         const store = new MemoryAttemptStore();
         const { attempt } = seedSubmitting(store);

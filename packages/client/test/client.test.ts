@@ -59,6 +59,21 @@ describe("info", () => {
         expect(second).toHaveBeenLastCalledWith(expect.objectContaining({ paused: true }));
     });
 
+    it("does not redraw identical terms when the server changes JSON key order", async () => {
+        const terms = info();
+        const reversed = Object.fromEntries(Object.entries(terms).reverse());
+        let body: unknown = terms;
+        const { taxi, fetch } = client(() => jsonResponse(200, body));
+        await taxi.info();
+        body = reversed;
+        const update = vi.fn();
+        const stop = taxi.observeInfo(update);
+        await vi.waitFor(() => expect(fetch.calls).toHaveLength(2));
+        await taxi.info({ maxAgeMs: 30_000 });
+        stop();
+        expect(update).toHaveBeenCalledExactlyOnceWith(terms);
+    });
+
     it("reports an unavailable Taxi once, without an immediate second request", async () => {
         const { taxi, fetch } = client(() => jsonResponse(503, {}));
         const update = vi.fn();
