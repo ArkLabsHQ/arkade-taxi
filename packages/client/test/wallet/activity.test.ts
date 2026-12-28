@@ -377,20 +377,32 @@ it.each(["recovered", "refunded"])("keeps a signed %s payout through the history
     expect(reopened.read(r.network)).toHaveLength(201);
 });
 
-it("retains a recovered payment only for the owner still owed the return", () => {
-    const r = activity({ state: "recovered" });
+it.each(["recovered", "refunded"])("keeps %s until the owner confirms receipt", (state) => {
+    const r = activity({ state });
     const payee = activity({ ...r, transferId: "payee", role: "receiver", returnsTo: "receiver" });
+    const txid = "de".repeat(32);
     const { store } = setup([
         ...closed,
         r,
         payee,
         { ...r, transferId: "other", returnsTo: "receiver" },
-        { ...r, transferId: "paid", state: "refunded" },
+        { ...r, transferId: "paid", expectedReleaseTxid: txid, releaseTxid: txid },
+        { ...payee, transferId: "collected", releaseTxid: txid },
     ]);
     store.record(activity({ transferId: "latest" }));
     const rows = store.read(r.network);
     expect(rows).toHaveLength(203);
     expect(rows.slice(-2)).toEqual([r, payee]);
+});
+
+it("keeps a legacy sender refund without treating the reported txid as a signed payout", () => {
+    const txid = "de".repeat(32);
+    const refund = activity({ state: "refunded" });
+    const { store } = setup([...closed, { ...refund, releaseTxid: txid }]);
+    store.confirmSenderReleases(refund.network, [{ txid, vout: 1 }]);
+    store.record(activity({ transferId: "latest", state: "purchased" }));
+    const reopened = setup(store.read(refund.network)).store;
+    expect(reopened.read(refund.network).at(-1)).toEqual(refund);
 });
 
 it("does not rewrite a single signed return when a snapshot has no other attempts", () => {

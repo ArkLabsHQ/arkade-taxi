@@ -177,17 +177,20 @@ const merge = (current: TaxiActivity, next: TaxiActivity): TaxiActivity => {
     }
     return merged;
 };
+
+export const isTaxiActivityUnresolved = (r: TaxiActivity): boolean => {
+    if (isTaxiActivityOpen(r)) return true;
+    if (r.role === "sender" && r.expectedReleaseTxid)
+        return r.releaseTxid !== r.expectedReleaseTxid;
+    if (r.role === "receiver" && isCanonicalTxid(r.releaseTxid)) return false;
+    return (
+        (r.state === "recovered" || r.state === "refunded") && r.role === (r.returnsTo ?? "sender")
+    );
+};
+
 const withinCap = (records: TaxiActivity[]): TaxiActivity[] => {
     let closed = 0;
-    return records.filter((r) => {
-        if (isTaxiActivityOpen(r)) return true;
-        if (!r.releaseTxid) {
-            if (r.role === "sender" && r.expectedReleaseTxid) return true;
-            if (r.state === "recovered" && r.role === (r.returnsTo ?? "sender")) return true;
-        }
-        // record() prepends each change, including late confirmations of old payments.
-        return ++closed <= MAX_CLOSED;
-    });
+    return records.filter((r) => isTaxiActivityUnresolved(r) || ++closed <= MAX_CLOSED);
 };
 
 export const taxiActivityTxids = (r: TaxiActivity): string[] => {
