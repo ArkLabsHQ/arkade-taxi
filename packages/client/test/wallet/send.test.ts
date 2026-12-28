@@ -377,7 +377,7 @@ afterEach(() => {
 
 // Quotes are refused until 2.5 s in; the lockup locks 1.5 s after it lands.
 describe("sender round trips", () => {
-    it.each(["reserve", "settle", "other tab", "resume"] as const)(
+    it.each(["reserve", "settle", "other tab", "resume", "delayed event"] as const)(
         "keeps a reset wallet's send out of the next wallet during %s",
         async (when) => {
             const browser = new EventTarget();
@@ -392,13 +392,16 @@ describe("sender round trips", () => {
                 setItem: (key: string, value: string) => void data.set(key, value),
                 removeItem: (key: string) => void data.delete(key),
             };
+            let owner: string | undefined = "original";
             const taxi = createTaxiWallet({
                 storage,
+                getWalletId: () => owner,
                 locks: { request: (_key, run) => run() },
                 tipHeight: async () => 700_000,
             });
             const reset = vi.fn(() => {
-                if (when !== "other tab") taxi.activity.forget();
+                if (when === "delayed event") owner = undefined;
+                else if (when !== "other tab") taxi.activity.forget();
                 data.clear();
                 if (when === "other tab")
                     browser.dispatchEvent(Object.assign(new Event("storage"), { key: null }));

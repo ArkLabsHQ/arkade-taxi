@@ -48,8 +48,10 @@ const makeStorage = () => {
 
 describe("Taxi wallet", () => {
     it("binds a payment to the issuing wallet, operator, amount and quote object", async () => {
+        let owner = "original";
         const taxi = createTaxiWallet({
             storage: makeStorage(),
+            getWalletId: () => owner,
             locks: { request: (_key, run) => run() },
         });
         const request = { ...payment, amount: 100n };
@@ -101,7 +103,13 @@ describe("Taxi wallet", () => {
         await expect(fresh.accept("q")).rejects.toThrow("no longer available");
         expect(accept).toHaveBeenCalledOnce();
         await fresh.quote(request, { receiveAddress: payment.arkAddress });
-        await expect(fresh.accept("q")).resolves.toEqual(funded);
+        owner = "successor";
+        await expect(fresh.accept("q")).rejects.toThrow("Taxi wallet changed");
+        const next = taxi.swapPayments(adapter);
+        await expect(next.accept("q")).rejects.toThrow("no longer available");
+        expect(accept).toHaveBeenCalledOnce();
+        await next.quote(request, { receiveAddress: payment.arkAddress });
+        await expect(next.accept("q")).resolves.toEqual(funded);
     });
 
     it("checks a lost acceptance after restart without submitting a second offer", async () => {

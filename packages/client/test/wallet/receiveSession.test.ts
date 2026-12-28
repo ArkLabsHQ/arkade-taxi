@@ -521,9 +521,10 @@ describe("receive session", () => {
         session.dispose();
     });
 
-    it("does not restore a claim that settles after wallet reset", async () => {
+    it.each(["abort", "peer"])("drops a claim settled after %s reset", async (how) => {
         const activity = fakeActivity();
         const reset = new AbortController();
+        let current = true;
         const onClaimed = vi.fn();
         control.claims = [CLAIM];
         let settle!: (txid: string) => void;
@@ -534,6 +535,7 @@ describe("receive session", () => {
                 activity: activity.store,
                 locks: fakeLocks(),
                 signal: reset.signal,
+                isCurrent: () => current,
                 automatic: false,
                 onClaimed,
             }),
@@ -541,12 +543,14 @@ describe("receive session", () => {
         await vi.waitFor(() => expect(session.snapshot().claims.offers).toHaveLength(1));
         const pending = session.claim(offerKey(session.snapshot().claims.offers[0]!));
         await vi.waitFor(() => expect(control.purchaseCalls).toBe(1));
-        reset.abort();
+        if (how === "abort") reset.abort();
+        else current = false;
         vi.mocked(activity.store.record).mockClear();
         settle(CLAIM_TXID);
         await pending;
         expect(activity.store.record).not.toHaveBeenCalled();
         expect(onClaimed).not.toHaveBeenCalled();
+        session.dispose();
     });
 
     it("keeps a busy claim offered and unspent so the user can retry", async () => {
@@ -628,8 +632,13 @@ describe("receive session", () => {
         session.dispose();
     });
 
-    it("retires the old wallet on reset even before the UI unmounts", async () => {
-        const taxi = createTaxiWallet({ storage: memoryStorage(), locks: fakeLocks() });
+    it.each(["local", "peer"])("retires the old wallet on reset (%s)", async (how) => {
+        let owner = "original";
+        const taxi = createTaxiWallet({
+            storage: memoryStorage(),
+            locks: fakeLocks(),
+            getWalletId: () => owner,
+        });
         const args = {
             wallet: wallet(),
             operatorInfo: {
@@ -654,7 +663,8 @@ describe("receive session", () => {
         const previous = taxi.receive({ ...args, pending });
         try {
             await vi.waitFor(() => expect(pending).toHaveBeenCalledOnce());
-            taxi.activity.forget();
+            if (how === "local") taxi.activity.forget();
+            else owner = "new";
             finish({ record: PENDING_RECORD } as unknown as PendingDirectTaxi);
             await new Promise((resolve) => setImmediate(resolve));
             expect(record).not.toHaveBeenCalled();
