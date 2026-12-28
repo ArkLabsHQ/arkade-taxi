@@ -151,6 +151,8 @@ Solvers can opt into Taxi-funded Bitcoin-to-asset delivery with `createTaxiCarri
 
 If operators can park a fill, implement `CarrierWriteGuard.startCarrierWrite` from `@arkade-taxi/client/fills` on both the live and observer stores. Under the same lock used to park the row, verify that the fill is active and the saved attempt matches `expected`. If either check fails, throw without calling `start`. Otherwise call `start()` once, release the lock, then await and return its result. Parking cannot cancel a request already in flight.
 
+Use `observeDelivery(row)` on parked submissions. Both adapters check the original graph and recipient output without retrying, refusing or cancelling the fill. The store should accept `settleCarrierAttempt` only for the matching attempt and record the parked row’s receipt atomically with settlement. Until that succeeds, the SDK keeps the inputs reserved.
+
 Use `@arkade-taxi/client/fills/storage` for persisted attempt codecs without importing the Node network transport. Keep the existing signed transaction and outstanding coin reservations across restarts.
 
 ## Development

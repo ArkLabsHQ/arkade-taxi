@@ -14,6 +14,7 @@ export type {
     TaxiCarrierInventory,
     TaxiCarrierQuote,
     TaxiCarrierQuoteRequest,
+    TaxiCarrierObserver,
     TaxiCarrierQuotes,
     TaxiCarrierReconcileOutcome,
     TaxiCarrierSettleOutcome,

@@ -162,6 +162,11 @@ export interface TaxiCarrierQuotes {
     reconcile: (row: TaxiFillRow) => Promise<TaxiCarrierReconcileOutcome>;
 }
 
+export interface TaxiCarrierObserver extends Pick<TaxiCarrierQuotes, "reconcile"> {
+    /** Check an existing submission for proof without replay, refusal or conflict. */
+    observeDelivery: (row: TaxiFillRow) => Promise<TaxiCarrierReconcileOutcome>;
+}
+
 export type TaxiCarrierSettleOutcome =
     { status: "submitted" } | { status: "settled"; txid: string };
 export type TaxiCarrierReconcileOutcome =

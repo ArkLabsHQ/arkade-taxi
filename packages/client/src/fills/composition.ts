@@ -25,6 +25,7 @@ import type {
     TaxiAttempt,
     TaxiAttemptStore,
     TaxiCarrierClient,
+    TaxiCarrierObserver,
     TaxiCarrierQuotes,
     TaxiCarrierTrust,
     TaxiBuildFill,
@@ -122,7 +123,7 @@ const cancellerFor = (options: {
 
 export const createTaxiCarrier = async (
     options: TaxiCarrierComposition,
-): Promise<TaxiCarrierQuotes> => {
+): Promise<TaxiCarrierQuotes & TaxiCarrierObserver> => {
     const solverKeys = options.solverKeys ?? [hex.encode(await options.identity.xOnlyPublicKey())];
     const now = options.now ?? (() => Math.floor(Date.now() / 1000));
     const clientFor =
@@ -223,13 +224,13 @@ export const createTaxiCarrier = async (
         available: reader.available,
         resolve: reader.resolve,
         settle: settler.settle,
-        reconcile: observer.reconcile,
+        ...observer,
     };
 };
 
 export const createTaxiCarrierObserver = async (
     options: TaxiCarrierObserverComposition,
-): Promise<Pick<TaxiCarrierQuotes, "reconcile">> => {
+): Promise<TaxiCarrierObserver> => {
     const solverKeys = options.solverKeys ?? [hex.encode(await options.identity.xOnlyPublicKey())];
     const now = options.now ?? (() => Math.floor(Date.now() / 1000));
     const chain = boundedChain(options.chain, CARRIER_RECONCILE_CHAIN_TIMEOUT_MS);
