@@ -24,6 +24,46 @@ import {
 } from "./carrierFixture";
 
 describe("the carrier conflict canceller", () => {
+    it("checks a park before each conflict submit and finalize", async () => {
+        const store = new MemoryAttemptStore();
+        const { attempt } = seedSubmitting(store);
+        const pins = createCarrierPinLedger();
+        pins.adopt("row", () => {});
+        const submitTx = vi.fn(async (...args: Parameters<typeof defaultArk.submitTx>) => {
+            store.parked = true;
+            return defaultArk.submitTx(...args);
+        });
+        const finalizeTx = vi.fn(defaultArk.finalizeTx);
+        let parkOnRead = false;
+        const cancel = cancellerFor(store, {
+            pins,
+            chain: {
+                getVtxos: async ({ outpoints }) => {
+                    if (parkOnRead) store.parked = true;
+                    return { vtxos: outpoints.filter((point) => point.txid === COIN.txid) };
+                },
+                getVirtualTxs: async () => ({ txs: [] }),
+            },
+            ark: () => ({ ...defaultArk, submitTx, finalizeTx }),
+            coins: async () => [COIN],
+        });
+        const drive = (current: TaxiAttempt) => cancel(rowFor(), current).catch((e: unknown) => e);
+        const first = await drive(attempt);
+        const conflict = (await store.readCarrierAttempt("row"))!;
+        expect(conflict.phase).toBe("cancelling");
+        expect(submitTx).toHaveBeenCalledOnce();
+        expect.soft(finalizeTx).not.toHaveBeenCalled();
+        store.parked = false;
+        parkOnRead = true;
+        const retry = await drive(conflict);
+        expect.soft(submitTx).toHaveBeenCalledOnce();
+        expect.soft(finalizeTx).not.toHaveBeenCalled();
+        expect(first).toEqual(new Error("inactive attempt"));
+        expect(String(retry)).toContain("inactive attempt");
+        expect(await store.readCarrierAttempt("row")).toEqual(conflict);
+        expect(pins.heldFor("row")).toHaveLength(1);
+    });
+
     it("returns every pinned asset to the stored proceeds output in the signed conflict", async () => {
         const store = new MemoryAttemptStore();
         const extra = "34".repeat(32) + "0000";

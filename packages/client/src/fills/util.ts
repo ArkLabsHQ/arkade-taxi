@@ -1,6 +1,13 @@
 import { TapTreeCoder, VtxoScript } from "@arkade-os/sdk";
 import { sameBytes } from "../lockup";
-import type { TaxiCoin } from "./types";
+import type { CarrierWriteGuard, TaxiAttempt, TaxiCoin } from "./types";
+
+export const startCarrierWrite = <T>(
+    store: CarrierWriteGuard,
+    id: string,
+    expected: TaxiAttempt,
+    start: () => Promise<T>,
+): Promise<T> => (store.startCarrierWrite ? store.startCarrierWrite(id, expected, start) : start());
 
 export const messageOf = (error: unknown): string =>
     error instanceof Error ? error.message : String(error);

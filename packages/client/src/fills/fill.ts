@@ -15,12 +15,13 @@ import {
     type CarrierTaprootEvidence,
 } from "./quote";
 import { TAXI_FILL_TEMPLATE, verifyCarrierFillPlan } from "./rebuild";
-import { messageOf, outpointKey, usableSatsOf } from "./util";
+import { messageOf, outpointKey, startCarrierWrite, usableSatsOf } from "./util";
 import type {
     CarrierOutpoint,
     CarrierPin,
     CarrierPinLedger,
     CarrierTaxi,
+    CarrierWriteGuard,
     TaxiAttempt,
     TaxiCarrierQuote,
     TaxiCarrierQuoteRequest,
@@ -35,7 +36,7 @@ import type {
 import type { VerifiedReceiveQuote } from "../receiveQuote";
 
 type Locktime = Readonly<{ kind: "height" | "time"; value: bigint }>;
-export interface CarrierAttemptStore {
+export interface CarrierAttemptStore extends CarrierWriteGuard {
     readCarrierAttempt(id: string): Promise<TaxiAttempt | null>;
     prepareCarrierAttempt(id: string, snapshot: TaxiJsonObject): Promise<boolean>;
     bindCarrierAttempt(
@@ -399,13 +400,15 @@ export const createTaxiReceiveCarrierSettler = (
             }
             liable = true;
             latched = { ...bound, phase: "submitting" };
-            if (deps.now() >= submission.validUntil) {
-                expired = true;
-                throw new Error(
-                    `carrier fill ${row.id} expired before it was sent, at ${submission.validUntil}`,
-                );
-            }
-            await taxi.fills.submitFill(submission);
+            await startCarrierWrite(deps.store, row.id, latched, () => {
+                if (deps.now() >= submission.validUntil) {
+                    expired = true;
+                    throw new Error(
+                        `carrier fill ${row.id} expired before it was sent, at ${submission.validUntil}`,
+                    );
+                }
+                return taxi.fills.submitFill(submission);
+            });
         } catch (error) {
             if (mayHaveWritten && !liable) {
                 const cleanup = await releaseIfProvenNeverSubmitted(

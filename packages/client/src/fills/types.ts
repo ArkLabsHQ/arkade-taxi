@@ -65,7 +65,12 @@ export interface TaxiQuarantinedAttempt {
     reason: string;
 }
 
-export interface TaxiAttemptStore {
+export interface CarrierWriteGuard {
+    /** Serialize the current-attempt check and request start with parking, without waiting for the reply under lock. */
+    startCarrierWrite?<T>(id: string, expected: TaxiAttempt, start: () => Promise<T>): Promise<T>;
+}
+
+export interface TaxiAttemptStore extends CarrierWriteGuard {
     readCarrierAttempt(id: string): Promise<TaxiAttempt | null>;
     prepareCarrierAttempt(id: string, snapshot: TaxiJsonObject): Promise<boolean>;
     bindCarrierAttempt(

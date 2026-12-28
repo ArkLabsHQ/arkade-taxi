@@ -17,7 +17,7 @@ import {
     storedFillRequest,
 } from "./fill";
 import { boundedChain, createTaxiReceiveCarrierObserver, type CarrierProofStore } from "./proof";
-import { messageOf } from "./util";
+import { messageOf, startCarrierWrite } from "./util";
 import { TaxiConnectError, TaxiLookupError, TaxiRateLimitedError } from "./fetch";
 import type {
     CarrierOutpoint,
@@ -202,10 +202,15 @@ export const createTaxiCarrier = async (
                               `carrier fill ${row.id} is bound to ${String(attempt.snapshot.provider)}, not ${taxi.provider}`,
                           );
                       }
+                      let started = false;
                       try {
-                          await taxi.fills.submitFill(request);
+                          await startCarrierWrite(options.store, row.id, attempt, async () => {
+                              if (now() >= request.validUntil) return;
+                              started = true;
+                              await taxi.fills.submitFill(request);
+                          });
                       } catch (error) {
-                          if (!refusedBeforeSending(error)) throw error;
+                          if (started && !refusedBeforeSending(error)) throw error;
                           throw new CarrierReplayUnsentError(
                               `carrier fill ${row.id} was not replayed: ${messageOf(error)}`,
                           );

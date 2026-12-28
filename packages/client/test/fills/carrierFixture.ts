@@ -177,6 +177,7 @@ export const COIN: TaxiCoin = {
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 export class MemoryAttemptStore implements TaxiAttemptStore {
+    parked = false;
     readonly attempts = new Map<string, TaxiAttempt>();
     readonly refused = new Map<string, string>();
 
@@ -185,6 +186,11 @@ export class MemoryAttemptStore implements TaxiAttemptStore {
     private matches(id: string, expected: TaxiAttempt): boolean {
         const current = this.attempts.get(id);
         return current !== undefined && encodeTaxiAttempt(current) === encodeTaxiAttempt(expected);
+    }
+
+    async startCarrierWrite<T>(id: string, expected: TaxiAttempt, start: () => Promise<T>) {
+        if (this.parked || !this.matches(id, expected)) throw new Error("inactive attempt");
+        return start();
     }
 
     async readCarrierAttempt(id: string): Promise<TaxiAttempt | null> {
