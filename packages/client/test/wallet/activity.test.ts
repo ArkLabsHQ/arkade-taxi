@@ -355,6 +355,44 @@ it.each(["first", "retry"])("recognizes the %s return after retry, refresh and r
     expect(finished.isReleased(r.network, `${TAXI} tr_02`)).toBe(false);
 });
 
+const closed = Array.from({ length: 200 }, (_, i) =>
+    activity({
+        transferId: `closed_${i}`,
+        state: "recycled",
+        createdAt: NOW + 200 - i,
+        updatedAt: NOW + 201,
+    }),
+);
+
+it.each(["recovered", "refunded"])("keeps a signed %s payout through the history cap", (state) => {
+    const txid = "eb".repeat(32);
+    const r = activity({ state, expectedReleaseTxid: "de".repeat(32), otherReleaseTxids: [txid] });
+    const { store } = setup([...closed, r]);
+    store.record(activity({ transferId: "latest" }));
+    const rows = store.read(r.network);
+    expect(rows).toHaveLength(202);
+    const reopened = setup(rows).store;
+    reopened.confirmSenderReleases(r.network, [{ txid, vout: 1 }]);
+    expect(reopened.isReleased(r.network, `${TAXI} ${r.transferId}`)).toBe(true);
+    expect(reopened.read(r.network)).toHaveLength(201);
+});
+
+it("retains a recovered payment only for the owner still owed the return", () => {
+    const r = activity({ state: "recovered" });
+    const payee = activity({ ...r, transferId: "payee", role: "receiver", returnsTo: "receiver" });
+    const { store } = setup([
+        ...closed,
+        r,
+        payee,
+        { ...r, transferId: "other", returnsTo: "receiver" },
+        { ...r, transferId: "paid", state: "refunded" },
+    ]);
+    store.record(activity({ transferId: "latest" }));
+    const rows = store.read(r.network);
+    expect(rows).toHaveLength(203);
+    expect(rows.slice(-2)).toEqual([r, payee]);
+});
+
 it("does not rewrite a single signed return when a snapshot has no other attempts", () => {
     const r = activity({ expectedReleaseTxid: "ef".repeat(32) });
     const { store } = setup([r]);

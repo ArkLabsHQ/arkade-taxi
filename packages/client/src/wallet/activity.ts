@@ -178,13 +178,16 @@ const merge = (current: TaxiActivity, next: TaxiActivity): TaxiActivity => {
     return merged;
 };
 const withinCap = (records: TaxiActivity[]): TaxiActivity[] => {
-    const evicted = new Set(
-        records
-            .filter((r) => !isTaxiActivityOpen(r))
-            .sort((a, b) => b.createdAt - a.createdAt)
-            .slice(MAX_CLOSED),
-    );
-    return records.filter((r) => !evicted.has(r));
+    let closed = 0;
+    return records.filter((r) => {
+        if (isTaxiActivityOpen(r)) return true;
+        if (!r.releaseTxid) {
+            if (r.role === "sender" && r.expectedReleaseTxid) return true;
+            if (r.state === "recovered" && r.role === (r.returnsTo ?? "sender")) return true;
+        }
+        // record() prepends each change, including late confirmations of old payments.
+        return ++closed <= MAX_CLOSED;
+    });
 };
 
 export const taxiActivityTxids = (r: TaxiActivity): string[] => {
