@@ -966,13 +966,14 @@ describe("durable submission resumption", () => {
                     backoffSeconds: 1,
                 });
 
+            vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
             const first = make(advancesA, "slow-worker").resume(buildRequest().advanceId);
-            await submitted;
-            await new Promise((resolve) => setTimeout(resolve, 1_200));
+            await expect(Promise.race([submitted, first])).resolves.toBeUndefined();
+            await vi.advanceTimersByTimeAsync(1_200);
             const second = make(new AdvanceRepository(dbB), "takeover-worker").resume(
                 buildRequest().advanceId,
             );
-            await new Promise((resolve) => setTimeout(resolve, 100));
+            await vi.advanceTimersByTimeAsync(100);
             const callsBeforeRelease = external.submitTx.mock.calls.length;
             release();
             const results = await Promise.all([first, second]);
@@ -983,6 +984,7 @@ describe("durable submission resumption", () => {
             dbA = undefined;
             dbB = undefined;
         } finally {
+            vi.useRealTimers();
             release();
             dbA?.close();
             dbB?.close();
@@ -1031,13 +1033,14 @@ describe("durable submission resumption", () => {
                     leaseSeconds: 1,
                     backoffSeconds: 1,
                 });
+            vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
             const first = make(advancesA, "slow-signer").resume(buildRequest().advanceId);
-            await signing;
-            await new Promise((resolve) => setTimeout(resolve, 1_200));
+            await expect(Promise.race([signing, first])).resolves.toBeUndefined();
+            await vi.advanceTimersByTimeAsync(1_200);
             const second = make(new AdvanceRepository(dbB), "signer-takeover").resume(
                 buildRequest().advanceId,
             );
-            await new Promise((resolve) => setTimeout(resolve, 100));
+            await vi.advanceTimersByTimeAsync(100);
             const callsBeforeRelease = sign.mock.calls.length;
             release();
             expect(await Promise.all([first, second])).toEqual([true, false]);
@@ -1047,6 +1050,7 @@ describe("durable submission resumption", () => {
             dbA = undefined;
             dbB = undefined;
         } finally {
+            vi.useRealTimers();
             release();
             dbA?.close();
             dbB?.close();
