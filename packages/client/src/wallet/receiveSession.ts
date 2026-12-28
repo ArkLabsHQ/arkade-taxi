@@ -341,6 +341,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
     const authorized = (wanted = epoch) => wanted === epoch && allowed();
 
     const publish = () => {
+        // A paused session can still show local activity and sender watch cleanup.
         if (!alive || !current()) return;
         state = {
             claims: queue.snapshot(),
@@ -352,7 +353,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
     };
 
     const setHeld = (url: string, entries: readonly HeldEntry[]) => {
-        if (!allowed()) return;
+        if (entries.length && !allowed()) return;
         const next = [...entries];
         heldUpdates.set(url, next);
         collector?.update(url, next);
@@ -528,7 +529,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
     const watchOptions = {
         network,
         wallet,
-        readActivity: () => activity.read(network),
+        readActivity: (net: string) => activity.read(net),
         recordRelease: (net: string, url: string, entry: HeldWire, txid: string) => {
             if (allowed()) activity.recordRelease(net, url, entry, txid);
         },
