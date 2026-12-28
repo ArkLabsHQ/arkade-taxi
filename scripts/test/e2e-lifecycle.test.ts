@@ -91,9 +91,10 @@ describe("E2E artifact lifecycle", () => {
         const pidFile = resolve(root, "descendant.pid");
         const script = [
             'const { spawn } = require("node:child_process")',
-            'const { writeFileSync } = require("node:fs")',
+            'const { renameSync, writeFileSync } = require("node:fs")',
             'const descendant = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" })',
-            "writeFileSync(process.argv[1], String(descendant.pid))",
+            'writeFileSync(process.argv[1] + ".tmp", String(descendant.pid))',
+            'renameSync(process.argv[1] + ".tmp", process.argv[1])',
             "setInterval(() => {}, 1000)",
         ].join(";");
         let descendantPid: number | undefined;
