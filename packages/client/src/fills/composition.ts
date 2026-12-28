@@ -17,7 +17,7 @@ import {
     storedFillRequest,
 } from "./fill";
 import { boundedChain, createTaxiReceiveCarrierObserver, type CarrierProofStore } from "./proof";
-import { messageOf } from "./util";
+import { messageOf, startCarrierWrite } from "./util";
 import { TaxiConnectError, TaxiLookupError, TaxiRateLimitedError } from "./fetch";
 import type {
     CarrierOutpoint,
@@ -25,6 +25,7 @@ import type {
     TaxiAttempt,
     TaxiAttemptStore,
     TaxiCarrierClient,
+    TaxiCarrierObserver,
     TaxiCarrierQuotes,
     TaxiCarrierTrust,
     TaxiBuildFill,
@@ -122,7 +123,7 @@ const cancellerFor = (options: {
 
 export const createTaxiCarrier = async (
     options: TaxiCarrierComposition,
-): Promise<TaxiCarrierQuotes> => {
+): Promise<TaxiCarrierQuotes & TaxiCarrierObserver> => {
     const solverKeys = options.solverKeys ?? [hex.encode(await options.identity.xOnlyPublicKey())];
     const now = options.now ?? (() => Math.floor(Date.now() / 1000));
     const clientFor =
@@ -202,10 +203,15 @@ export const createTaxiCarrier = async (
                               `carrier fill ${row.id} is bound to ${String(attempt.snapshot.provider)}, not ${taxi.provider}`,
                           );
                       }
+                      let started = false;
                       try {
-                          await taxi.fills.submitFill(request);
+                          await startCarrierWrite(options.store, row.id, attempt, async () => {
+                              if (now() >= request.validUntil) return;
+                              started = true;
+                              await taxi.fills.submitFill(request);
+                          });
                       } catch (error) {
-                          if (!refusedBeforeSending(error)) throw error;
+                          if (started && !refusedBeforeSending(error)) throw error;
                           throw new CarrierReplayUnsentError(
                               `carrier fill ${row.id} was not replayed: ${messageOf(error)}`,
                           );
@@ -218,13 +224,13 @@ export const createTaxiCarrier = async (
         available: reader.available,
         resolve: reader.resolve,
         settle: settler.settle,
-        reconcile: observer.reconcile,
+        ...observer,
     };
 };
 
 export const createTaxiCarrierObserver = async (
     options: TaxiCarrierObserverComposition,
-): Promise<Pick<TaxiCarrierQuotes, "reconcile">> => {
+): Promise<TaxiCarrierObserver> => {
     const solverKeys = options.solverKeys ?? [hex.encode(await options.identity.xOnlyPublicKey())];
     const now = options.now ?? (() => Math.floor(Date.now() / 1000));
     const chain = boundedChain(options.chain, CARRIER_RECONCILE_CHAIN_TIMEOUT_MS);

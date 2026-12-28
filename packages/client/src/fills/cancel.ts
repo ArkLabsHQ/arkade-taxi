@@ -13,11 +13,12 @@ import {
 import { packetForSpend } from "../spend";
 import { CARRIER_FILL_MARGIN_SECONDS } from "./quote";
 import { carrierFillIds, stringField, type CarrierChainReader } from "./proof";
-import { deadlined, messageOf, outpointKey } from "./util";
+import { deadlined, messageOf, outpointKey, startCarrierWrite } from "./util";
 import { carrierTaprootEvidence, decodeCarrierAttemptInputs } from "./quote";
 import type {
     CarrierOutpoint,
     CarrierPinLedger,
+    CarrierWriteGuard,
     TaxiAttempt,
     TaxiCarrierReconcileOutcome,
     TaxiChainReader,
@@ -29,7 +30,7 @@ import type {
 export const CARRIER_CONFLICT_AFTER_SECONDS = 900;
 export const CARRIER_CANCEL_ARK_TIMEOUT_MS = 120_000;
 
-export interface CarrierConflictStore {
+export interface CarrierConflictStore extends CarrierWriteGuard {
     cancelCarrierAttempt(id: string, expected: TaxiAttempt, next: TaxiAttempt): Promise<boolean>;
     refuseCancelledCarrierAttempt(
         id: string,
@@ -325,7 +326,7 @@ const finalizedOnChain = async (
     return vtxos.some((vtxo) => vtxo.txid === conflict.txid && vtxo.vout === 0);
 };
 
-export const createCarrierConflictCanceller = (config: CarrierConflictDeps) => {
+export const createCarrierConflictCanceller = (deps: CarrierConflictDeps) => {
     const outstanding = new Set<string>();
     const write: CarrierConflictWrite = (call, operation, start) => {
         if (outstanding.has(operation))
@@ -336,8 +337,12 @@ export const createCarrierConflictCanceller = (config: CarrierConflictDeps) => {
         work.then(forget, forget);
         return deadlined(CARRIER_CANCEL_ARK_TIMEOUT_MS, call, work);
     };
-    const deps: ConflictDeps = { ...config, write };
     return async (row: TaxiFillRow, attempt: TaxiAttempt): Promise<TaxiCarrierReconcileOutcome> => {
+        const guarded = (current: TaxiAttempt): ConflictDeps => ({
+            ...deps,
+            write: (call, operation, start) =>
+                write(call, operation, () => startCarrierWrite(deps.store, row.id, current, start)),
+        });
         const label = `carrier conflict ${row.id}`;
         const pinned = decodeCarrierAttemptInputs(attempt.snapshot, row.id);
         const fillIds = carrierFillIds(attempt, label);
@@ -354,7 +359,7 @@ export const createCarrierConflictCanceller = (config: CarrierConflictDeps) => {
             if (seen.kind !== "unspent") return PENDING;
             const next = await buildConflict(deps, attempt, pinned, label);
             if (!(await deps.store.cancelCarrierAttempt(row.id, attempt, next))) return PENDING;
-            return submitStored(deps, storedConflictOf(next, pinned, label), label);
+            return submitStored(guarded(next), storedConflictOf(next, pinned, label), label);
         }
         if (attempt.phase !== "cancelling") {
             throw new Error(`${label} is '${attempt.phase}', which has no conflict to make`);
@@ -381,8 +386,8 @@ export const createCarrierConflictCanceller = (config: CarrierConflictDeps) => {
         }
         const seen = await evidenceOf(deps.chain, pinned, conflict.ids, fillIds);
         if (seen.kind === "stuck") return { status: "stuck", reason: seen.reason };
-        if (seen.kind === "unspent") return submitStored(deps, conflict, label);
+        if (seen.kind === "unspent") return submitStored(guarded(attempt), conflict, label);
         if (seen.kind === "fill" || seen.kind === "unknown") return PENDING;
-        return finalizePending(deps, conflict, label);
+        return finalizePending(guarded(attempt), conflict, label);
     };
 };

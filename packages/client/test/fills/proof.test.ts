@@ -24,6 +24,70 @@ import {
 } from "./carrierFixture";
 
 describe("the carrier fill proof observer", () => {
+    it.each(["submitting", "cancelling"] as const)(
+        "observes a parked %s attempt without replay or conflict, releasing only on durable proof",
+        async (phase) => {
+            const store = new MemoryAttemptStore();
+            const { graph, attempt } = seedSubmitting(store);
+            store.attempts.set("row", { ...attempt, phase });
+            const pins = createCarrierPinLedger();
+            const release = vi.fn();
+            pins.adopt("row", release);
+            const unanswered = new Set(["row"]);
+            const write = vi.fn(async () => {
+                throw new Error("unexpected write");
+            });
+            const finalTx = txOf(graph.arkTx);
+            const checkpoint = txOf(graph.checkpoints[0]!);
+            let makerOutput = 1;
+            const { observeDelivery } = createTaxiReceiveCarrierObserver({
+                store,
+                pins,
+                chain: settlementChain(finalTx, checkpoint, () => makerOutput),
+                cancel: write,
+                resubmit: write,
+                unanswered,
+            });
+            const row = rowFor({ state: "stuck" });
+            const record = vi.spyOn(store, "settleCarrierAttempt").mockResolvedValueOnce(false);
+            expect(await observeDelivery(row)).toEqual({ status: "pending" });
+            expect(record).not.toHaveBeenCalled();
+            makerOutput = 0;
+            expect(await observeDelivery(row)).toEqual({ status: "pending" });
+            expect(release).not.toHaveBeenCalled();
+            expect(await observeDelivery(row)).toEqual({ status: "settled", txid: finalTx.id });
+            expect(await observeDelivery(row)).toEqual({ status: "pending" });
+            expect(write).not.toHaveBeenCalled();
+            expect(release).toHaveBeenCalledOnce();
+            expect(unanswered.size).toBe(0);
+        },
+    );
+
+    it("leaves a parked row without a submitted attempt alone", async () => {
+        const store = new MemoryAttemptStore();
+        const pins = createCarrierPinLedger();
+        const release = vi.fn();
+        pins.adopt("row", release);
+        const unused = vi.fn(async () => {
+            throw new Error("unexpected lookup or write");
+        });
+        const { observeDelivery } = createTaxiReceiveCarrierObserver({
+            store,
+            pins,
+            chain: { getVtxos: unused, getVirtualTxs: unused },
+            cancel: unused,
+        });
+        const row = rowFor({ state: "stuck" });
+        const refuse = vi.spyOn(store, "refuseUnattemptedCarrierFill");
+        expect(await observeDelivery(row)).toEqual({ status: "pending" });
+        store.attempts.set("row", { phase: "prepared", snapshot: {} });
+        expect(await observeDelivery(row)).toEqual({ status: "pending" });
+        expect(store.attempts.get("row")?.phase).toBe("prepared");
+        expect(refuse).not.toHaveBeenCalled();
+        expect(unused).not.toHaveBeenCalled();
+        expect(release).not.toHaveBeenCalled();
+    });
+
     it.each(["prepared", "quoted"] as const)(
         "refuses a restored %s attempt without posting, cancelling or looking up a fill",
         async (phase) => {

@@ -9,7 +9,7 @@ import type {
     CarrierOutpoint,
     TaxiAttempt,
     TaxiCarrierReconcileOutcome,
-    TaxiCarrierQuotes,
+    TaxiCarrierObserver,
     TaxiChainReader,
     TaxiChainVtxo,
     TaxiFillRow,
@@ -293,18 +293,24 @@ const releaseEveryPin = (pins: CarrierPinLedger, id: string): void => {
 
 export const createTaxiReceiveCarrierObserver = (
     deps: TaxiCarrierProofDeps,
-): Pick<TaxiCarrierQuotes, "reconcile"> => ({
-    reconcile: observeWith(deps, new Map<string, string>()),
-});
+): TaxiCarrierObserver => {
+    const observe = observeWith(deps, new Map<string, string>());
+    return {
+        reconcile: (row) => observe(row, false),
+        observeDelivery: (row) => observe(row, true),
+    };
+};
 
 const observeWith =
     (deps: TaxiCarrierProofDeps, raised: Map<string, string>) =>
-    async (row: TaxiFillRow): Promise<TaxiCarrierReconcileOutcome> => {
+    async (row: TaxiFillRow, proofOnly: boolean): Promise<TaxiCarrierReconcileOutcome> => {
         const forget = (): void => {
             deps.unanswered?.delete(row.id);
             raised.delete(row.id);
         };
         const attempt = await deps.store.readCarrierAttempt(row.id);
+        if (proofOnly && attempt?.phase !== "submitting" && attempt?.phase !== "cancelling")
+            return { status: "pending" };
         if (attempt === null) {
             const reason =
                 "not filled: receive-carrier settlement stopped before preparing an attempt";
@@ -346,6 +352,7 @@ const observeWith =
         }
         raised.delete(row.id);
         if (proof === null) {
+            if (proofOnly) return { status: "pending" };
             if (attempt.phase === "submitting" && deps.resubmit && deps.unanswered?.has(row.id)) {
                 try {
                     await deps.resubmit(row, attempt);

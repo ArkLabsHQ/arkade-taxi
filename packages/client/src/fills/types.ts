@@ -65,7 +65,12 @@ export interface TaxiQuarantinedAttempt {
     reason: string;
 }
 
-export interface TaxiAttemptStore {
+export interface CarrierWriteGuard {
+    /** Under the park lock, reject an inactive or changed attempt or call start() once. Unlock before awaiting its result. */
+    startCarrierWrite?<T>(id: string, expected: TaxiAttempt, start: () => Promise<T>): Promise<T>;
+}
+
+export interface TaxiAttemptStore extends CarrierWriteGuard {
     readCarrierAttempt(id: string): Promise<TaxiAttempt | null>;
     prepareCarrierAttempt(id: string, snapshot: TaxiJsonObject): Promise<boolean>;
     bindCarrierAttempt(
@@ -155,6 +160,11 @@ export interface TaxiCarrierQuotes {
     available: (request: TaxiCarrierQuoteRequest) => Promise<TaxiCarrierInventory>;
     settle: (row: TaxiFillRow) => Promise<TaxiCarrierSettleOutcome>;
     reconcile: (row: TaxiFillRow) => Promise<TaxiCarrierReconcileOutcome>;
+}
+
+export interface TaxiCarrierObserver extends Pick<TaxiCarrierQuotes, "reconcile"> {
+    /** Check an existing submission for proof without replay, refusal or conflict. */
+    observeDelivery: (row: TaxiFillRow) => Promise<TaxiCarrierReconcileOutcome>;
 }
 
 export type TaxiCarrierSettleOutcome =

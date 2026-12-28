@@ -1,6 +1,7 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
     CarrierReplayUnsentError,
+    type CarrierWriteGuard,
     TaxiConnectError,
     TaxiLookupError,
     TaxiRateLimitedError,
@@ -23,6 +24,60 @@ const captureFetch = (respond: () => Response | Promise<Response>) => {
 };
 
 describe("the Taxi carrier composition", () => {
+    it("replays an unanswered fill once on a store without a write guard", async () => {
+        const store = new MemoryAttemptStore();
+        const legacy: CarrierWriteGuard = store;
+        legacy.startCarrierWrite = undefined;
+        const { attempt } = seedSubmitting(store);
+        const posted = captureFetch(() => new Response(null, { status: 503 }));
+        const reconcile = await carrierFor(store, { unanswered: ["row"] });
+        await expect(reconcile(rowFor())).rejects.toThrow();
+        expect(await reconcile(rowFor())).toEqual({ status: "pending" });
+        expect(posted).toHaveLength(1);
+        expect(await store.readCarrierAttempt("row")).toEqual(attempt);
+    });
+
+    it("does not replay a fill parked while awaiting proof", async () => {
+        const store = new MemoryAttemptStore();
+        const { attempt } = seedSubmitting(store);
+        const pins = createCarrierPinLedger();
+        pins.adopt("row", () => {});
+        const posted = captureFetch(() => new Response(null, { status: 503 }));
+        const reconcile = await carrierFor(store, {
+            pins,
+            unanswered: ["row"],
+            chain: {
+                getVtxos: async () => {
+                    store.parked = true;
+                    return { vtxos: [] };
+                },
+                getVirtualTxs: async () => ({ txs: [] }),
+            },
+        });
+        const replay = () =>
+            expect(reconcile(rowFor())).rejects.toBeInstanceOf(CarrierReplayUnsentError);
+        await replay();
+        await replay();
+        expect(posted).toEqual([]);
+        expect(await store.readCarrierAttempt("row")).toEqual(attempt);
+        expect(pins.heldFor("row")).toHaveLength(1);
+    });
+
+    it("skips a replay that expires while waiting for permission to write", async () => {
+        const store = new MemoryAttemptStore();
+        seedSubmitting(store);
+        let now = 1_000;
+        store.startCarrierWrite = async (_id, _expected, start) => {
+            now = 1_530;
+            return start();
+        };
+        const posted = captureFetch(() => new Response(null, { status: 503 }));
+        const reconcile = await carrierFor(store, { unanswered: ["row"], now: () => now });
+        expect(await reconcile(rowFor())).toEqual({ status: "pending" });
+        expect(now).toBe(1_530);
+        expect(posted).toEqual([]);
+    });
+
     it.each([
         ["the limiter", () => new TaxiRateLimitedError("taxi host is rate-limited: taxi.example")],
         [

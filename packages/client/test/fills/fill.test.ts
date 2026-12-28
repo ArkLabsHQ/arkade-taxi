@@ -5,6 +5,7 @@ import { carrierFillSigner, storedFillRequest } from "../../src/fills";
 import {
     DIRECTED_NONCE,
     DIRECTED_NONCE_V2,
+    MemoryAttemptStore,
     directedFill,
     gateKey,
     keysOn,
@@ -54,6 +55,21 @@ describe("the carrier fill signer", () => {
 });
 
 describe("settling a carrier fill", () => {
+    it("does not post if parked after recording the submission", async () => {
+        const store = new MemoryAttemptStore();
+        const mark = store.markCarrierAttemptSubmitting.bind(store);
+        store.markCarrierAttemptSubmitting = async (...args) => {
+            const marked = await mark(...args);
+            store.parked = true;
+            return marked;
+        };
+        const { submitFill, pins, outcome } = await settleCase({ store });
+        expect(submitFill).not.toHaveBeenCalled();
+        expect(outcome).toEqual(new Error("inactive attempt"));
+        expect((await store.readCarrierAttempt("row"))?.phase).toBe("submitting");
+        expect(pins.heldFor("row")).toHaveLength(1);
+    });
+
     it("binds the signed graph before it posts, and posts exactly the bytes it bound", async () => {
         const { store, submitFill, outcome, unanswered, atPost } = await settleCase({
             over: {
@@ -193,7 +209,7 @@ describe("settling a carrier fill", () => {
         expect(store.attempts.get("row")?.phase).toBe("prepared");
     });
 
-    it("sends the fill when a store read fails after the latch: the CAS is the last fallible step", async () => {
+    it("submits the latched graph without a second readCarrierAttempt call", async () => {
         const { store, submitFill, pins, unanswered, atPost, outcome } = await settleCase({
             over: (opened) => {
                 const mark = opened.markCarrierAttemptSubmitting.bind(opened);
