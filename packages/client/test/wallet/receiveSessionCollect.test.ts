@@ -280,6 +280,24 @@ beforeEach(() => {
 });
 
 describe("receive session held collection", () => {
+    it("clears sender-only holds on pause before the next snapshot arrives", async () => {
+        const { store } = makeActivity();
+        store.record(activityRecord());
+        control.held = [heldEntry()];
+        const session = createReceiveSession(
+            options({ activity: store, storage: memoryStorage(), getCoins: async () => [] }),
+        );
+        try {
+            await vi.waitFor(() => expect(session.snapshot().held.held.size).toBe(1));
+            session.setActive(false);
+            control.held = [];
+            session.setActive(true);
+            expect(session.snapshot().held.held.size).toBe(0);
+        } finally {
+            session.dispose();
+        }
+    });
+
     it("reads again on unlock without letting the old snapshot consume queued updates", async () => {
         const activity = makeActivity();
         activity.store.record(activityRecord({ expectedReleaseTxid: RELEASE }));
