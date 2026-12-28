@@ -30,6 +30,7 @@ export interface TaxiActivity {
     spentTxid?: string;
     expectedReleaseTxid?: string;
     otherReleaseTxids?: string[];
+    reportedReleaseTxid?: string;
     releaseTxid?: string;
     state: string;
     submissionPhase?: string;
@@ -44,7 +45,8 @@ type StatusClient = Pick<TaxiClient, "status" | "sponsoredStatus"> &
     Partial<Pick<TaxiClient, "subscribeTransfers">>;
 
 export interface TaxiActivityStoreOptions {
-    storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+    storage: Pick<Storage, "getItem" | "setItem" | "removeItem"> &
+        Partial<Pick<Storage, "key" | "length">>;
     client?: (url: string) => StatusClient;
     onError?: (error: unknown, message: string) => void;
     /** Unix seconds. */
@@ -53,6 +55,7 @@ export interface TaxiActivityStoreOptions {
 }
 
 const STORAGE_KEY = "taxiActivity";
+const REVISION = STORAGE_KEY + ":";
 const MAX_CLOSED = 200;
 const MAX_TEXT = 512;
 const MAX_UNITS = 2n ** 64n - 1n;
@@ -109,6 +112,7 @@ export const isTaxiActivity = (value: unknown): value is TaxiActivity => {
         optional(r.destination, isText) &&
         optional(r.returnsTo, (to) => to === "sender" || to === "receiver") &&
         validOtherReturns(r) &&
+        optional(r.reportedReleaseTxid, isCanonicalTxid) &&
         [r.lockupTxid, r.claimTxid, r.spentTxid, r.releaseTxid, r.expectedReleaseTxid].every(
             (txid) => optional(txid, isCanonicalTxid),
         ) &&
@@ -122,12 +126,16 @@ export const isTaxiActivity = (value: unknown): value is TaxiActivity => {
 };
 
 // Older records may have invalid release metadata. Keep the underlying payment recoverable.
-const storedActivity = (r: Partial<TaxiActivity> | null): r is TaxiActivity => {
+const storedActivity = (value: unknown): value is TaxiActivity => {
+    const r = value as Partial<TaxiActivity> | null;
     if (!r || typeof r !== "object") return false;
     if (!optional(r.releaseTxid, isCanonicalTxid)) delete r.releaseTxid;
     if (!optional(r.expectedReleaseTxid, isCanonicalTxid)) delete r.expectedReleaseTxid;
     if (!validOtherReturns(r)) delete r.otherReleaseTxids;
-    if (r.role === "sender" && r.releaseTxid !== r.expectedReleaseTxid) delete r.releaseTxid;
+    if (r.role === "sender" && r.releaseTxid && r.releaseTxid !== r.expectedReleaseTxid) {
+        if (r.state === "refunded" && !r.expectedReleaseTxid) r.reportedReleaseTxid = r.releaseTxid;
+        delete r.releaseTxid;
+    }
     return isTaxiActivity(r);
 };
 
@@ -137,6 +145,8 @@ export const taxiActivityKey = ({
     transferId,
 }: Pick<TaxiActivity, "role" | "taxiUrl" | "transferId">): string =>
     `${role} ${taxiUrl} ${transferId}`;
+
+const storageId = (row: TaxiActivity) => `${row.network}\0${taxiActivityKey(row)}`;
 
 export const isTaxiActivityOpen = ({
     mode,
@@ -264,11 +274,59 @@ export class TaxiActivityStore {
         }
     }
 
+    private revisions(): string[] {
+        const { storage } = this.options;
+        const keys: string[] = [];
+        if (storage.key) {
+            const count = storage.length ?? 0;
+            for (let i = 0; i < count; i++) {
+                const key = storage.key(i);
+                if (key?.startsWith(REVISION)) keys.push(key);
+            }
+        }
+        return keys.sort();
+    }
+
+    private snapshot(strict = false) {
+        const { storage } = this.options;
+        const records = new Map<string, TaxiActivity>();
+        const revisions = new Map<string, string>();
+        let next = 1;
+        const parse = (key: string, empty?: unknown): unknown => {
+            try {
+                const raw = storage.getItem(key);
+                return raw === null ? empty : JSON.parse(raw);
+            } catch (error) {
+                if (strict) throw error;
+            }
+        };
+        const stored = parse(STORAGE_KEY, []);
+        let mirror = Array.isArray(stored);
+        const add = (value: unknown, key?: string) => {
+            if ((strict || !key) && !isTaxiActivity(value)) {
+                if (strict) throw new Error("Unreadable Taxi activity");
+                if (!key) mirror = false;
+            }
+            if (!storedActivity(value)) return;
+            const id = storageId(value);
+            if (key) revisions.set(key, id);
+            const before = records.get(id);
+            records.delete(id);
+            records.set(id, before ? merge(before, value) : value);
+        };
+        if (strict && !mirror) throw new Error("Unreadable Taxi activity");
+        if (Array.isArray(stored)) for (const row of stored.reverse()) add(row);
+        for (const key of this.revisions()) {
+            const n = Number(key.split(":")[1]);
+            if (Number.isSafeInteger(n)) next = Math.max(next, n + 1);
+            add(parse(key), key);
+        }
+        return { records: [...records.values()].reverse(), revisions, next, mirror };
+    }
+
     private readAll(): TaxiActivity[] {
         try {
-            const raw = this.options.storage.getItem(STORAGE_KEY);
-            const stored: unknown = raw === null ? [] : JSON.parse(raw);
-            return Array.isArray(stored) ? stored.filter(storedActivity) : [];
+            return withinCap(this.snapshot().records);
         } catch {
             return [];
         }
@@ -281,6 +339,10 @@ export class TaxiActivityStore {
 
     readonly read = (network: string): TaxiActivity[] =>
         this.readAll().filter((r) => r.network === network);
+    readonly unresolved = (network: string): TaxiActivity[] =>
+        this.snapshot(true).records.filter(
+            (r) => r.network === network && isTaxiActivityUnresolved(r),
+        );
     readonly getVersion = (): number => this.version;
     get resetSignal(): AbortSignal {
         if (!this.lifetime) {
@@ -299,6 +361,7 @@ export class TaxiActivityStore {
     }
 
     private readonly onStorage = (event: StorageEvent): void => {
+        if (event.key?.startsWith(REVISION)) return this.notify();
         if (event.key !== STORAGE_KEY && event.key !== null) return;
         if (event.key === null || (event.newValue === null && event.oldValue !== null))
             this.reset();
@@ -316,17 +379,32 @@ export class TaxiActivityStore {
 
     readonly record = (next: TaxiActivity): void => {
         try {
-            const records = this.readAll();
-            const current = records.find((r) => taxiActivityKey(r) === taxiActivityKey(next));
+            const { records, revisions, next: sequence, mirror } = this.snapshot();
+            const id = storageId(next);
+            const current = records.find((r) => storageId(r) === id);
             const merged = current ? merge(current, next) : next;
             if (!isTaxiActivity(merged))
                 return this.report(merged, `not recording Taxi transfer ${next.transferId}`);
             if (current && JSON.stringify(current) === JSON.stringify(merged)) return;
-            this.options.storage.setItem(
-                STORAGE_KEY,
-                JSON.stringify(withinCap([merged, ...records.filter((r) => r !== current)])),
-            );
-            this.notify();
+            const { storage } = this.options;
+            const kept = withinCap([merged, ...records.filter((r) => r !== current)]);
+            if (!storage.key || storage.length === undefined) {
+                if (!mirror) throw new Error("Unreadable Taxi activity");
+                storage.setItem(STORAGE_KEY, JSON.stringify(kept));
+                return this.notify();
+            }
+            // A tab can still see an older localStorage snapshot after acquiring a Web Lock.
+            const nonce = crypto.getRandomValues(new Uint32Array(4)).join("-");
+            const key = REVISION + String(sequence).padStart(16, "0") + ":" + nonce;
+            storage.setItem(key, JSON.stringify(merged));
+            try {
+                const retained = new Set(kept.slice(1).map(storageId));
+                for (const [prior, owner] of revisions)
+                    if (!retained.has(owner)) storage.removeItem(prior);
+                if (mirror) storage.setItem(STORAGE_KEY, JSON.stringify(kept));
+            } finally {
+                this.notify();
+            }
         } catch (error) {
             this.report(error, `could not record Taxi transfer ${next.transferId}`);
         }
@@ -418,6 +496,7 @@ export class TaxiActivityStore {
 
     readonly forget = (): void => {
         this.reset();
+        for (const key of this.revisions()) this.options.storage.removeItem(key);
         this.options.storage.removeItem(STORAGE_KEY);
         this.notify();
     };
