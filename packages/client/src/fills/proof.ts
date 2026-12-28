@@ -3,11 +3,13 @@ import { getArkPsbtFields, Transaction, VtxoTaprootTree } from "@arkade-os/sdk";
 import { verifyCarrierFillPlan } from "./rebuild";
 import { canonicalDecimal, decodeCarrierAttemptInputs } from "./quote";
 import { CarrierReplayUnsentError, refuseNeverSubmitted } from "./fill";
-import { deadlined, messageOf, sameVtxoTaprootTrees } from "./util";
+import { encodeTaxiAttempt } from "./attempt";
+import { deadlined, messageOf, outpointKey, sameVtxoTaprootTrees } from "./util";
 import type {
     CarrierPinLedger,
     CarrierOutpoint,
     TaxiAttempt,
+    TaxiAttemptStore,
     TaxiCarrierReconcileOutcome,
     TaxiCarrierObserver,
     TaxiChainReader,
@@ -26,7 +28,9 @@ import {
 export type CarrierSpentVtxo = TaxiChainVtxo;
 export type CarrierChainReader = TaxiChainReader;
 
-export interface CarrierProofStore {
+export interface CarrierProofStore extends Partial<
+    Pick<TaxiAttemptStore, "refuseCancelledCarrierAttempt">
+> {
     readCarrierAttempt(id: string): Promise<TaxiAttempt | null>;
     settleCarrierAttempt(id: string, expected: TaxiAttempt, fillTxid: string): Promise<boolean>;
     refuseNeverSubmittedCarrierAttempt(
@@ -287,8 +291,104 @@ const assertSameSpendCommitment = (
     }
 };
 
+export interface StoredConflict {
+    txid: string;
+    arkTx: Transaction;
+    arkTxPsbt: string;
+    checkpoints: Transaction[];
+    checkpointPsbts: string[];
+    ids: ReadonlySet<string>;
+}
+
+export const storedConflictOf = (
+    attempt: TaxiAttempt,
+    pinned: readonly CarrierOutpoint[],
+    label: string,
+): StoredConflict => {
+    const raw = attempt.binding?.conflict as TaxiJsonObject | undefined;
+    if (
+        raw === undefined ||
+        !Array.isArray(raw.checkpoints) ||
+        !Array.isArray(raw.checkpoint_txids)
+    ) {
+        throw new Error(`${label} records no conflict spend`);
+    }
+    const arkTxPsbt = stringField(raw.ark_tx, `${label} conflict transaction`);
+    const checkpointPsbts = raw.checkpoints.map((entry, i) =>
+        stringField(entry, `${label} conflict checkpoint ${i}`),
+    );
+    const arkTx = Transaction.fromPSBT(base64.decode(arkTxPsbt));
+    const checkpoints = checkpointPsbts.map((psbt) => Transaction.fromPSBT(base64.decode(psbt)));
+    if (
+        arkTx.id !== raw.txid ||
+        checkpoints.map((tx) => tx.id).join() !== raw.checkpoint_txids.join()
+    ) {
+        throw new Error(`${label} conflict bytes do not hash to the ids recorded beside them`);
+    }
+    const spends = checkpoints.map((tx) => {
+        const input = tx.getInput(0);
+        return outpointKey(
+            input.txid === undefined ? "" : hex.encode(input.txid),
+            input.index ?? -1,
+        );
+    });
+    if (spends.join() !== pinned.map((coin) => outpointKey(coin.txid, coin.vout)).join()) {
+        throw new Error(`${label} conflict spends ${spends.join()}, not the inputs it pinned`);
+    }
+    const links = Array.from({ length: arkTx.inputsLength }, (_, i) => {
+        const input = arkTx.getInput(i);
+        return outpointKey(
+            input.txid === undefined ? "" : hex.encode(input.txid),
+            input.index ?? -1,
+        );
+    });
+    if (links.join() !== checkpoints.map((tx) => outpointKey(tx.id, 0)).join()) {
+        throw new Error(`${label} conflict does not spend exactly its own checkpoints`);
+    }
+    const proceeds = stringField(
+        attempt.snapshot.proceeds_script,
+        `${label} snapshot proceeds script`,
+    ).toLowerCase();
+    const paid = arkTx.getOutput(0)?.script;
+    if (paid === undefined || hex.encode(paid) !== proceeds)
+        throw new Error(`${label} conflict does not pay the solver`);
+    const ids = new Set([arkTx.id, ...checkpoints.map((tx) => tx.id)]);
+    return { txid: arkTx.id, arkTx, arkTxPsbt, checkpoints, checkpointPsbts, ids };
+};
+
+export const finalizedOnChain = async (
+    chain: TaxiChainReader,
+    conflict: StoredConflict,
+): Promise<boolean> => {
+    const { vtxos } = await chain.getVtxos({ outpoints: [{ txid: conflict.txid, vout: 0 }] });
+    return vtxos.some((vtxo) => vtxo.txid === conflict.txid && vtxo.vout === 0);
+};
+
 const releaseEveryPin = (pins: CarrierPinLedger, id: string): void => {
     for (const pin of pins.heldFor(id)) pin.release();
+};
+
+export const refuseCancelled = async (
+    store: Pick<CarrierProofStore, "readCarrierAttempt" | "refuseCancelledCarrierAttempt">,
+    pins: CarrierPinLedger,
+    id: string,
+    attempt: TaxiAttempt,
+    txid: string,
+): Promise<boolean> => {
+    const reason = `not filled: conflict ${txid} spent the inputs the fill needed`;
+    try {
+        if (!(await store.refuseCancelledCarrierAttempt?.(id, attempt, reason))) return false;
+    } catch (error) {
+        const saved = await store.readCarrierAttempt(id).catch(() => null);
+        if (
+            saved?.phase === "cancelled" &&
+            encodeTaxiAttempt(saved) === encodeTaxiAttempt({ ...attempt, phase: "cancelled" })
+        )
+            releaseEveryPin(pins, id);
+        throw error;
+    }
+    releaseEveryPin(pins, id);
+    return true;
 };
 
 export const createTaxiReceiveCarrierObserver = (
@@ -342,8 +442,20 @@ const observeWith =
         }
 
         let proof: CarrierFillProof | null;
+        let cancellation: string | undefined;
         try {
             proof = await proveCarrierFill(row, attempt, deps.chain);
+            if (
+                proofOnly &&
+                proof === null &&
+                attempt.phase === "cancelling" &&
+                attempt.binding?.conflict !== undefined &&
+                deps.store.refuseCancelledCarrierAttempt
+            ) {
+                const pinned = decodeCarrierAttemptInputs(attempt.snapshot, row.id);
+                const conflict = storedConflictOf(attempt, pinned, `carrier conflict ${row.id}`);
+                if (await finalizedOnChain(deps.chain, conflict)) cancellation = conflict.txid;
+            }
         } catch (error) {
             const message = messageOf(error);
             if (raised.get(row.id) === message) return { status: "pending" };
@@ -352,7 +464,14 @@ const observeWith =
         }
         raised.delete(row.id);
         if (proof === null) {
-            if (proofOnly) return { status: "pending" };
+            if (proofOnly) {
+                if (
+                    cancellation &&
+                    (await refuseCancelled(deps.store, deps.pins, row.id, attempt, cancellation))
+                )
+                    forget();
+                return { status: "pending" };
+            }
             if (attempt.phase === "submitting" && deps.resubmit && deps.unanswered?.has(row.id)) {
                 try {
                     await deps.resubmit(row, attempt);
