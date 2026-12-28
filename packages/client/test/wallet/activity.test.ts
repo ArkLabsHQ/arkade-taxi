@@ -115,6 +115,132 @@ afterEach(() => {
     vi.useRealTimers();
 });
 
+const tab = (shared: Map<string, string>, view = shared) => {
+    const storage = {
+        get length() {
+            return view.size;
+        },
+        key: (i: number) => Array.from(view.keys())[i] ?? null,
+        getItem: (key: string) => view.get(key) ?? null,
+        setItem: (key: string, value: string) => void shared.set(key, value),
+        removeItem: (key: string) => void shared.delete(key),
+    };
+    return new TaxiActivityStore({ storage });
+};
+
+describe("peer Activity writes", () => {
+    it("keeps both offers after two tabs commit from the same snapshot", () => {
+        const shared = new Map<string, string>();
+        const left = tab(shared, new Map(shared));
+        const right = tab(shared, new Map(shared));
+        const a = activity({ role: "receiver", transferId: "a" });
+        const b = activity({ role: "receiver", transferId: "b" });
+        left.record(a);
+        right.record(b);
+        const fresh = tab(shared);
+        expect(fresh.read(a.network)).toHaveLength(2);
+        expect(fresh.read(a.network)).toEqual(expect.arrayContaining([a, b]));
+        fresh.forget();
+        expect(shared.size).toBe(0);
+    });
+
+    it("preserves both signed payouts when a retry races a refreshed transfer", () => {
+        const row = activity({ state: "recovered" });
+        const shared = new Map([["taxiActivity", JSON.stringify([row])]]);
+        const left = tab(shared, new Map(shared));
+        const right = tab(shared, new Map(shared));
+        const first = "aa".repeat(32);
+        const second = "bb".repeat(32);
+        left.record({ ...row, expectedReleaseTxid: first });
+        right.record({ ...row, expectedReleaseTxid: second });
+        const fresh = tab(shared);
+        fresh.confirmSenderReleases(row.network, [{ txid: first, vout: 1 }]);
+        const saved = tab(shared).read(row.network);
+        expect(saved).toHaveLength(1);
+        expect(saved[0]).toMatchObject({ releaseTxid: first, otherReleaseTxids: [second] });
+    });
+
+    it("does not settle a matching transfer ID on another network", () => {
+        const shared = new Map<string, string>();
+        const store = tab(shared);
+        store.record(activity());
+        store.record(activity({ network: "bitcoin", state: "recycled" }));
+        expect(tab(shared).unresolved("regtest")).toEqual([activity()]);
+        expect(tab(shared).unresolved("bitcoin")).toEqual([]);
+        expect(tab(shared).read("bitcoin")).toHaveLength(1);
+    });
+
+    it("keeps all open records and compacts only superseded and old closed rows", () => {
+        const shared = new Map<string, string>();
+        const fresh = tab(shared);
+        const open = activity({ role: "receiver" });
+        fresh.record(open);
+        for (let i = 0; i < 215; i++)
+            fresh.record(activity({ transferId: "closed_" + i, state: "recycled" }));
+        const rows = tab(shared).read(open.network);
+        expect(rows).toHaveLength(201);
+        expect(rows).toContainEqual(open);
+        expect(rows[0]?.transferId).toBe("closed_214");
+        expect(shared.size).toBeLessThanOrEqual(202);
+    });
+
+    it("notifies and blocks reset when the compatibility snapshot cannot be saved", () => {
+        const shared = new Map<string, string>();
+        const write = shared.set.bind(shared);
+        vi.spyOn(shared, "set").mockImplementation((key, raw) => {
+            if (key === "taxiActivity") throw new Error("quota");
+            return write(key, raw);
+        });
+        const store = tab(shared);
+        store.record(activity());
+        expect(store.getVersion()).toBe(1);
+        const peer = tab(shared);
+        expect(peer.read("regtest")).toEqual([activity()]);
+        expect(peer.unresolved("regtest")).toEqual([activity()]);
+        expect(peer.unresolved("bitcoin")).toEqual([]);
+        peer.record(activity({ state: "locked" }));
+        expect(tab(shared).read("regtest")[0]?.state).toBe("locked");
+        expect(shared.size).toBe(1);
+    });
+
+    it("preserves the prior record when the new revision does not fit", () => {
+        const shared = new Map<string, string>();
+        const store = tab(shared);
+        store.record(activity());
+        const before = new Map(shared);
+        vi.spyOn(shared, "set").mockImplementation(() => {
+            throw new Error("quota");
+        });
+        store.record(activity({ state: "recycled" }));
+        expect([...shared]).toEqual([...before]);
+        expect(store.getVersion()).toBe(1);
+        expect(tab(shared).unresolved("regtest")).toEqual([activity()]);
+    });
+
+    it("does not erase malformed history while saving a new transfer", () => {
+        const shared = new Map([["taxiActivity", "[null]"]]);
+        const store = tab(shared);
+        store.record(activity({ state: "recycled" }));
+        expect(store.read("regtest")).toHaveLength(1);
+        expect(() => store.unresolved("regtest")).toThrow();
+        expect(shared.get("taxiActivity")).toBe("[null]");
+    });
+
+    it("keeps readable payments visible without authorizing reset on a broken revision", () => {
+        const shared = new Map<string, string>();
+        const store = tab(shared);
+        store.record(activity());
+        shared.set("taxiActivity:broken", "{");
+        expect(store.read("regtest")).toEqual([activity()]);
+        expect(() => store.unresolved("regtest")).toThrow();
+        store.record(activity({ transferId: "another" }));
+        expect(store.read("regtest")).toHaveLength(2);
+        expect(shared.get("taxiActivity:broken")).toBe("{");
+        store.forget();
+        expect(shared.size).toBe(0);
+    });
+});
+
 describe("TaxiActivityStore.watch", () => {
     it("follows other tabs immediately without an idle browser timer", async () => {
         const browser = new EventTarget();
@@ -402,7 +528,10 @@ it("keeps a legacy sender refund without treating the reported txid as a signed 
     store.confirmSenderReleases(refund.network, [{ txid, vout: 1 }]);
     store.record(activity({ transferId: "latest", state: "purchased" }));
     const reopened = setup(store.read(refund.network)).store;
-    expect(reopened.read(refund.network).at(-1)).toEqual(refund);
+    const saved = reopened.read(refund.network).at(-1)!;
+    expect(releaseTxidOf(saved)).toBeUndefined();
+    expect(saved).toEqual({ ...refund, reportedReleaseTxid: txid });
+    expect(reopened.unresolved(refund.network)).toEqual([saved]);
 });
 
 it("does not rewrite a single signed return when a snapshot has no other attempts", () => {
