@@ -85,6 +85,7 @@ const control = vi.hoisted(() => ({
     streams: [] as {
         url: string;
         closed: boolean;
+        snapshot: () => void;
     }[],
     claims: [] as unknown[],
     held: undefined as HeldWire[] | undefined,
@@ -123,15 +124,17 @@ vi.mock("../../src/wallet/claims", async (importOriginal) => {
                         }: Parameters<
                             NonNullable<ReturnType<ClaimWatch["clientFor"]>>["subscribeClaims"]
                         >[0]) => {
-                            const stream = { url, closed: false };
-                            control.streams.push(stream);
-                            if (control.autoSnapshot)
-                                queueMicrotask(() =>
+                            const stream = {
+                                url,
+                                closed: false,
+                                snapshot: () =>
                                     onSnapshot({
                                         claims: control.claims as ReceiverClaim[],
                                         ...(control.held ? { held: control.held } : {}),
                                     }),
-                                );
+                            };
+                            control.streams.push(stream);
+                            if (control.autoSnapshot) queueMicrotask(stream.snapshot);
                             void receiverAddresses;
                             void senderKeys;
                             void onChanged;
@@ -519,6 +522,58 @@ describe("receive session", () => {
         expect(control.purchaseCalls).toBe(1);
         expect(new Set(locks.names)).toEqual(new Set([`directTaxiPending:regtest:${SENDER}`]));
         session.dispose();
+    });
+
+    it("drops late offers, withdrawals and releases after a peer replaces the wallet", async () => {
+        const activity = fakeActivity();
+        const onOffer = vi.fn();
+        const onGone = vi.fn();
+        control.claims = [CLAIM];
+        let current = true;
+        const session = createReceiveSession(
+            options({
+                storage: memoryStorage({ receiverTaxis: JSON.stringify([REMEMBERED]) }),
+                activity: activity.store,
+                isCurrent: () => current,
+                automatic: false,
+                onOffer,
+                onGone,
+            }),
+        );
+        try {
+            await vi.waitFor(() => expect(onOffer).toHaveBeenCalledOnce());
+            const stream = control.streams[0]!;
+            control.claims.push({ ...CLAIM, transferId: "t2" });
+            stream.snapshot();
+            current = false;
+            control.claims = [];
+            control.held = [
+                {
+                    transferId: CLAIM.transferId,
+                    owner: "receiver",
+                    ownerKey: SENDER,
+                    receiverAddress: OWN,
+                    state: "released",
+                    releaseTxid: CLAIM_TXID,
+                    owedSats: "100",
+                    fareSats: "0",
+                    neededSats: "500",
+                    collectable: false,
+                    expiresAt: 2_000_000_000,
+                    updatedAt: 2,
+                },
+            ];
+            vi.mocked(activity.store.record).mockClear();
+            onOffer.mockClear();
+            await new Promise((resolve) => setImmediate(resolve));
+            stream.snapshot();
+            expect.soft(activity.store.record).not.toHaveBeenCalled();
+            expect.soft(onOffer).not.toHaveBeenCalled();
+            expect.soft(onGone).not.toHaveBeenCalled();
+            expect(activity.store.recordRelease).not.toHaveBeenCalled();
+        } finally {
+            session.dispose();
+        }
     });
 
     it.each(["abort", "peer"])("drops a claim settled after %s reset", async (how) => {

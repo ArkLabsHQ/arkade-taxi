@@ -341,7 +341,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
     const authorized = (wanted = epoch) => wanted === epoch && allowed();
 
     const publish = () => {
-        if (!alive) return;
+        if (!alive || !current()) return;
         state = {
             claims: queue.snapshot(),
             held: collector?.snapshot() ?? EMPTY_HELD,
@@ -352,6 +352,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
     };
 
     const setHeld = (url: string, entries: readonly HeldEntry[]) => {
+        if (!allowed()) return;
         const next = [...entries];
         heldUpdates.set(url, next);
         collector?.update(url, next);
@@ -484,7 +485,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
             senderKey: senderKeyValue,
             initialOffers: queue.snapshot().offers,
             onOffer: (offer) => {
-                if (!alive || !active) return;
+                if (!allowed()) return;
                 try {
                     activity.record(taxiActivityFromOffer(offer));
                 } catch (error) {
@@ -499,7 +500,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
                 publish();
             },
             onGone: (key) => {
-                if (!alive || !active) return;
+                if (!allowed()) return;
                 queue.withdraw(key);
                 try {
                     options.onGone?.(key);
@@ -521,9 +522,19 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
                         });
                 publish();
             },
-            onHeld: setHeld,
             onError: report,
         });
+
+    const watchOptions = {
+        network,
+        wallet,
+        readActivity: () => activity.read(network),
+        recordRelease: (net: string, url: string, entry: HeldWire, txid: string) => {
+            if (allowed()) activity.recordRelease(net, url, entry, txid);
+        },
+        onHeld: setHeld,
+        onError: report,
+    };
 
     const stopReceiver = () => {
         receiverGeneration++;
@@ -538,15 +549,9 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
         if (!taxis.length) return;
         const generation = receiverGeneration;
         const stop = watchReceiverSession({
-            network,
-            wallet,
+            ...watchOptions,
             createWatch: (addresses, senderKeyValue) =>
                 createWatch(addresses, senderKeyValue, taxis),
-            readActivity: (net) => activity.read(net),
-            recordRelease: (net, url, entry: HeldWire, txid) =>
-                activity.recordRelease(net, url, entry, txid),
-            onHeld: setHeld,
-            onError: report,
         });
         if (generation !== receiverGeneration || !authorized(wanted)) stop();
         else stopReceiverWatch = stop;
@@ -569,9 +574,8 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
         lastSenderKey = found.key;
         if (!found.urls.length) return;
         stopSenderWatch = watchSenderHeldSession({
-            network,
+            ...watchOptions,
             urls: found.urls,
-            wallet,
             createWatch: (url, senderKeyValue) =>
                 createClaimWatch({
                     context: options.context,
@@ -586,11 +590,6 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
                     onGone: () => {},
                     onError: report,
                 }),
-            readActivity: (net) => activity.read(net),
-            recordRelease: (net, url, entry: HeldWire, txid) =>
-                activity.recordRelease(net, url, entry, txid),
-            onHeld: setHeld,
-            onError: report,
         });
     };
 
