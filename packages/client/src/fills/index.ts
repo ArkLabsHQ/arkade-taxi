@@ -3,6 +3,7 @@ export type {
     CarrierPin,
     CarrierPinLedger,
     CarrierTaxi,
+    CarrierWriteGuard,
     TaxiAttempt,
     TaxiAttemptPhase,
     TaxiAttemptRecord,

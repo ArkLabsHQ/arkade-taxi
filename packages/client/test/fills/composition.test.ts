@@ -1,6 +1,7 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
     CarrierReplayUnsentError,
+    type CarrierWriteGuard,
     TaxiConnectError,
     TaxiLookupError,
     TaxiRateLimitedError,
@@ -23,6 +24,19 @@ const captureFetch = (respond: () => Response | Promise<Response>) => {
 };
 
 describe("the Taxi carrier composition", () => {
+    it("replays an unanswered fill once on a store without a write guard", async () => {
+        const store = new MemoryAttemptStore();
+        const legacy: CarrierWriteGuard = store;
+        legacy.startCarrierWrite = undefined;
+        const { attempt } = seedSubmitting(store);
+        const posted = captureFetch(() => new Response(null, { status: 503 }));
+        const reconcile = await carrierFor(store, { unanswered: ["row"] });
+        await expect(reconcile(rowFor())).rejects.toThrow();
+        expect(await reconcile(rowFor())).toEqual({ status: "pending" });
+        expect(posted).toHaveLength(1);
+        expect(await store.readCarrierAttempt("row")).toEqual(attempt);
+    });
+
     it("does not replay a fill parked while awaiting proof", async () => {
         const store = new MemoryAttemptStore();
         const { attempt } = seedSubmitting(store);

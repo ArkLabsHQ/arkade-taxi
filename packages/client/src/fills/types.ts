@@ -66,7 +66,7 @@ export interface TaxiQuarantinedAttempt {
 }
 
 export interface CarrierWriteGuard {
-    /** Serialize the current-attempt check and request start with parking, without waiting for the reply under lock. */
+    /** Under the park lock, reject an inactive or changed attempt or call start() once. Unlock before awaiting its result. */
     startCarrierWrite?<T>(id: string, expected: TaxiAttempt, start: () => Promise<T>): Promise<T>;
 }
 
