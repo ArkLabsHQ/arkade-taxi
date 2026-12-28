@@ -163,7 +163,7 @@ export interface TaxiCarrierQuotes {
 }
 
 export interface TaxiCarrierObserver extends Pick<TaxiCarrierQuotes, "reconcile"> {
-    /** Check an existing submission for proof without replay, refusal or conflict. */
+    /** Record a proven fill or saved cancellation without starting or retrying any spend. */
     observeDelivery: (row: TaxiFillRow) => Promise<TaxiCarrierReconcileOutcome>;
 }
 

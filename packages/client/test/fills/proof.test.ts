@@ -1,8 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { base64 } from "@scure/base";
 import {
     CarrierReplayUnsentError,
     createCarrierPinLedger,
+    createTaxiCarrierObserver,
     createTaxiReceiveCarrierObserver,
     decodeTaxiAttempt,
     encodeTaxiAttempt,
@@ -11,19 +12,137 @@ import {
     type CarrierOutpoint,
     type TaxiAttempt,
     type TaxiAttemptRecord,
+    type TaxiJsonObject,
 } from "../../src/fills";
 import {
+    COIN,
     DEPOSIT_TXID,
     FUNDING_TXID,
     MemoryAttemptStore,
+    cancellerFor,
+    emptyChain,
     observerFor,
     rowFor,
     seedSubmitting,
     settlementChain,
+    solver,
     txOf,
 } from "./carrierFixture";
 
+const parkedConflict = async (coin = COIN, proceeds?: string) => {
+    const store = new MemoryAttemptStore();
+    const { attempt } = seedSubmitting(store);
+    const snapshot = attempt.snapshot;
+    attempt.snapshot = {
+        ...snapshot,
+        inputs: [{ txid: coin.txid, vout: coin.vout }],
+        proceeds_script: proceeds ?? snapshot.proceeds_script!,
+    };
+    await cancellerFor(store, {
+        chain: { ...emptyChain, getVtxos: async ({ outpoints }) => ({ vtxos: outpoints }) },
+        coins: async () => [coin],
+    })(rowFor(), attempt);
+    const saved = (await store.readCarrierAttempt("row"))!;
+    saved.snapshot = snapshot;
+    store.attempts.set("row", saved);
+    const conflict = saved.binding!.conflict as TaxiJsonObject;
+    const output = { txid: txOf(conflict.ark_tx as string).id, vout: 0 };
+    const pins = createCarrierPinLedger();
+    const release = vi.fn();
+    pins.adopt("row", release);
+    store.parked = true;
+    const write = vi.fn((): never => {
+        throw new Error("unexpected spending operation");
+    });
+    const sign = vi.spyOn(solver, "sign").mockImplementation(write);
+    onTestFinished(() => {
+        sign.mockRestore();
+    });
+    const read = vi.fn(async (_outpoints: readonly CarrierOutpoint[]) => ({ vtxos: [output] }));
+    const { observeDelivery } = await createTaxiCarrierObserver({
+        store,
+        pins,
+        chain: {
+            ...emptyChain,
+            getVtxos: async ({ outpoints }) =>
+                outpoints[0]?.txid === DEPOSIT_TXID ? { vtxos: [] } : read(outpoints),
+        },
+        identity: solver,
+        coins: write,
+        ark: write,
+        serverKey: write,
+        serverUnrollScript: write,
+    });
+    const observe = () => observeDelivery(rowFor({ state: "stuck" }));
+    return { store, saved, conflict, output, release, write, read, observe };
+};
+
 describe("the carrier fill proof observer", () => {
+    it("retires a parked conflict only after indexing its exact return and committing the refusal", async () => {
+        const { store, saved, output, release, write, read, observe } = await parkedConflict();
+        const record = vi
+            .spyOn(store, "refuseCancelledCarrierAttempt")
+            .mockResolvedValueOnce(false);
+        read.mockRejectedValueOnce(new Error("indexer down"))
+            .mockResolvedValueOnce({ vtxos: [] })
+            .mockResolvedValueOnce({ vtxos: [{ ...output, vout: 1 }] })
+            .mockResolvedValueOnce({ vtxos: [{ ...output, txid: FUNDING_TXID }] });
+        await expect(observe()).rejects.toThrow("indexer down");
+        expect(read).toHaveBeenCalledWith([output]);
+        for (let i = 0; i < 3; i++) expect(await observe()).toEqual({ status: "pending" });
+        expect(record).not.toHaveBeenCalled();
+        await observe();
+        expect(record).toHaveBeenCalledWith("row", saved, expect.stringContaining(output.txid));
+        expect(release).not.toHaveBeenCalled();
+        expect(await observe()).toEqual({ status: "pending" });
+        expect(store.attempts.get("row")?.phase).toBe("cancelled");
+        await observe();
+        expect(record).toHaveBeenCalledTimes(2);
+        expect(release).toHaveBeenCalledOnce();
+        expect(write).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["checkpoint ids", COIN, undefined, "conflict bytes"],
+        ["held inputs", { ...COIN, vout: 1 }, undefined, "inputs it pinned"],
+        ["return script", COIN, rowFor().makerPkScript, "does not pay the solver"],
+    ] as const)(
+        "rejects a parked conflict with different %s",
+        async (field, coin, proceeds, message) => {
+            const { store, conflict, release, read, observe } = await parkedConflict(
+                coin,
+                proceeds,
+            );
+            if (field === "checkpoint ids") conflict.checkpoint_txids = [DEPOSIT_TXID];
+            await expect(observe()).rejects.toThrow(message);
+            expect(read).not.toHaveBeenCalled();
+            expect(release).not.toHaveBeenCalled();
+            expect(store.refused.size).toBe(0);
+        },
+    );
+
+    it.each(["unchanged", "different", "unreadable"])(
+        "checks the exact cancellation after a lost reply when the saved attempt is %s",
+        async (result) => {
+            const { store, saved, release, write, observe } = await parkedConflict();
+            store.refuseCancelledCarrierAttempt = async () => {
+                const snapshot =
+                    result === "different"
+                        ? { ...saved.snapshot, operation: "other" }
+                        : saved.snapshot;
+                store.attempts.set("row", { ...saved, snapshot, phase: "cancelled" });
+                if (result === "unreadable")
+                    vi.spyOn(store, "readCarrierAttempt").mockRejectedValueOnce(
+                        new Error("unavailable"),
+                    );
+                throw new Error("lost reply");
+            };
+            await expect(observe()).rejects.toThrow("lost reply");
+            expect(release).toHaveBeenCalledTimes(result === "unchanged" ? 1 : 0);
+            expect(write).not.toHaveBeenCalled();
+        },
+    );
+
     it.each(["submitting", "cancelling"] as const)(
         "observes a parked %s attempt without replay or conflict, releasing only on durable proof",
         async (phase) => {
