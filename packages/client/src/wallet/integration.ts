@@ -26,11 +26,14 @@ type Receive = Omit<
     | "serverUnrollScript"
     | "context"
     | "storage"
+    | "isCurrent"
     | "wallet"
 > & { wallet: IWallet; operatorInfo: Server };
 
 export interface TaxiWalletOptions {
     storage: ReceiveSessionStorage;
+    /** Read the persisted wallet identity synchronously, including before a peer's storage event. */
+    getWalletId?: () => string | undefined;
     tipHeight?: (network: string) => Promise<number>;
     urlForNetwork?: (network: string) => string | undefined;
     locks?: ReceiveSessionLocks | null;
@@ -40,22 +43,22 @@ export interface TaxiWalletOptions {
 
 const paymentStorage = (
     storage: ReceiveSessionStorage,
-    lifetime: AbortSignal,
+    check: () => void,
 ): ReceiveSessionStorage => ({
     get length() {
         return storage.length;
     },
     key: (index) => storage.key(index),
     getItem: (key) => {
-        lifetime.throwIfAborted();
+        check();
         return storage.getItem(key);
     },
     setItem: (key, value) => {
-        lifetime.throwIfAborted();
+        check();
         storage.setItem(key, value);
     },
     removeItem: (key) => {
-        lifetime.throwIfAborted();
+        check();
         storage.removeItem(key);
     },
 });
@@ -77,12 +80,19 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
             if (!options.tipHeight) throw new Error("Trusted chain height is unavailable");
             return options.tipHeight(operator.network);
         });
-    const sender = (operator?: Server, serverUrl = operator?.url) => {
+    const session = () => {
         const signal = activity.resetSignal;
-        const guarded = paymentStorage(storage, signal);
+        const owner = options.getWalletId?.();
+        const isCurrent = () => !signal.aborted && owner === options.getWalletId?.();
+        const guarded = paymentStorage(storage, () => {
+            signal.throwIfAborted();
+            if (!isCurrent()) throw new Error("Taxi wallet changed");
+        });
+        return { signal, isCurrent, storage: guarded };
+    };
+    const sender = (operator?: Server, serverUrl = operator?.url, scope = session()) => {
         return createTaxiSender({
-            signal,
-            storage: guarded,
+            ...scope,
             pageProtocol,
             runExclusive: async (key, run) => {
                 const locks =
@@ -103,7 +113,7 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
             reserveInputs: (wallet, record, inputs) => {
                 if (!serverUrl)
                     throw new Error("Trusted Arkade server is unavailable for payment recovery");
-                return createTaxiInputReservations({ storage: guarded, onError }).reserve(
+                return createTaxiInputReservations({ storage: scope.storage, onError }).reserve(
                     wallet,
                     record.network,
                     serverUrl,
@@ -138,9 +148,9 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
                 .find((r) => r.createdAt === record.createdAt && taxiActivityKey(r) === key);
         const stored = current();
         if (!stored) return;
-        const signal = activity.resetSignal;
+        const { isCurrent } = session();
         await activity.refresh(stored);
-        if (signal.aborted || stored.role !== "sender" || !wallet) return;
+        if (!isCurrent() || stored.role !== "sender" || !wallet) return;
         const fresh = current();
         if (!fresh || fresh.state === "gone") return;
         if (fresh.submissionPhase === "failed" && fresh.state !== "expired") return;
@@ -149,7 +159,6 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
     const receive = ({ operatorInfo, wallet, ...overrides }: Receive) =>
         createReceiveSession({
             wallet,
-            storage: paymentStorage(storage, activity.resetSignal),
             activity,
             pageProtocol,
             onError,
@@ -162,6 +171,7 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
             taxiUrl: urlForNetwork?.(operatorInfo.network),
             pending: () => getPendingDirectTaxi(wallet, operatorInfo.network, operatorInfo.url),
             ...overrides,
+            ...session(),
             signal: overrides.signal
                 ? AbortSignal.any([activity.resetSignal, overrides.signal])
                 : activity.resetSignal,
@@ -185,15 +195,16 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
     const withTaxiPaymentLock: ReturnType<typeof createTaxiSender>["withTaxiPaymentLock"] = (
         ...args
     ) => sender().withTaxiPaymentLock(...args);
-    let payments: { signal: AbortSignal; bind: ReturnType<typeof bindSwapPayments> } | undefined;
+    let payments:
+        { isCurrent: () => boolean; bind: ReturnType<typeof bindSwapPayments> } | undefined;
     const swapPayments: ReturnType<typeof bindSwapPayments> = (adapter) => {
-        if (!payments || payments.signal.aborted) {
-            const signal = activity.resetSignal;
+        if (!payments?.isCurrent()) {
+            const scope = session();
             payments = {
-                signal,
+                isCurrent: scope.isCurrent,
                 bind: bindSwapPayments({
-                    journal: assetPaymentJournal(paymentStorage(storage, signal)),
-                    lock: sender().withTaxiPaymentLock,
+                    journal: assetPaymentJournal(scope.storage),
+                    lock: sender(undefined, undefined, scope).withTaxiPaymentLock,
                     pending: getPendingDirectTaxi,
                     onError,
                 }),

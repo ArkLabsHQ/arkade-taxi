@@ -84,6 +84,7 @@ export interface ReceiveSessionOptions {
     reload?: () => void | Promise<void>;
     activity?: ReceiveActivityStore;
     signal?: AbortSignal;
+    isCurrent?: () => boolean;
     onError?: (error: unknown, message: string) => void;
     onOffer?: (offer: VerifiedClaim) => void;
     onGone?: (key: string) => void;
@@ -230,6 +231,8 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
 
     let alive = true;
     let active = options.active !== false && alive;
+    const current = () => !options.signal?.aborted && options.isCurrent?.() !== false;
+    const allowed = () => alive && active && current();
     let automatic = options.automatic !== false;
     let epoch = 0;
     let senderKeyPromise: Promise<string> | undefined;
@@ -297,7 +300,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
     const queue = new TaxiClaimQueue({
         identity: wallet.identity,
         automatic,
-        allowed: () => alive && active && !options.signal?.aborted,
+        allowed,
         getCoins,
         coordinate,
         reserve: coordinate
@@ -305,7 +308,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
             : undefined,
         reload,
         recordClaim: (offer, plan, txid) => {
-            if (options.signal?.aborted) return;
+            if (!current()) return;
             try {
                 activity.record({
                     ...taxiActivityFromOffer(offer),
@@ -335,8 +338,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
         taxis: readTaxis(storage),
     };
 
-    const authorized = (wanted = epoch) =>
-        alive && active && !options.signal?.aborted && wanted === epoch;
+    const authorized = (wanted = epoch) => wanted === epoch && allowed();
 
     const publish = () => {
         if (!alive) return;
@@ -398,7 +400,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
                 const next = new HeldCollectQueue({
                     storage: scopedStorage,
                     identity: wallet.identity,
-                    allowed: () => alive && active && !options.signal?.aborted,
+                    allowed,
                     getCoins,
                     findCoin: async (outpoint) => {
                         const at = (coin: { txid: string; vout: number }) =>
@@ -429,7 +431,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
                             coin,
                             identity,
                             beforeSubmit: (txid) => {
-                                options.signal?.throwIfAborted();
+                                if (!current()) throw new Error("Taxi wallet changed");
                                 activity.expectSenderRelease(network, url, entry, txid);
                             },
                         }),
@@ -442,7 +444,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
                         }
                     },
                     onCollected: (url, entry, txid) => {
-                        if (options.signal?.aborted) return;
+                        if (!current()) return;
                         if (entry.owner === "receiver") {
                             activity.recordRelease(network, url, entry, txid);
                         }
@@ -744,7 +746,7 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
     }
 
     function remember(taxi: RememberedTaxi): boolean {
-        if (!alive || !writeTaxi(storage, taxi, report)) return false;
+        if (!alive || !current() || !writeTaxi(storage, taxi, report)) return false;
         if (active) {
             syncReceiverWatch();
             syncSenderWatch();

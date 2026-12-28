@@ -270,6 +270,7 @@ export const taxiPaymentKey = (network: string, senderKey: string) =>
 export interface TaxiSenderDependencies {
     storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
     signal?: AbortSignal;
+    isCurrent?: () => boolean;
     runExclusive: TaxiPaymentCoordinator;
     checkAssetPayment?: (senderKey: string, network: string) => void;
     getContext: () => Promise<ArkadeContext>;
@@ -355,7 +356,10 @@ const statusFeed = (client: TaxiClient, transferId: string): StatusFeed | undefi
 };
 
 export const createTaxiSender = (deps: TaxiSenderDependencies) => {
-    const active = () => deps.signal?.throwIfAborted();
+    const active = () => {
+        deps.signal?.throwIfAborted();
+        if (deps.isCurrent?.() === false) throw new Error("Taxi wallet changed");
+    };
     const reportHistoryError = (error: unknown): void => {
         try {
             deps.onHistoryError?.(error);
