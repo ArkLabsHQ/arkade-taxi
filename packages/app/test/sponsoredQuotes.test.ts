@@ -228,6 +228,23 @@ beforeEach(() => {
 });
 
 describe("createSponsoredQuote", () => {
+    it.each(["acquired", "released"])(
+        "rebuilds when an unrelated intent lock is %s",
+        async (change) => {
+            const d = deps();
+            let reads = 0;
+            d.inventory.getLockedVtxoOutpoints = async () =>
+                (++reads === 1) === (change === "released")
+                    ? [{ txid: "cc".repeat(32), vout: 7 }]
+                    : [];
+            const quote = await createSponsoredQuote(d, sponsoredBody());
+            expect(reads).toBe(4);
+            expect(advances.rows.size).toBe(1);
+            expect(advances.get(quote.transferId)?.state).toBe("quoted");
+            expect(sponsoredBuilder.built).toHaveLength(2);
+        },
+    );
+
     it("admits a sender coin two hours from expiry, and refuses one under the floor", async () => {
         const far = (seconds: number) => ({
             expiresAtHeight: undefined,

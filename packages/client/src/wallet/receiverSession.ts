@@ -91,14 +91,13 @@ export const acceptHeldEntries = ({
                 named(entry),
         )
         .map((entry) => {
-            if (entry.owner !== "sender" || !entry.releaseTxid) return entry;
+            if (!entry.releaseTxid) return entry;
+            if (entry.owner === "receiver" && isCanonicalTxid(entry.releaseTxid))
+                recordRelease(network, url, entry, entry.releaseTxid);
             const copy = { ...entry };
             delete copy.releaseTxid;
             return copy;
         });
-    for (const entry of accepted)
-        if (isCanonicalTxid(entry.releaseTxid))
-            recordRelease(network, url, entry, entry.releaseTxid);
     update(url, accepted);
     return accepted;
 };

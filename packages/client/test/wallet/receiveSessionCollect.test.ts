@@ -165,13 +165,12 @@ const makeActivity = () => {
             const r = records.find(
                 (record) => record.taxiUrl === url && record.transferId === held.transferId,
             );
-            if (r) save({ ...r, releaseTxid: txid });
+            if (r) save({ ...r, reportedReleaseTxid: txid });
         }),
         expectSenderRelease: vi.fn((_network, url, held, txid) => {
-            if (held.owner !== "sender") return;
             const r = records.find(
                 (record) =>
-                    record.role === "sender" &&
+                    record.role === held.owner &&
                     record.taxiUrl === url &&
                     record.transferId === held.transferId,
             );
@@ -181,7 +180,6 @@ const makeActivity = () => {
             (_network: string, coins: readonly { txid: string; vout: number }[]) => {
                 for (const r of records) {
                     if (
-                        r.role === "sender" &&
                         !r.releaseTxid &&
                         r.expectedReleaseTxid &&
                         coins.some(({ txid, vout }) => txid === r.expectedReleaseTxid && vout === 1)
@@ -405,7 +403,7 @@ describe("receive session held collection", () => {
         session.dispose();
     });
 
-    it("records a receiver release and reloads once the collect is acknowledged", async () => {
+    it("reloads on acknowledgment but confirms a receiver release only from the wallet", async () => {
         const activity = makeActivity();
         const wallet = makeWallet();
         const reload = vi.fn(async () => {});
@@ -417,26 +415,27 @@ describe("receive session held collection", () => {
                 return RELEASE;
             },
         );
-        activity.store.record(activityRecord({ role: "receiver", state: "recovered" }));
+        const outputs: { txid: string; vout: number }[] = [];
+        activity.store.record(activityRecord({ role: "receiver", returnsTo: "receiver" }));
         const session = createReceiveSession(
             options({
                 wallet: wallet.wallet,
                 activity: activity.store,
+                getWalletCoins: async () => outputs,
                 reload,
             }),
         );
 
         await vi.waitFor(() => expect(control.collectHeld).toHaveBeenCalledOnce());
-        await vi.waitFor(() =>
-            expect(activity.store.recordRelease).toHaveBeenCalledWith(
-                "regtest",
-                TAXI,
-                entry,
-                RELEASE,
-            ),
-        );
         await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
+        expect(activity.last()?.expectedReleaseTxid).toBe(RELEASE);
+        expect(activity.last()?.releaseTxid).toBeUndefined();
+        expect(wallet.activeHolds()).toContain(pointOf(COIN));
+        outputs.push({ txid: RELEASE, vout: 1 });
+        session.wake();
+        await vi.waitFor(() => expect(activity.last()?.releaseTxid).toBe(RELEASE));
         await vi.waitFor(() => expect(wallet.activeHolds().size).toBe(0));
+        expect(control.collectHeld).toHaveBeenCalledOnce();
         session.dispose();
     });
 

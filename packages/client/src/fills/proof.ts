@@ -469,7 +469,7 @@ const observeWith =
                 const conflict = storedConflictOf(attempt, pinned, `carrier conflict ${row.id}`);
                 if (await finalizedOnChain(deps.chain, conflict)) cancellation = conflict.txid;
             }
-            if (unavailable && !cancellation) throw delivery.readError;
+            if (unavailable && cancellation === undefined) throw delivery.readError;
         } catch (error) {
             const message = messageOf(error);
             if (raised.get(row.id) === message) return { status: "pending" };
@@ -504,10 +504,18 @@ const observeWith =
         return { status: "settled", txid: proof.txid };
     };
 
-export const boundedChain = (chain: CarrierChainReader, timeoutMs: number): CarrierChainReader => ({
-    getVtxos: (opts) => deadlined(timeoutMs, "the indexer getVtxos", chain.getVtxos(opts)),
-    getVirtualTxs: (txids) =>
-        deadlined(timeoutMs, "the indexer getVirtualTxs", chain.getVirtualTxs(txids)),
-});
+type Deadline = <T>(call: string, work: Promise<T>) => Promise<T>;
+
+/** Paged readers apply the deadline to each request, before collecting the pages. */
+export type CarrierChainSource = CarrierChainReader | ((bound: Deadline) => CarrierChainReader);
+
+export const boundedChain = (chain: CarrierChainSource, timeoutMs: number): CarrierChainReader => {
+    const bound: Deadline = (call, work) => deadlined(timeoutMs, call, work);
+    if (typeof chain === "function") return chain(bound);
+    return {
+        getVtxos: (opts) => bound("the indexer getVtxos", chain.getVtxos(opts)),
+        getVirtualTxs: (txids) => bound("the indexer getVirtualTxs", chain.getVirtualTxs(txids)),
+    };
+};
 
 export { CarrierReplayUnsentError, deadlined };

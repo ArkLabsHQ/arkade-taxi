@@ -445,12 +445,8 @@ export const createReceiveSession = (options: ReceiveSessionOptions): ReceiveSes
                             return false;
                         }
                     },
-                    onCollected: (url, entry, txid) => {
-                        if (!current()) return;
-                        if (entry.owner === "receiver") {
-                            activity.recordRelease(network, url, entry, txid);
-                        }
-                        void reload();
+                    onCollected: () => {
+                        if (current()) void reload();
                     },
                     onError: (error, key) =>
                         report(error, `collecting Taxi transfer ${key} failed`),

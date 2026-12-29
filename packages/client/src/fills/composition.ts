@@ -16,7 +16,12 @@ import {
     createTaxiReceiveCarrierSettler,
     storedFillRequest,
 } from "./fill";
-import { boundedChain, createTaxiReceiveCarrierObserver, type CarrierProofStore } from "./proof";
+import {
+    boundedChain,
+    createTaxiReceiveCarrierObserver,
+    type CarrierChainSource,
+    type CarrierProofStore,
+} from "./proof";
 import { messageOf, startCarrierWrite } from "./util";
 import { TaxiConnectError, TaxiLookupError, TaxiRateLimitedError } from "./fetch";
 import type {
@@ -45,7 +50,7 @@ export interface TaxiCarrierComposition {
     quoteValiditySeconds: number;
     tipHeight?: () => Promise<number>;
     store: TaxiAttemptStore;
-    chain: TaxiChainReader;
+    chain: CarrierChainSource;
     pins: CarrierPinLedger;
     trust: TaxiCarrierTrust;
     maxServiceFareSats: bigint;
@@ -69,7 +74,7 @@ export interface TaxiCarrierComposition {
 
 export interface TaxiCarrierObserverComposition {
     store: CarrierProofStore & CarrierConflictStore;
-    chain: TaxiChainReader;
+    chain: CarrierChainSource;
     pins: CarrierPinLedger;
     identity: Identity;
     coins: () => Promise<readonly TaxiCoin[]>;

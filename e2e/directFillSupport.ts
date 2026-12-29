@@ -158,7 +158,11 @@ export async function prepareDirectFill(options: { unrelatedCoin?: boolean } = {
                     minInputExpiryFloor: { kind: "time", value: floor },
                 },
             }),
-        { readyUrl: `${required("TAXI_E2E_BASE_URL")}/ready`, expiresAt: Number(now) + 10 },
+        {
+            readyUrl: `${required("TAXI_E2E_BASE_URL")}/ready`,
+            expiresAt: Number(now) + 10,
+            quote: true,
+        },
     );
     const quote = verified.quote;
     ownCleanup(() =>

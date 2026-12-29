@@ -113,7 +113,7 @@ export class PaymentDeclined extends Error {
 export class ReturnedDirectTaxi extends Error {
     constructor(
         readonly record: PendingTaxiRecord,
-        message = "Taxi returned this payment to you; no new payment was sent.",
+        message = "Taxi reports a refund. This wallet has not confirmed the payout.",
     ) {
         super(message);
         this.name = "ReturnedDirectTaxi";

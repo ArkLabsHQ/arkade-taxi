@@ -816,7 +816,7 @@ describe("createQuote admission", () => {
         d.runtime.safety = () => runtimeSafety({ checkedAt: NOW * 1000 + 123 });
         await expect(createQuote(d, quoteBody())).resolves.toBeDefined();
     });
-    it("rechecks intent locks acquired while constructing the quote", async () => {
+    it("refuses a rebuilt quote when a new intent lock leaves too little inventory", async () => {
         const d = deps();
         const build = lockupBuilder.buildUnsigned.bind(lockupBuilder);
         d.lockupBuilder.buildUnsigned = async (request) => {
@@ -824,9 +824,78 @@ describe("createQuote admission", () => {
             d.inventory.getLockedVtxoOutpoints = async () => funding.operatorInputs;
             return funding;
         };
-        expect((await caught(() => createQuote(d, quoteBody()))).code).toBe("runtime_unsafe");
+        await expect(createQuote(d, quoteBody())).rejects.toMatchObject({
+            code: "operator_inventory_insufficient",
+            status: 503,
+        });
         expect(advances.rows.size).toBe(0);
+        expect(lockupBuilder.submitted).toHaveLength(0);
     });
+    it("reselects after an intent lock and reserves only the new quote", async () => {
+        const d = deps();
+        const rows: QuotePhaseFields[] = [];
+        d.phaseLogger = { debug: (row) => rows.push(row) };
+        d.inventory.getSpendableVtxos = async () =>
+            [0, 1, 2].map((vout) =>
+                fundingCoin({ vout, expiresAtHeight: Number(EXPIRY_HEIGHT) + vout }),
+            );
+        const build = vi.spyOn(d.lockupBuilder, "buildUnsigned");
+        const reserve = vi.spyOn(d.reservations, "reserveQuote");
+        const locked = { txid: fundingCoin().txid, vout: 0 };
+        vi.spyOn(d.inventory, "getLockedVtxoOutpoints")
+            .mockResolvedValueOnce([])
+            .mockResolvedValue([locked]);
+        const quote = await createQuote(d, quoteBody());
+        expect(build).toHaveBeenCalledTimes(2);
+        expect((await build.mock.results[0]!.value).operatorInputs).toContainEqual(
+            expect.objectContaining(locked),
+        );
+        expect(advances.get(quote.transferId)!.operatorInputs).not.toContainEqual(
+            expect.objectContaining(locked),
+        );
+        expect(reserve).toHaveBeenCalledOnce();
+        expect(lockupBuilder.submitted).toHaveLength(0);
+        expect(rows).toContainEqual(
+            expect.objectContaining({ phase: "quote.locks.second", outcome: "error", attempt: 1 }),
+        );
+        expect(rows.at(-1)).toMatchObject({ phase: "quote.total", outcome: "ok", attempt: 2 });
+    });
+    it("ends three lock races without reserving or submitting", async () => {
+        const d = deps();
+        const build = vi.spyOn(d.lockupBuilder, "buildUnsigned");
+        const reserve = vi.spyOn(d.reservations, "reserveQuote");
+        let reads = 0;
+        d.inventory.getLockedVtxoOutpoints = async () =>
+            ++reads % 2 ? [] : [{ txid: "cc".repeat(32), vout: 7 }];
+        await expect(createQuote(d, quoteBody())).rejects.toMatchObject({
+            code: "reservation_conflict",
+            status: 409,
+        });
+        expect(build).toHaveBeenCalledTimes(3);
+        expect(reserve).not.toHaveBeenCalled();
+        expect(advances.rows.size).toBe(0);
+        expect(lockupBuilder.submitted).toHaveLength(0);
+    });
+    it.each(["getLockedVtxoOutpoints", "getSpendableVtxos"] as const)(
+        "does not retry a second-read failure from %s",
+        async (method) => {
+            const d = deps();
+            const read = d.inventory[method].bind(d.inventory);
+            const failure = new ReservationConflictError();
+            const calls = vi
+                .spyOn(d.inventory, method)
+                .mockResolvedValueOnce(await read())
+                .mockRejectedValue(failure);
+            await expect(createQuote(d, quoteBody())).rejects.toMatchObject({
+                code: "runtime_unsafe",
+                status: 503,
+                cause: failure,
+            });
+            expect(calls).toHaveBeenCalledTimes(2);
+            expect(advances.rows.size).toBe(0);
+            expect(lockupBuilder.submitted).toHaveLength(0);
+        },
+    );
     it("requires runtime verification even if the caller omits the gate", async () => {
         const d = deps();
         d.runtime = undefined as never;

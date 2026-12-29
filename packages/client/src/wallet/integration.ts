@@ -83,7 +83,9 @@ export function createTaxiWallet(options: TaxiWalletOptions) {
     const session = () => {
         const signal = activity.resetSignal;
         const owner = options.getWalletId?.();
-        const isCurrent = () => !signal.aborted && owner === options.getWalletId?.();
+        const isCurrent = () =>
+            !signal.aborted &&
+            (!options.getWalletId || (!!owner && owner === options.getWalletId()));
         const guarded = paymentStorage(storage, () => {
             signal.throwIfAborted();
             if (!isCurrent()) throw new Error("Taxi wallet changed");

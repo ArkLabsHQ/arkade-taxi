@@ -91,6 +91,7 @@ liveScenario("sponsored-direct-send", async () => {
                 }),
             {
                 readyUrl: `${required("TAXI_E2E_BASE_URL")}/ready`,
+                quote: true,
                 expiresAt: Date.now() / 1000 + 10,
             },
         );
