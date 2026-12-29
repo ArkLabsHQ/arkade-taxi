@@ -31,7 +31,7 @@ import {
 
 const parkedConflict = async (coin = COIN, proceeds?: string) => {
     const store = new MemoryAttemptStore();
-    const { attempt } = seedSubmitting(store);
+    const { attempt, graph } = seedSubmitting(store);
     const snapshot = attempt.snapshot;
     attempt.snapshot = {
         ...snapshot,
@@ -59,13 +59,16 @@ const parkedConflict = async (coin = COIN, proceeds?: string) => {
         sign.mockRestore();
     });
     const read = vi.fn(async (_outpoints: readonly CarrierOutpoint[]) => ({ vtxos: [output] }));
+    const delivery = { ...emptyChain };
     const { observeDelivery } = await createTaxiCarrierObserver({
         store,
         pins,
         chain: {
-            ...emptyChain,
-            getVtxos: async ({ outpoints }) =>
-                outpoints[0]?.txid === DEPOSIT_TXID ? { vtxos: [] } : read(outpoints),
+            getVirtualTxs: (ids) => delivery.getVirtualTxs(ids),
+            getVtxos: (request) =>
+                request.outpoints[0]?.txid === output.txid
+                    ? read(request.outpoints)
+                    : delivery.getVtxos(request),
         },
         identity: solver,
         coins: write,
@@ -74,10 +77,56 @@ const parkedConflict = async (coin = COIN, proceeds?: string) => {
         serverUnrollScript: write,
     });
     const observe = () => observeDelivery(rowFor({ state: "stuck" }));
-    return { store, saved, conflict, output, release, write, read, observe };
+    return { store, saved, conflict, output, release, write, read, observe, delivery, graph };
 };
 
 describe("the carrier fill proof observer", () => {
+    it.each(["deposit", "graph", "payout"])(
+        "can prove the parked cancellation while the %s lookup keeps failing",
+        async (missing) => {
+            const { store, release, write, read, delivery, graph, output, observe } =
+                await parkedConflict();
+            const chain = settlementChain(txOf(graph.arkTx), txOf(graph.checkpoints[0]!));
+            const down = () => {
+                throw new Error("delivery read failed");
+            };
+            delivery.getVirtualTxs = missing === "graph" ? down : chain.getVirtualTxs;
+            delivery.getVtxos = async (request) =>
+                (request.outpoints[0]?.txid === DEPOSIT_TXID ? "deposit" : "payout") === missing
+                    ? down()
+                    : chain.getVtxos(request);
+            read.mockResolvedValueOnce({ vtxos: [] }).mockResolvedValueOnce({
+                vtxos: [{ ...output, vout: 1 }],
+            });
+            await expect(observe()).rejects.toThrow("delivery read failed");
+            expect(await observe()).toEqual({ status: "pending" });
+            expect(release).not.toHaveBeenCalled();
+            expect(store.attempts.get("row")?.phase).toBe("cancelling");
+            await observe();
+            expect(read).toHaveBeenCalledTimes(3);
+            expect(store.attempts.get("row")?.phase).toBe("cancelled");
+            expect(release).toHaveBeenCalledOnce();
+            expect(write).not.toHaveBeenCalled();
+        },
+    );
+
+    it("keeps a contradictory delivery proof visible even when the conflict is indexed", async () => {
+        const { graph, delivery, observe, read, release, write } = await parkedConflict();
+        const checkpoint = txOf(graph.checkpoints[0]!);
+        checkpoint.updateInput(
+            0,
+            {
+                witnessUtxo: { ...checkpoint.getInput(0).witnessUtxo!, amount: 1n },
+            },
+            true,
+        );
+        Object.assign(delivery, settlementChain(txOf(graph.arkTx), checkpoint));
+        await expect(observe()).rejects.toThrow("input 0 prevout value");
+        expect(read).not.toHaveBeenCalled();
+        expect(release).not.toHaveBeenCalled();
+        expect(write).not.toHaveBeenCalled();
+    });
+
     it("retires a parked conflict only after indexing its exact return and committing the refusal", async () => {
         const { store, saved, output, release, write, read, observe } = await parkedConflict();
         const record = vi

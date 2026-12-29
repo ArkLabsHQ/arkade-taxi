@@ -203,19 +203,26 @@ const reconstruct = (row: TaxiFillRow, attempt: TaxiAttempt, label: string) => {
     return { finalTx, txid: finalTx.id, checkpoints, checkpointTxids, depositIndex, deposit };
 };
 
+const readDelivery = async <T>(read: () => Promise<T>) => {
+    try {
+        return await read();
+    } catch (readError) {
+        return { readError };
+    }
+};
+
 const proveCarrierFill = async (
     row: TaxiFillRow,
     attempt: TaxiAttempt,
     chain: CarrierChainReader,
-): Promise<CarrierFillProof | null> => {
+): Promise<CarrierFillProof | { readError: unknown } | null> => {
     const label = `carrier fill ${row.id}`;
     const built = reconstruct(row, attempt, label);
     const depositCheckpointTxid = built.checkpointTxids[built.depositIndex]!;
 
-    const { vtxos } = await chain.getVtxos({
-        outpoints: [{ txid: built.deposit.txid, vout: built.deposit.vout }],
-    });
-    const funded = vtxos.find(
+    const deposit = await readDelivery(() => chain.getVtxos({ outpoints: [built.deposit] }));
+    if ("readError" in deposit) return deposit;
+    const funded = deposit.vtxos.find(
         (vtxo) => vtxo.txid === built.deposit.txid && vtxo.vout === built.deposit.vout,
     );
     const spends = [funded?.spentBy, funded?.arkTxId, funded?.settledBy].filter(
@@ -225,9 +232,10 @@ const proveCarrierFill = async (
     if (!spends.some((id) => id === depositCheckpointTxid || id === built.txid)) return null;
 
     const wanted = [depositCheckpointTxid, built.txid];
-    const { txs } = await chain.getVirtualTxs([...wanted]);
+    const graph = await readDelivery(() => chain.getVirtualTxs([...wanted]));
+    if ("readError" in graph) return graph;
     const served = new Map<string, Transaction>();
-    for (const raw of txs) {
+    for (const raw of graph.txs) {
         try {
             const tx = Transaction.fromPSBT(base64.decode(raw));
             served.set(tx.id, tx);
@@ -244,8 +252,11 @@ const proveCarrierFill = async (
         if (onChain === undefined) return null;
         assertSameSpendCommitment(onChain, expected.get(id)!, `${label} transaction ${id}`);
     }
-    const { vtxos: paid } = await chain.getVtxos({ outpoints: [{ txid: built.txid, vout: 0 }] });
-    if (!paid.some((vtxo) => vtxo.txid === built.txid && vtxo.vout === 0)) return null;
+    const paid = await readDelivery(() =>
+        chain.getVtxos({ outpoints: [{ txid: built.txid, vout: 0 }] }),
+    );
+    if ("readError" in paid) return paid;
+    if (!paid.vtxos.some((vtxo) => vtxo.txid === built.txid && vtxo.vout === 0)) return null;
     return { txid: built.txid, depositCheckpointTxid };
 };
 
@@ -444,7 +455,9 @@ const observeWith =
         let proof: CarrierFillProof | null;
         let cancellation: string | undefined;
         try {
-            proof = await proveCarrierFill(row, attempt, deps.chain);
+            const delivery = await proveCarrierFill(row, attempt, deps.chain);
+            const unavailable = delivery !== null && "readError" in delivery;
+            proof = unavailable ? null : delivery;
             if (
                 proofOnly &&
                 proof === null &&
@@ -456,6 +469,7 @@ const observeWith =
                 const conflict = storedConflictOf(attempt, pinned, `carrier conflict ${row.id}`);
                 if (await finalizedOnChain(deps.chain, conflict)) cancellation = conflict.txid;
             }
+            if (unavailable && !cancellation) throw delivery.readError;
         } catch (error) {
             const message = messageOf(error);
             if (raised.get(row.id) === message) return { status: "pending" };
