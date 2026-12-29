@@ -29,7 +29,7 @@ import {
     txOf,
 } from "./carrierFixture";
 
-const parkedConflict = async (coin = COIN, proceeds?: string) => {
+const savedConflict = async (coin = COIN, proceeds?: string) => {
     const store = new MemoryAttemptStore();
     const { attempt, graph } = seedSubmitting(store);
     const snapshot = attempt.snapshot;
@@ -60,7 +60,7 @@ const parkedConflict = async (coin = COIN, proceeds?: string) => {
     });
     const read = vi.fn(async (_outpoints: readonly CarrierOutpoint[]) => ({ vtxos: [output] }));
     const delivery = { ...emptyChain };
-    const { observeDelivery } = await createTaxiCarrierObserver({
+    const { observeDelivery, reconcile } = await createTaxiCarrierObserver({
         store,
         pins,
         chain: {
@@ -76,16 +76,27 @@ const parkedConflict = async (coin = COIN, proceeds?: string) => {
         serverKey: write,
         serverUnrollScript: write,
     });
-    const observe = () => observeDelivery(rowFor({ state: "stuck" }));
+    const observe = () =>
+        store.parked
+            ? observeDelivery(rowFor({ state: "stuck" }))
+            : reconcile(rowFor({ state: "filling" }));
     return { store, saved, conflict, output, release, write, read, observe, delivery, graph };
 };
 
 describe("the carrier fill proof observer", () => {
-    it.each(["deposit", "graph", "payout"])(
-        "can prove the parked cancellation while the %s lookup keeps failing",
-        async (missing) => {
+    it.each([
+        ["deposit", true],
+        ["graph", true],
+        ["payout", true],
+        ["deposit", false],
+        ["graph", false],
+        ["payout", false],
+    ] as const)(
+        "checks the saved cancellation while the %s lookup fails (parked=%s)",
+        async (missing, parked) => {
             const { store, release, write, read, delivery, graph, output, observe } =
-                await parkedConflict();
+                await savedConflict();
+            store.parked = parked;
             const chain = settlementChain(txOf(graph.arkTx), txOf(graph.checkpoints[0]!));
             const down = () => {
                 throw new Error("delivery read failed");
@@ -99,11 +110,18 @@ describe("the carrier fill proof observer", () => {
                 vtxos: [{ ...output, vout: 1 }],
             });
             await expect(observe()).rejects.toThrow("delivery read failed");
+            expect(read).toHaveBeenCalledWith([output]);
             expect(await observe()).toEqual({ status: "pending" });
             expect(release).not.toHaveBeenCalled();
             expect(store.attempts.get("row")?.phase).toBe("cancelling");
+            const record = vi
+                .spyOn(store, "refuseCancelledCarrierAttempt")
+                .mockResolvedValueOnce(false);
             await observe();
-            expect(read).toHaveBeenCalledTimes(3);
+            expect(record).toHaveBeenCalledOnce();
+            expect(release).not.toHaveBeenCalled();
+            await observe();
+            expect(read).toHaveBeenCalledTimes(4);
             expect(store.attempts.get("row")?.phase).toBe("cancelled");
             expect(release).toHaveBeenCalledOnce();
             expect(write).not.toHaveBeenCalled();
@@ -111,7 +129,7 @@ describe("the carrier fill proof observer", () => {
     );
 
     it("keeps a contradictory delivery proof visible even when the conflict is indexed", async () => {
-        const { graph, delivery, observe, read, release, write } = await parkedConflict();
+        const { graph, delivery, observe, read, release, write } = await savedConflict();
         const checkpoint = txOf(graph.checkpoints[0]!);
         checkpoint.updateInput(
             0,
@@ -128,7 +146,7 @@ describe("the carrier fill proof observer", () => {
     });
 
     it("retires a parked conflict only after indexing its exact return and committing the refusal", async () => {
-        const { store, saved, output, release, write, read, observe } = await parkedConflict();
+        const { store, saved, output, release, write, read, observe } = await savedConflict();
         const record = vi
             .spyOn(store, "refuseCancelledCarrierAttempt")
             .mockResolvedValueOnce(false);
@@ -158,10 +176,7 @@ describe("the carrier fill proof observer", () => {
     ] as const)(
         "rejects a parked conflict with different %s",
         async (field, coin, proceeds, message) => {
-            const { store, conflict, release, read, observe } = await parkedConflict(
-                coin,
-                proceeds,
-            );
+            const { store, conflict, release, read, observe } = await savedConflict(coin, proceeds);
             if (field === "checkpoint ids") conflict.checkpoint_txids = [DEPOSIT_TXID];
             await expect(observe()).rejects.toThrow(message);
             expect(read).not.toHaveBeenCalled();
@@ -173,7 +188,7 @@ describe("the carrier fill proof observer", () => {
     it.each(["unchanged", "different", "unreadable"])(
         "checks the exact cancellation after a lost reply when the saved attempt is %s",
         async (result) => {
-            const { store, saved, release, write, observe } = await parkedConflict();
+            const { store, saved, release, write, observe } = await savedConflict();
             store.refuseCancelledCarrierAttempt = async () => {
                 const snapshot =
                     result === "different"

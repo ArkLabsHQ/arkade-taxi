@@ -459,7 +459,7 @@ const observeWith =
             const unavailable = delivery !== null && "readError" in delivery;
             proof = unavailable ? null : delivery;
             if (
-                proofOnly &&
+                (proofOnly || unavailable) &&
                 proof === null &&
                 attempt.phase === "cancelling" &&
                 attempt.binding?.conflict !== undefined &&
@@ -478,14 +478,12 @@ const observeWith =
         }
         raised.delete(row.id);
         if (proof === null) {
-            if (proofOnly) {
-                if (
-                    cancellation &&
-                    (await refuseCancelled(deps.store, deps.pins, row.id, attempt, cancellation))
-                )
+            if (cancellation !== undefined) {
+                if (await refuseCancelled(deps.store, deps.pins, row.id, attempt, cancellation))
                     forget();
                 return { status: "pending" };
             }
+            if (proofOnly) return { status: "pending" };
             if (attempt.phase === "submitting" && deps.resubmit && deps.unanswered?.has(row.id)) {
                 try {
                     await deps.resubmit(row, attempt);
