@@ -6,6 +6,7 @@ import { taxiAssetId } from "../../src/lockup";
 import {
     isTaxiActivity,
     releaseTxidOf,
+    taxiActivityTxids,
     TaxiActivityStore,
     type TaxiActivity,
 } from "../../src/wallet/index";
@@ -401,11 +402,54 @@ describe("TaxiActivityStore.watch", () => {
     });
 });
 
+it.each(["sender", "receiver"] as const)("keeps a bare %s report out of payment IDs", (role) => {
+    const txid = "ca".repeat(32);
+    const r = activity({ role, state: "recovered", returnsTo: role, releaseTxid: txid });
+    expect(releaseTxidOf(r)).toBeUndefined();
+    expect(taxiActivityTxids(r)).not.toContain(txid);
+    expect(releaseTxidOf({ ...r, expectedReleaseTxid: LOCKUP })).toBeUndefined();
+    expect(taxiActivityTxids({ ...r, expectedReleaseTxid: txid })).toContain(txid);
+});
+
+it.each(["recovered", "refunded"])(
+    "requires the receiver's signed %s payout and the matching wallet output",
+    (state) => {
+        const r = activity({ role: "receiver", returnsTo: "receiver", state });
+        const entry = held({ owner: "receiver", ownerKey: undefined, receiverAddress: "receiver" });
+        const { store } = setup([r]);
+        const first = "cc".repeat(32);
+        const retry = "ff".repeat(32);
+        store.recordRelease(r.network, TAXI, entry, first);
+        store.confirmSenderReleases(r.network, [{ txid: first, vout: 1 }]);
+        expect(store.unresolved(r.network)).toEqual([r]);
+        expect(store.read(r.network)[0]!.releaseTxid).toBeUndefined();
+        expect(() =>
+            store.expectSenderRelease(r.network, TAXI, { ...entry, owedSats: "1" }, first),
+        ).toThrow("does not match");
+        store.expectSenderRelease(r.network, TAXI, entry, first);
+        store.expectSenderRelease(r.network, TAXI, entry, retry);
+        store.recordRelease(r.network, TAXI, entry, first);
+        expect(store.unresolved(r.network)[0]?.reportedReleaseTxid).toBe(first);
+        const reopened = setup(store.read(r.network)).store;
+        reopened.confirmSenderReleases("bitcoin", [{ txid: first, vout: 1 }]);
+        reopened.confirmSenderReleases(r.network, [{ txid: first, vout: 0 }]);
+        expect(reopened.unresolved(r.network)).toHaveLength(1);
+        reopened.confirmSenderReleases(r.network, [{ txid: first, vout: 1 }]);
+        expect(reopened.unresolved(r.network)).toHaveLength(0);
+        expect(reopened.read(r.network)[0]).toMatchObject({
+            releaseTxid: first,
+            expectedReleaseTxid: first,
+            otherReleaseTxids: [retry],
+        });
+    },
+);
+
 it("retains the release when a later status comes from a snapshot without it", () => {
-    const r = activity({ role: "receiver", state: "recovered" });
+    const txid = "ee".repeat(32);
+    const r = activity({ role: "receiver", state: "recovered", returnsTo: "receiver" });
     const { store } = setup([r]);
-    const held = { owner: r.role, transferId: r.transferId };
-    store.recordRelease("regtest", TAXI, held, "ee".repeat(32));
+    store.expectSenderRelease(r.network, TAXI, held({ owner: r.role }), txid);
+    store.confirmSenderReleases(r.network, [{ txid, vout: 1 }]);
     store.recordStatus(r, {
         transferId: r.transferId,
         state: "recovered",
@@ -513,7 +557,7 @@ it.each(["recovered", "refunded"])("keeps %s until the owner confirms receipt", 
         payee,
         { ...r, transferId: "other", returnsTo: "receiver" },
         { ...r, transferId: "paid", expectedReleaseTxid: txid, releaseTxid: txid },
-        { ...payee, transferId: "collected", releaseTxid: txid },
+        { ...payee, transferId: "collected", expectedReleaseTxid: txid, releaseTxid: txid },
     ]);
     store.record(activity({ transferId: "latest" }));
     const rows = store.read(r.network);
@@ -521,9 +565,14 @@ it.each(["recovered", "refunded"])("keeps %s until the owner confirms receipt", 
     expect(rows.slice(-2)).toEqual([r, payee]);
 });
 
-it("keeps a legacy sender refund without treating the reported txid as a signed payout", () => {
+it.each([
+    ["sender", "refunded"],
+    ["sender", "recovered"],
+    ["receiver", "refunded"],
+    ["receiver", "recovered"],
+] as const)("keeps a legacy %s %s report pending through the cap", (role, state) => {
     const txid = "de".repeat(32);
-    const refund = activity({ state: "refunded" });
+    const refund = activity({ state, role, returnsTo: role });
     const { store } = setup([...closed, { ...refund, releaseTxid: txid }]);
     store.confirmSenderReleases(refund.network, [{ txid, vout: 1 }]);
     store.record(activity({ transferId: "latest", state: "purchased" }));
@@ -598,17 +647,14 @@ it("does not recreate a record erased while its status refresh is in flight", as
 });
 
 it("applies a held refresh to the live record and starts a fresh one after forget", async () => {
-    const r = activity({ role: "receiver", state: "locked" });
+    const r = activity({ role: "receiver", state: "locked", returnsTo: "receiver" });
     const { store } = setup([r]);
-    const held = pendingStatus();
-    const refreshing = store.refresh(r, held.client);
-    store.recordRelease(
-        "regtest",
-        TAXI,
-        { owner: "receiver", transferId: r.transferId },
-        "ee".repeat(32),
-    );
-    held.resolve({ transferId: r.transferId, state: "recovered", updatedAt: NOW + 1 });
+    const pending = pendingStatus();
+    const refreshing = store.refresh(r, pending.client);
+    const txid = "ee".repeat(32);
+    store.expectSenderRelease(r.network, TAXI, held({ owner: r.role }), txid);
+    store.confirmSenderReleases(r.network, [{ txid, vout: 1 }]);
+    pending.resolve({ transferId: r.transferId, state: "recovered", updatedAt: NOW + 1 });
     await refreshing;
     const [stored] = store.read("regtest");
     expect(releaseTxidOf(stored)).toBe("ee".repeat(32));

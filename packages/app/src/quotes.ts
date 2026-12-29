@@ -889,14 +889,14 @@ export async function rereadInventory(
             inventory.getLockedVtxoOutpoints(),
         ]);
         mark("quote.inventory.second", "ok");
-        mark("quote.locks.second", "ok");
         const before = new Set(intentLocks.map(({ txid, vout }) => `${txid}:${vout}`));
         if (
-            locks.length !== before.size ||
-            locks.some(({ txid, vout }) => !before.has(`${txid}:${vout}`))
-        )
-            throw new Error("intent locks changed during construction");
-        return { spendable, locks };
+            locks.length === before.size &&
+            locks.every(({ txid, vout }) => before.has(`${txid}:${vout}`))
+        ) {
+            mark("quote.locks.second", "ok");
+            return { spendable, locks };
+        }
     } catch (cause) {
         throw new ServiceError(
             "runtime_unsafe",
@@ -905,6 +905,7 @@ export async function rereadInventory(
             { cause },
         );
     }
+    throw new ReservationConflictError();
 }
 
 export const sameFundingSnapshot = (

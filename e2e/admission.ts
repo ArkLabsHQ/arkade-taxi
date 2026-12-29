@@ -14,8 +14,7 @@ const readinessCodes = [
     "chain_time_unavailable",
 ];
 
-/** The collector holds an SDK intent lock while it settles and a quote built
- * across that refuses; the send rail conflates it with an unreadable one. */
+/** Former servers report a mid-quote lock change as a runtime refusal. */
 const transientInventory = [
     "wallet inventory or intent locks changed or unavailable",
     "intent locks changed during construction",
@@ -40,6 +39,7 @@ export interface AdmissionTiming {
 export interface AdmissionWindow {
     readyUrl: string;
     expiresAt: number;
+    quote?: boolean;
     maxAttempts?: number;
     now?: () => number;
     onFailure?: (phase: "attempt" | "readiness-headers" | "readiness-json") => void;
@@ -167,6 +167,9 @@ export async function preEffectRequest<T>(
                 !(error instanceof TaxiError) ||
                 !(
                     (error.code === "not_ready" && transientReadiness.includes(error.message)) ||
+                    (window.quote &&
+                        (error.code === "operator_inventory_insufficient" ||
+                            error.code === "reservation_conflict")) ||
                     (error.code === "runtime_unsafe" &&
                         ["runtime_checking", "runtime_stale", ...transientInventory].includes(
                             error.message,

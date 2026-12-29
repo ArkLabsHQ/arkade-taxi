@@ -414,6 +414,7 @@ async function receiverSseClaim(mode: "recycle" | "purchase") {
                 expiresAt: Date.now() / 1000 + 10,
                 onFailure: admissionFailure("/v1/transfers"),
                 timing: admissionTiming("quote"),
+                quote: true,
             },
         );
         const quote = verified.quote;

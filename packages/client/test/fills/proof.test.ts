@@ -1,5 +1,6 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { base64 } from "@scure/base";
+import { boundedChain } from "../../src/fills/proof";
 import {
     CarrierReplayUnsentError,
     createCarrierPinLedger,
@@ -84,6 +85,36 @@ const savedConflict = async (coin = COIN, proceeds?: string) => {
 };
 
 describe("the carrier fill proof observer", () => {
+    it("bounds each indexer request without accepting a partial lookup", async () => {
+        vi.useFakeTimers();
+        onTestFinished(() => {
+            vi.useRealTimers();
+        });
+        const page = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+        let last = 16_000;
+        const chain = boundedChain(
+            (read) => ({
+                ...emptyChain,
+                getVtxos: async ({ outpoints }) => {
+                    await read("first", page(16_000));
+                    await read("second", page(last));
+                    return { vtxos: outpoints };
+                },
+            }),
+            30_000,
+        );
+        const outpoints = [{ txid: FUNDING_TXID, vout: 0 }];
+        const complete = chain.getVtxos({ outpoints });
+        await vi.advanceTimersByTimeAsync(32_000);
+        expect(await complete).toEqual({ vtxos: outpoints });
+        last = 31_000;
+        const stalled = expect(chain.getVtxos({ outpoints })).rejects.toThrow(
+            "second did not answer",
+        );
+        await vi.advanceTimersByTimeAsync(46_000);
+        await stalled;
+    });
+
     it.each([
         ["deposit", true],
         ["graph", true],

@@ -648,6 +648,7 @@ export async function quoteFor(
     };
     await ready(preparedAt);
     const quote = await preEffectRequest(() => live.client.requestQuote(request), {
+        quote: true,
         readyUrl: `${required("TAXI_E2E_BASE_URL")}/ready`,
         expiresAt: Date.now() / 1000 + 10,
         onFailure: admissionFailure("/v1/transfers"),

@@ -1,8 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import {
     SingleKey,
@@ -44,6 +45,9 @@ import {
     serverKey,
 } from "../fixtures";
 import { buildRequest, operatorTree, receiverPays, unroll } from "./lockupFixtures";
+
+// Let Vitest receive task updates between CPU-bound submission cases.
+afterEach(() => yieldToEventLoop());
 
 const openDatabase = (path: string) => openTestStore(path).db;
 

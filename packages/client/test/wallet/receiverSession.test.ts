@@ -155,12 +155,13 @@ describe("receiver session helpers", () => {
     it("returns only an unreleased recovered sender Taxi", () => {
         const records = [
             activity(),
-            activity({ releaseTxid: "dd".repeat(32) }),
+            activity({ expectedReleaseTxid: "dd".repeat(32), releaseTxid: "dd".repeat(32) }),
+            activity({ transferId: "unsigned", releaseTxid: "dd".repeat(32) }),
             activity({ returnsTo: "receiver" }),
             activity({ state: "recycled" }),
             activity({ transferId: "t8", taxiUrl: OTHER }),
         ];
-        expect(heldAsSender(records)).toEqual([records[0], records[4]]);
+        expect(heldAsSender(records)).toEqual([records[0], records[2], records[5]]);
     });
 
     it("keys sender watches by send and excludes remembered Taxis", () => {
@@ -210,8 +211,9 @@ describe("receiver session helpers", () => {
             recordRelease,
             update,
         });
-        expect(accepted).toEqual([entries[0], entries[4]]);
-        expect(update).toHaveBeenCalledWith(PAYEE, [entries[0], entries[4]]);
+        expect(accepted).toEqual([{ ...entries[0], releaseTxid: undefined }, entries[4]]);
+        expect(accepted[0]).not.toHaveProperty("releaseTxid");
+        expect(update).toHaveBeenCalledWith(PAYEE, accepted);
         expect(recordRelease).toHaveBeenCalledWith("regtest", PAYEE, entries[0], releaseTxid);
     });
 });

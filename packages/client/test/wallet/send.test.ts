@@ -465,6 +465,17 @@ describe("sender round trips", () => {
             expect(api.count()["POST /v1/transfers/tr_01/lockup"] ?? 0).toBe(
                 when === "reserve" ? 0 : 1,
             );
+            if (when === "delayed event") {
+                const start = vi.fn(async () => "sent");
+                for (const missing of [undefined, ""]) {
+                    owner = missing;
+                    await expect(taxi.withTaxiPaymentLock(payer, "bitcoin", start)).rejects.toThrow(
+                        "Taxi wallet changed",
+                    );
+                }
+                expect(start).not.toHaveBeenCalled();
+                owner = "replacement";
+            }
             expect(await taxi.withTaxiPaymentLock(payer, "bitcoin", async () => "ready")).toBe(
                 "ready",
             );
@@ -761,7 +772,7 @@ describe("sender round trips", () => {
             taxi: { settledAs: "refunded" },
             spent: true,
             name: "ReturnedDirectTaxi",
-            message: "Taxi returned this payment to you; no new payment was sent.",
+            message: "Taxi reports a refund. This wallet has not confirmed the payout.",
         },
         {
             ending: "a recovery",

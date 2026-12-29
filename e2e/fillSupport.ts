@@ -136,7 +136,7 @@ export async function quotedFill(live: Live) {
                     minInputExpiryFloor: { kind: "time", value: floor },
                 },
             }),
-        { readyUrl: readyUrl(), expiresAt: Date.now() / 1000 + 10 },
+        { readyUrl: readyUrl(), expiresAt: Date.now() / 1000 + 10, quote: true },
     );
     const quote = verified.quote;
     ownCleanup(() =>

@@ -378,6 +378,29 @@ describe("pre-effect failure diagnostics", () => {
     });
 });
 
+it.each(["operator_inventory_insufficient", "reservation_conflict"])(
+    "bounds %s retries to unsigned quotes",
+    async (code) => {
+        const service = await localService(() => [200, ready]);
+        const failure = new TaxiError(code, "inventory changed");
+        const window = { readyUrl: `${service.url}/ready`, expiresAt: Date.now() / 1000 + 5 };
+        try {
+            const attempt = vi.fn().mockRejectedValue(failure);
+            await expect(preEffectRequest(attempt, window)).rejects.toBe(failure);
+            expect(attempt).toHaveBeenCalledOnce();
+            const quote = { ...window, quote: true };
+            attempt.mockClear();
+            await expect(preEffectRequest(attempt, quote)).rejects.toThrow("attempt limit");
+            expect(attempt).toHaveBeenCalledTimes(3);
+            attempt.mockClear().mockRejectedValueOnce(failure).mockResolvedValueOnce("reserved");
+            await expect(preEffectRequest(attempt, quote)).resolves.toBe("reserved");
+            expect(attempt).toHaveBeenCalledTimes(2);
+        } finally {
+            await service.close();
+        }
+    },
+);
+
 it.each([
     "runtime_checking",
     "runtime_stale",

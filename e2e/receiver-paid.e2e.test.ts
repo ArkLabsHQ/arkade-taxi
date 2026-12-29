@@ -156,7 +156,7 @@ async function receiverPaidCarrier(
                     minInputExpiryFloor: { kind: "time", value: floor },
                 },
             }),
-        { readyUrl: readyUrl(), expiresAt: Date.now() / 1000 + 10 },
+        { readyUrl: readyUrl(), expiresAt: Date.now() / 1000 + 10, quote: true },
     );
     const after = BigInt(Math.floor(Date.now() / 1000));
     const quote = verified.quote;
