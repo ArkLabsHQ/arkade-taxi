@@ -85,26 +85,35 @@ const spendEdge = (leaf: Uint8Array, n: number) => {
     return { checkpoint, input };
 };
 
-export const directedFill = (depositKeys = [solverKey, gateKey], paid = false): TaxiFillGraph => {
+export const directedFill = (
+    depositKeys = [solverKey, gateKey],
+    paid = false,
+    reordered = false,
+): TaxiFillGraph => {
     const edges = [
         spendEdge(MultisigTapscript.encode({ pubkeys: depositKeys }).script, 0x71),
         spendEdge(MultisigTapscript.encode({ pubkeys: [solverKey, SERVER_KEY] }).script, 0x72),
         spendEdge(MultisigTapscript.encode({ pubkeys: [taxiKey, SERVER_KEY] }).script, 0x73),
     ];
+    if (reordered) edges.reverse();
     const ark = new Transaction({ version: 3, lockTime: 0 });
     for (const { input } of edges) ark.addInput(input);
-    const gate = EmulatorPacket.create([{ vin: 0, script: GATE_SCRIPT }]);
+    const gate = EmulatorPacket.create([{ vin: reordered ? 2 : 0, script: GATE_SCRIPT }]);
     if (paid) {
         const held = [{ assetId: ASSET, amount: 100n }];
-        for (const [script, amount] of [
+        const outputs = [
             [payTo(0xa1), 330n],
             [payTo(0xc3), 2_000n],
             [payTo(0xb2), 670n],
-        ] as const)
+        ] as const;
+        for (const [script, amount] of reordered ? [...outputs].reverse() : outputs)
             ark.addOutput({ script, amount });
         ark.addOutput(
             Extension.create([
-                createAssetPacket(new Map([[1, held]]), [{ address: "", assets: held }]),
+                createAssetPacket(new Map([[1, held]]), [
+                    ...(reordered ? [{ address: "" }, { address: "" }] : []),
+                    { address: "", assets: held },
+                ]),
                 gate,
             ]).txOut(),
         );
@@ -116,7 +125,7 @@ export const directedFill = (depositKeys = [solverKey, gateKey], paid = false): 
     const plan = {
         arkTx: base64.encode(ark.toPSBT()),
         checkpoints: edges.map(({ checkpoint }) => base64.encode(checkpoint.toPSBT())),
-        inputOwners: [null, "solver", "sponsor"] as const,
+        inputOwners: reordered ? ["sponsor", "solver", null] : [null, "solver", "sponsor"],
     };
     return { ...plan, graphId: digestJointGraph(plan, TAXI_FILL_TEMPLATE) };
 };

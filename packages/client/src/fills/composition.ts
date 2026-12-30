@@ -12,6 +12,7 @@ import {
 import { buildCarrierFill, TAXI_FILL_TEMPLATE } from "./rebuild";
 import {
     carrierFillSigner,
+    type CarrierFillSeams,
     CarrierReplayUnsentError,
     createTaxiReceiveCarrierSettler,
     storedFillRequest,
@@ -64,6 +65,7 @@ export interface TaxiCarrierComposition {
     offerHex: (row: TaxiFillRow) => string;
     proceedsAddress: string;
     buildFill: TaxiBuildFill;
+    signFill?: CarrierFillSeams["sign"];
     fillTemplate?: string;
     fillMarginSeconds?: number;
     now?: () => number;
@@ -157,7 +159,7 @@ export const createTaxiCarrier = async (
     const fill = {
         rebuild: (request: import("./types").TaxiFillBuildRequest) =>
             buildCarrierFill(request, options.buildFill, template),
-        sign: carrierFillSigner(options.identity, template),
+        sign: options.signFill ?? carrierFillSigner(options.identity, template),
     };
     const settler = createTaxiReceiveCarrierSettler({
         store: options.store,
@@ -175,6 +177,7 @@ export const createTaxiCarrier = async (
         solverKeys,
         serverKey: options.serverKey,
         fill,
+        fillTemplate: template,
         now,
         fillMarginSeconds,
     });

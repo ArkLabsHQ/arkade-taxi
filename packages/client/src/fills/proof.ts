@@ -1,6 +1,6 @@
 import { base64, hex } from "@scure/base";
 import { getArkPsbtFields, Transaction, VtxoTaprootTree } from "@arkade-os/sdk";
-import { verifyCarrierFillPlan } from "./rebuild";
+import { inspectCarrierGraph, verifyCarrierFillPlan } from "./rebuild";
 import { canonicalDecimal, decodeCarrierAttemptInputs } from "./quote";
 import { CarrierReplayUnsentError, refuseNeverSubmitted } from "./fill";
 import { encodeTaxiAttempt } from "./attempt";
@@ -18,12 +18,6 @@ import type {
     TaxiJsonObject,
     TaxiJsonValue,
 } from "./types";
-import {
-    assertAssetPayouts,
-    assertSolverSatsFloor,
-    solverSatsFlow,
-    type TaxiAuthorisedSats,
-} from "./rebuild";
 
 export type CarrierSpentVtxo = TaxiChainVtxo;
 export type CarrierChainReader = TaxiChainReader;
@@ -99,7 +93,11 @@ const boundGraphOf = (attempt: TaxiAttempt, label: string): BoundGraph => {
             owner === null ? null : stringField(owner, `${label} bound graph owner`),
         ),
     };
-    if (!verifyCarrierFillPlan(graph))
+    const template =
+        raw.template === undefined
+            ? undefined
+            : stringField(raw.template, `${label} bound template`);
+    if (!verifyCarrierFillPlan(graph, template))
         throw new Error(`${label} bound graph does not hash to the id beside it`);
     return graph;
 };
@@ -115,92 +113,31 @@ export const carrierFillIds = (attempt: TaxiAttempt, label: string): ReadonlySet
 
 const reconstruct = (row: TaxiFillRow, attempt: TaxiAttempt, label: string) => {
     const graph = boundGraphOf(attempt, label);
-    const finalTx = Transaction.fromPSBT(base64.decode(graph.arkTx));
-    const checkpoints = graph.checkpoints.map((psbt) => Transaction.fromPSBT(base64.decode(psbt)));
-    const checkpointTxids = checkpoints.map((tx) => tx.id);
-
-    if (finalTx.inputsLength !== checkpoints.length) {
-        throw new Error(
-            `${label} spends ${finalTx.inputsLength} inputs over ${checkpoints.length} checkpoints`,
-        );
-    }
-    checkpointTxids.forEach((txid, i) => {
-        const spent = finalTx.getInput(i);
-        if (spent.txid === undefined || hex.encode(spent.txid) !== txid || spent.index !== 0) {
-            throw new Error(`${label} input ${i} does not spend checkpoint ${txid}:0`);
-        }
-    });
-
-    const spends = checkpoints.map((tx) => {
-        const input = tx.getInput(0);
-        return `${input.txid === undefined ? "" : hex.encode(input.txid)}:${String(input.index)}`;
-    });
     const deposit = outpointOf(attempt.snapshot.deposit, `${label} snapshot deposit`);
-    const depositIndex = spends.indexOf(`${deposit.txid}:${deposit.vout}`);
-    if (depositIndex < 0 || graph.inputOwners[depositIndex] !== null) {
-        throw new Error(
-            `${label} bound graph spends no offer deposit at ${deposit.txid}:${deposit.vout}`,
-        );
-    }
-    const selected = decodeCarrierAttemptInputs(attempt.snapshot, row.id).map(
-        (coin) => `${coin.txid}:${coin.vout}`,
-    );
-    const owned = graph.inputOwners.flatMap((owner, i) => (owner === "solver" ? [spends[i]!] : []));
-    if (owned.join(",") !== selected.join(",")) {
-        throw new Error(
-            `${label} bound graph spends solver inputs ${owned.join(",")}, not the ${selected.join(",")} it pinned`,
-        );
-    }
-
-    const authorised: TaxiAuthorisedSats = {
-        physicalSats: satsField(attempt.snapshot.physical_sats, `${label} snapshot physical sats`),
-        contributionSats: satsField(
-            attempt.snapshot.contribution_sats,
-            `${label} snapshot contribution sats`,
+    const { finalTx, checkpoints, depositIndex, receiverIndex } = inspectCarrierGraph(graph, {
+        row,
+        deposit,
+        selected: decodeCarrierAttemptInputs(attempt.snapshot, row.id),
+        proceedsScript: hex.decode(
+            stringField(attempt.snapshot.proceeds_script, `${label} snapshot proceeds script`),
         ),
-        maxFareSats: satsField(attempt.snapshot.max_fare_sats, `${label} snapshot max fare sats`),
-    };
-    const receiver = finalTx.getOutput(0);
-    if (
-        receiver?.script === undefined ||
-        hex.encode(receiver.script) !== row.makerPkScript.toLowerCase()
-    ) {
-        throw new Error(`${label} bound graph output 0 does not pay the maker the row named`);
-    }
-    if (receiver.amount !== authorised.physicalSats) {
-        throw new Error(
-            `${label} bound graph carries the maker ${receiver.amount} sats, not the authorised ${authorised.physicalSats}`,
-        );
-    }
-    const proceeds = stringField(
-        attempt.snapshot.proceeds_script,
-        `${label} snapshot proceeds script`,
-    ).toLowerCase();
-    const outputs = Array.from({ length: finalTx.outputsLength }, (_, i) => finalTx.getOutput(i));
-    if (
-        !outputs.some(
-            (output) => output?.script !== undefined && hex.encode(output.script) === proceeds,
-        )
-    ) {
-        throw new Error(`${label} bound graph pays the solver proceeds nowhere`);
-    }
-    assertSolverSatsFloor(
-        solverSatsFlow(
-            finalTx,
-            checkpoints,
-            graph.inputOwners,
-            depositIndex,
-            hex.decode(proceeds),
-            `${label} bound graph`,
-        ),
-        authorised,
-        `${label} bound graph`,
-    );
-    if (row.toAssetId === null)
-        throw new Error(`${label} reconciles a recycle row that names no asset leg`);
-    assertAssetPayouts(finalTx, proceeds, row, `${label} bound graph`);
-
-    return { finalTx, txid: finalTx.id, checkpoints, checkpointTxids, depositIndex, deposit };
+        authorised: {
+            physicalSats: satsField(
+                attempt.snapshot.physical_sats,
+                `${label} snapshot physical sats`,
+            ),
+            contributionSats: satsField(
+                attempt.snapshot.contribution_sats,
+                `${label} snapshot contribution sats`,
+            ),
+            maxFareSats: satsField(
+                attempt.snapshot.max_fare_sats,
+                `${label} snapshot max fare sats`,
+            ),
+        },
+        label: `${label} bound graph`,
+    });
+    return { finalTx, txid: finalTx.id, checkpoints, depositIndex, receiverIndex, deposit };
 };
 
 const readDelivery = async <T>(read: () => Promise<T>) => {
@@ -218,7 +155,7 @@ const proveCarrierFill = async (
 ): Promise<CarrierFillProof | { readError: unknown } | null> => {
     const label = `carrier fill ${row.id}`;
     const built = reconstruct(row, attempt, label);
-    const depositCheckpointTxid = built.checkpointTxids[built.depositIndex]!;
+    const depositCheckpointTxid = built.checkpoints[built.depositIndex]!.id;
 
     const deposit = await readDelivery(() => chain.getVtxos({ outpoints: [built.deposit] }));
     if ("readError" in deposit) return deposit;
@@ -253,10 +190,11 @@ const proveCarrierFill = async (
         assertSameSpendCommitment(onChain, expected.get(id)!, `${label} transaction ${id}`);
     }
     const paid = await readDelivery(() =>
-        chain.getVtxos({ outpoints: [{ txid: built.txid, vout: 0 }] }),
+        chain.getVtxos({ outpoints: [{ txid: built.txid, vout: built.receiverIndex }] }),
     );
     if ("readError" in paid) return paid;
-    if (!paid.vtxos.some((vtxo) => vtxo.txid === built.txid && vtxo.vout === 0)) return null;
+    if (!paid.vtxos.some((vtxo) => vtxo.txid === built.txid && vtxo.vout === built.receiverIndex))
+        return null;
     return { txid: built.txid, depositCheckpointTxid };
 };
 
