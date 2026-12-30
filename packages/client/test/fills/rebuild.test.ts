@@ -1,8 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MultisigTapscript, Transaction, VtxoScript } from "@arkade-os/sdk";
 import { schnorr } from "@noble/curves/secp256k1.js";
-import { hex } from "@scure/base";
-import { buildCarrierFill, type TaxiBuildFill, type TaxiFillBuildRequest } from "../../src/fills";
+import { base64, hex } from "@scure/base";
+import {
+    buildCarrierFill,
+    TAXI_FILL_TEMPLATE,
+    type TaxiBuildFill,
+    type TaxiFillBuildRequest,
+} from "../../src/fills";
+import { digestJointGraph } from "../../src/joint/jointGraph";
 import { solverSatsFlow } from "../../src/fills/rebuild";
 import { COIN, directedFill, payTo, rowFor, txOf } from "./carrierFixture";
 
@@ -77,6 +83,21 @@ describe("checking a caller-built plan before signing", () => {
     it("matches the reserved outpoints and covenant independently of their positions", async () => {
         const { graph, terms } = carrierRequest();
         await expect(buildCarrierFill(terms, async () => graph)).resolves.toEqual(graph);
+    });
+
+    it("accounts for the entire deposit when it exceeds the quoted price", async () => {
+        const { graph, terms } = carrierRequest();
+        const overpaid = { ...terms, row: { ...terms.row, fromAmount: 999n } };
+        await expect(buildCarrierFill(overpaid, async () => graph)).resolves.toEqual(graph);
+
+        const tx = txOf(graph.arkTx);
+        tx.updateOutput(0, { amount: 671n });
+        tx.updateOutput(1, { amount: 1_999n });
+        const diverted = { ...graph, arkTx: base64.encode(tx.toPSBT()) };
+        diverted.graphId = digestJointGraph(diverted, TAXI_FILL_TEMPLATE);
+        await expect(buildCarrierFill(overpaid, async () => diverted)).rejects.toThrow(
+            "nets the solver 999 sats, under the 1000",
+        );
     });
 
     it.each([

@@ -37,13 +37,21 @@ With `createTaxiCarrier`, the solver chooses the contract, checks the funded
 offer in `offerHex`, and supplies its planner through `buildFill`. Pass the
 planner's `fillTemplate`. The default signer handles a single directed deposit
 and solver funding. For other authorization rules, supply `signFill` and return
-the same graph with caller signatures added. Keep Taxi inputs unsigned.
+the same graph with caller signatures added. Before signing, check that each
+spend leaf authorizes your key under your contract's rules. The graph ID does
+not verify signatures. Keep Taxi inputs unsigned.
 
 The adapter finds the deposit by outpoint and the unique covenant by script.
 It checks the selected coins, proceeds and delivered assets before signing.
+The quoted price is a minimum deposit. If the buyer deposits more, the full
+deposit counts toward the solver's required proceeds. Extra sats cannot
+increase Taxi's change.
+
 Recovery verifies the saved graph using its original template and checks the
-actual covenant output in the indexer. Records without a template use the
-original `offer-fill/1` commitment. New planners never rebuild submitted fills.
+actual covenant output in the indexer. A cancellation pays the solver at
+output zero regardless of the covenant's position in the fill.
+Records without a template use the original `offer-fill/1` commitment.
+New planners never rebuild submitted fills.
 
 Use a client built from the same Taxi commit as the service. The claim and send helpers,
 transfer builder and sponsored-transfer builder share this protocol.
