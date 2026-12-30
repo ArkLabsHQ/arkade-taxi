@@ -1,9 +1,11 @@
 import { base64, hex } from "@scure/base";
 import { Extension, ExtensionNotFoundError, Transaction, VtxoScript } from "@arkade-os/sdk";
 import { verifyJointGraph } from "../joint/jointGraph";
+import { deriveJointInputs } from "../joint/jointGraphDerivation";
 import { canonicalDecimal } from "./quote";
-import { messageOf } from "./util";
+import { messageOf, outpointKey } from "./util";
 import type {
+    CarrierOutpoint,
     TaxiBuildFill,
     TaxiBuildPlan,
     TaxiCoin,
@@ -24,9 +26,11 @@ export const verifyCarrierFillPlan = (
     plan: TaxiFillGraph,
     template = TAXI_FILL_TEMPLATE,
 ): boolean =>
+    template.length > 0 &&
     plan.inputOwners.every(
         (owner) => owner === null || owner === "solver" || owner === "sponsor",
-    ) && verifyJointGraph(plan, template);
+    ) &&
+    verifyJointGraph(plan, template);
 
 export const assertSolverSatsFloor = (
     flow: { depositValue: bigint; solverInputsSum: bigint; solverPayout: bigint },
@@ -126,12 +130,41 @@ export const buildCarrierFill = async (
     if (!verifyCarrierFillPlan(built, template)) {
         throw new Error(`${label} rebuilt a graph off its own template`);
     }
-    assertBuiltGraph(built, request, label);
+    const inspected = inspectCarrierGraph(built, {
+        row: request.row,
+        deposit: { txid: request.row.depositTxid!, vout: request.row.depositVout! },
+        selected: request.inputs,
+        sponsor: quote.operatorInputs,
+        proceedsScript: request.proceedsScript,
+        authorised: request,
+        label,
+    });
+    const deposit = inspected.checkpoints[inspected.depositIndex]!.getInput(0).witnessUtxo;
+    if (
+        !deposit ||
+        hex.encode(deposit.script) !== request.row.offerPkScript.toLowerCase() ||
+        deposit.amount < request.row.fromAmount
+    )
+        throw new Error(`${label} deposit does not match the funded offer`);
     return built;
 };
 
-export const assertAssetPayouts = (
+export const carrierOutputIndex = (tx: Transaction, script: string, label: string): number => {
+    const target = script.toLowerCase();
+    let index = -1;
+    for (let i = 0; i < tx.outputsLength; i++) {
+        const output = tx.getOutput(i);
+        if (output.script === undefined || hex.encode(output.script) !== target) continue;
+        if (index !== -1) throw new Error(`${label} repeats the carrier covenant`);
+        index = i;
+    }
+    if (index === -1) throw new Error(`${label} does not pay the maker the row named`);
+    return index;
+};
+
+const assertAssetPayouts = (
     finalTx: Transaction,
+    receiverIndex: number,
     proceeds: string,
     row: Pick<TaxiFillRow, "toAssetId" | "toAmount">,
     label: string,
@@ -148,7 +181,7 @@ export const assertAssetPayouts = (
             if (output.amount <= 0n) continue;
             const script = outputs[output.vout]?.script;
             const where = script === undefined ? "nowhere" : hex.encode(script);
-            if (output.vout !== 0 && where !== proceeds) {
+            if (output.vout !== receiverIndex && where !== proceeds) {
                 throw new Error(
                     `${label} pays ${output.amount} of ${assetId} to ${where}, which is not ours`,
                 );
@@ -159,7 +192,7 @@ export const assertAssetPayouts = (
         .flatMap((group) =>
             group.outputs.map((output) => ({ assetId: group.assetId?.toString(), output })),
         )
-        .filter((entry) => entry.output.vout === 0 && entry.output.amount > 0n);
+        .filter((entry) => entry.output.vout === receiverIndex && entry.output.amount > 0n);
     const wanted = toMaker.filter((entry) => entry.assetId === row.toAssetId);
     const paid = wanted.reduce((total, entry) => total + entry.output.amount, 0n);
     if (paid !== row.toAmount || toMaker.length !== wanted.length) {
@@ -219,22 +252,68 @@ export const solverSatsFlow = (
     };
 };
 
-const assertBuiltGraph = (
-    graph: TaxiFillGraph,
-    request: TaxiFillBuildRequest,
+const assertFunding = (
+    inputs: ReturnType<typeof deriveJointInputs>,
+    owner: "solver" | "sponsor",
+    expected: readonly CarrierOutpoint[],
     label: string,
 ): void => {
+    const selected = new Set(expected.map(({ txid, vout }) => outpointKey(txid, vout)));
+    const owned = inputs.filter((input) => input.owner === owner);
+    if (
+        owned.length !== expected.length ||
+        owned.some((input) => !selected.has(outpointKey(input.txid, input.vout)))
+    )
+        throw new Error(`${label} spends different ${owner} inputs than reserved`);
+};
+
+export const inspectCarrierGraph = (
+    graph: TaxiFillGraph,
+    expected: {
+        row: TaxiFillRow;
+        deposit: CarrierOutpoint;
+        selected: readonly CarrierOutpoint[];
+        sponsor?: readonly CarrierOutpoint[];
+        proceedsScript: Uint8Array;
+        authorised: TaxiAuthorisedSats;
+        label: string;
+    },
+) => {
+    const { row, deposit, selected, sponsor, proceedsScript, authorised, label } = expected;
     const finalTx = Transaction.fromPSBT(base64.decode(graph.arkTx));
     const checkpoints = graph.checkpoints.map((psbt) => Transaction.fromPSBT(base64.decode(psbt)));
-    assertSolverSatsFloor(
-        solverSatsFlow(finalTx, checkpoints, graph.inputOwners, 0, request.proceedsScript, label),
-        request,
-        label,
+    const inputs = deriveJointInputs({
+        arkTx: finalTx,
+        checkpoints,
+        inputOwners: graph.inputOwners,
+    });
+    const depositIndex = inputs.findIndex(
+        (input) =>
+            input.owner === null && input.txid === deposit.txid && input.vout === deposit.vout,
     );
-    assertAssetPayouts(
+    if (depositIndex < 0)
+        throw new Error(`${label} spends no offer deposit at ${deposit.txid}:${deposit.vout}`);
+    assertFunding(inputs, "solver", selected, label);
+    if (sponsor) assertFunding(inputs, "sponsor", sponsor, label);
+    const receiverIndex = carrierOutputIndex(finalTx, row.makerPkScript, label);
+    const receiver = finalTx.getOutput(receiverIndex);
+    if (receiver.amount !== authorised.physicalSats)
+        throw new Error(
+            `${label} carries the maker ${receiver.amount} sats, not the authorised ${authorised.physicalSats}`,
+        );
+    const proceeds = hex.encode(proceedsScript);
+    const flow = solverSatsFlow(
         finalTx,
-        hex.encode(request.proceedsScript).toLowerCase(),
-        request.row,
+        checkpoints,
+        graph.inputOwners,
+        depositIndex,
+        proceedsScript,
         label,
     );
+    if (flow.solverPayout <= 0n || proceeds === row.makerPkScript.toLowerCase())
+        throw new Error(`${label} pays the solver proceeds nowhere`);
+    assertSolverSatsFloor(flow, authorised, label);
+    if (row.toAssetId === null) throw new Error(`${label} names no asset leg`);
+    assertAssetPayouts(finalTx, receiverIndex, proceeds, row, label);
+    return { finalTx, checkpoints, depositIndex, receiverIndex };
 };

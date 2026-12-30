@@ -29,7 +29,7 @@ import type { ServiceError } from "../src/errors";
 import { strangerKey, runtimeSafety, serverUnroll } from "./fixtures";
 import { WANTED_ASSET } from "./jointFillFixtures";
 import { asIndexed } from "./graphFixtures";
-import { receiverPaidFill } from "./realFillFixtures";
+import { receiverPaidFill, solverPrivkey } from "./realFillFixtures";
 
 const state = vi.hoisted(() => ({
     contractVtxos: [] as unknown[],
@@ -260,6 +260,44 @@ const observedWith = (index: number, over: Partial<VirtualCoin>): Partial<FillGr
 };
 
 describe("assertFillGraph against the graph today's builder emits", () => {
+    it("also funds a plain asset transfer with no offer, Taxi first and the covenant last", async () => {
+        const { args, taxiIndex, foreignIndex, changeVout, solverVout } = fixture;
+        const source = txOf(args.graph.arkTx);
+        const transfer = new Transaction({ version: 3, lockTime: 0 });
+        const indexes = [taxiIndex, foreignIndex];
+        for (const i of indexes)
+            transfer.addInput({ ...source.getInput(i), tapScriptSig: undefined });
+        const change = source.getOutput(changeVout);
+        const covenant = source.getOutput(args.covenantOutputIndex);
+        const total = indexes.reduce((sum, i) => sum + source.getInput(i).witnessUtxo!.amount, 0n);
+        transfer.addOutput(change);
+        transfer.addOutput({
+            script: source.getOutput(solverVout).script!,
+            amount: total - change.amount! - covenant.amount! - P2A.amount,
+        });
+        transfer.addOutput(covenant);
+        const assetPacket = regroup(packetOf(source).groups[0]!, {
+            inputs: [asset.AssetInput.create(1, 5n)],
+            outputs: [asset.AssetOutput.create(2, 5n)],
+        });
+        transfer.addOutput(Extension.create([assetPacket]).txOut());
+        transfer.addOutput(P2A);
+        const signed = await SingleKey.fromPrivateKey(solverPrivkey).sign(transfer, [1]);
+        const request = {
+            ...args,
+            graph: {
+                arkTx: psbtOf(signed),
+                checkpoints: indexes.map((i) => args.graph.checkpoints[i]!),
+            },
+            taxiInputIndexes: [0],
+            covenantOutputIndex: 2,
+        };
+        expect(() => assertFillGraph(request)).not.toThrow();
+        expect(refused({ ...request, covenantOutputIndex: 1 }).code).toBe(
+            "fill_covenant_output_mismatch",
+        );
+    });
+
     it.each([
         { version: 2, lockTime: 0 },
         { version: 3, lockTime: 1 },

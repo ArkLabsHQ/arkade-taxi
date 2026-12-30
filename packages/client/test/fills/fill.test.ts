@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { hex } from "@scure/base";
 import { prepareFillSubmission, sealFillGraph, signFillForTaxi, TaxiError } from "../../src";
 import { carrierFillSigner, storedFillRequest } from "../../src/fills";
+import { digestJointGraph } from "../../src/joint/jointGraph";
 import {
     DIRECTED_NONCE,
     DIRECTED_NONCE_V2,
@@ -13,9 +14,11 @@ import {
     observerFor,
     rowFor,
     settleCase,
+    settlementChain,
     solver,
     taxi,
     taxiKey,
+    txOf,
 } from "./carrierFixture";
 
 type BoundGraph = { ark_tx: string; checkpoints: string[] };
@@ -99,9 +102,10 @@ describe("settling a carrier fill", () => {
         });
     }, 15_000);
 
-    it("refuses a row quoted on another contract before it pins or posts anything", async () => {
+    it("honours a caller's explicit contract restriction before it pins or posts", async () => {
         const { store, submitFill, pins, outcome } = await settleCase({
             contractVersion: DIRECTED_NONCE,
+            over: { requiredContractVersion: DIRECTED_NONCE_V2 },
         });
         expect(String(outcome)).toContain(`fills ${DIRECTED_NONCE_V2} only`);
         expect(submitFill).not.toHaveBeenCalled();
@@ -109,6 +113,61 @@ describe("settling a carrier fill", () => {
         expect(store.attempts.size).toBe(0);
         expect(store.refused.has("row")).toBe(true);
     });
+
+    it("leaves the choice of offer contract to the host", async () => {
+        const { outcome, submitFill } = await settleCase({ contractVersion: "custom-offer-v7" });
+        expect(outcome).toEqual({ status: "submitted" });
+        expect(submitFill).toHaveBeenCalledOnce();
+    });
+
+    it("refuses a signer that changes the plan before the submission latch", async () => {
+        const { outcome, submitFill, pins } = await settleCase({
+            over: {
+                fill: {
+                    rebuild: async () => directedFill(undefined, true),
+                    sign: async () => directedFill(undefined, true, true),
+                },
+            },
+        });
+        expect(String(outcome)).toContain("changed during signing");
+        expect(submitFill).not.toHaveBeenCalled();
+        expect(pins.heldFor("row")).toHaveLength(0);
+    });
+
+    it.each([false, true])(
+        "recovers a different planner's signed layout after restart (reordered %s)",
+        async (reordered) => {
+            const template = "alternate-planner/2";
+            const plan = directedFill(undefined, true, reordered);
+            const graph = { ...plan, graphId: digestJointGraph(plan, template) };
+            const { row, store, submitFill, outcome } = await settleCase({
+                over: {
+                    fillTemplate: template,
+                    fill: { rebuild: async () => graph, sign: carrierFillSigner(solver, template) },
+                },
+            });
+            expect(outcome).toEqual({ status: "submitted" });
+            const bound = (await store.readCarrierAttempt(row.id))!;
+            const request = storedFillRequest(row, bound);
+            const index = reordered ? 2 : 0;
+            expect(request).toMatchObject({
+                covenantOutputIndex: index,
+                taxiInputIndexes: [reordered ? 0 : 2],
+            });
+            expect(submitFill).toHaveBeenCalledWith(request);
+            expect(keysOn(request.arkTx, index)).toEqual([me]);
+            expect(keysOn(request.arkTx, reordered ? 0 : 2)).toEqual([]);
+            expect(keysOn(request.checkpoints[index]!, 0)).toEqual([me]);
+            const final = txOf(request.arkTx);
+            const checkpoint = txOf(request.checkpoints[index]!);
+            const recover = observerFor(store, {
+                chain: settlementChain(final, checkpoint, index),
+            });
+            expect(await recover(row)).toEqual({ status: "settled", txid: final.id });
+            expect(submitFill).toHaveBeenCalledOnce();
+        },
+        15_000,
+    );
 
     it("never latches a fill past the deadline the Taxi now grants, even when the covenant still verifies", async () => {
         const { store, submitFill, pins, wallet, outcome, unanswered } = await settleCase({

@@ -14,7 +14,7 @@ import {
     encodeCarrierAttemptInputs,
     type CarrierTaprootEvidence,
 } from "./quote";
-import { TAXI_FILL_TEMPLATE, verifyCarrierFillPlan } from "./rebuild";
+import { carrierOutputIndex, TAXI_FILL_TEMPLATE, verifyCarrierFillPlan } from "./rebuild";
 import { messageOf, outpointKey, startCarrierWrite, usableSatsOf } from "./util";
 import type {
     CarrierOutpoint,
@@ -94,7 +94,6 @@ const AMBIGUOUS_FILL_CODES: ReadonlySet<string> = new Set([
 const answeredAmbiguous = (error: unknown): boolean =>
     error instanceof TaxiError && AMBIGUOUS_FILL_CODES.has(error.code);
 
-const TAXI_CARRIER_CONTRACT_VERSION = "asset-swap-directed-nonce-v2";
 const receiveCarrierTaxiOf = (terms: TaxiFillRow["carrierTerms"]) => {
     if (terms?.mode !== "recycle_receiver") return {};
     if (terms.taxiUrl === undefined || terms.taxiKey === undefined) {
@@ -197,10 +196,11 @@ export const carrierFillSigner =
             owner === "solver" ? [inputIndex] : [],
         );
         if (owned.length === 0) throw new Error("carrier fill assigns no input to this solver");
-        if (expected.inputOwners[0] !== null)
-            throw new Error("carrier fill puts no unowned deposit at input 0");
+        const deposit = expected.inputOwners.indexOf(null);
+        if (deposit < 0 || expected.inputOwners.lastIndexOf(null) !== deposit)
+            throw new Error("carrier fill needs a single unowned deposit");
         const ark = psbt(expected.arkTx);
-        const leaf = ark.getInput(0).tapLeafScript;
+        const leaf = ark.getInput(deposit).tapLeafScript;
         const taker = hex.encode(await identity.xOnlyPublicKey());
         if (
             leaf?.length !== 1 ||
@@ -211,17 +211,16 @@ export const carrierFillSigner =
             throw new Error("carrier fill deposit leaf does not name this solver as its taker");
         }
         const [signedArk, signedDeposit] = await Promise.all([
-            identity.sign(ark, [0]),
-            identity.sign(psbt(expected.checkpoints[0]!), [0]),
+            identity.sign(ark, [deposit]),
+            identity.sign(psbt(expected.checkpoints[deposit]!), [0]),
         ]);
         return signJointGraphForOwner({
             expected: {
                 ...expected,
                 arkTx: base64.encode(signedArk.toPSBT()),
-                checkpoints: [
-                    base64.encode(signedDeposit.toPSBT()),
-                    ...expected.checkpoints.slice(1),
-                ],
+                checkpoints: expected.checkpoints.map((cp, i) =>
+                    i === deposit ? base64.encode(signedDeposit.toPSBT()) : cp,
+                ),
             },
             owner: "solver",
             template,
@@ -242,8 +241,8 @@ export const createTaxiReceiveCarrierSettler = (
         if (row.toAssetId === null) {
             throw new Error(`carrier fill ${row.id} pays no asset leg to recycle a carrier for`);
         }
-        const requiredContract = deps.requiredContractVersion ?? TAXI_CARRIER_CONTRACT_VERSION;
-        if (row.contractVersion !== requiredContract) {
+        const requiredContract = deps.requiredContractVersion;
+        if (requiredContract !== undefined && row.contractVersion !== requiredContract) {
             throw new Error(
                 `carrier fill ${row.id} was quoted on ${row.contractVersion ?? "the baseline contract"}, and the Taxi fills ${requiredContract} only`,
             );
@@ -256,6 +255,7 @@ export const createTaxiReceiveCarrierSettler = (
                 `carrier fill ${row.id} already has an attempt; reconciliation owns it, never a second submit`,
             );
         }
+        const offerHex = deps.offerHex(row);
         const taxi = deps.taxiFor(row);
         const request = {
             quoteId: terms.quoteId,
@@ -292,7 +292,6 @@ export const createTaxiReceiveCarrierSettler = (
             quote.descriptor.expiresAt,
             row.validUntil + margin,
         );
-        const offerHex = deps.offerHex(row);
         const snapshot = carrierAttemptSnapshotFor({
             row,
             quoteId: terms.quoteId,
@@ -334,7 +333,8 @@ export const createTaxiReceiveCarrierSettler = (
                 maxFareSats: terms.serviceFareSats,
                 quote,
             });
-            if (!verifyCarrierFillPlan(expected, deps.fillTemplate ?? TAXI_FILL_TEMPLATE)) {
+            const template = deps.fillTemplate ?? TAXI_FILL_TEMPLATE;
+            if (!verifyCarrierFillPlan(expected, template)) {
                 throw new Error(`carrier fill ${row.id} rebuilt a graph off its own template`);
             }
             const taxiInputIndexes = expected.inputOwners.flatMap((owner, index) =>
@@ -342,16 +342,20 @@ export const createTaxiReceiveCarrierSettler = (
             );
             if (taxiInputIndexes.length === 0)
                 throw new Error(`carrier fill ${row.id} names no Taxi input`);
+            const graphId = expected.graphId;
             const signed = await deps.fill.sign(expected);
+            if (signed.graphId !== graphId || !verifyCarrierFillPlan(signed, template))
+                throw new Error(`carrier fill ${row.id} changed during signing`);
             const binding: TaxiJsonObject = {
                 operation_id: row.id,
                 quote_id: terms.quoteId,
                 expires_at: validUntil,
                 graph: {
-                    id: expected.graphId,
+                    id: graphId,
+                    ...(template === TAXI_FILL_TEMPLATE ? {} : { template }),
                     ark_tx: signed.arkTx,
                     checkpoints: [...signed.checkpoints],
-                    input_owners: [...expected.inputOwners],
+                    input_owners: [...signed.inputOwners],
                 },
             };
             if (!(await deps.store.bindCarrierAttempt(row.id, prepared, binding))) {
@@ -511,7 +515,11 @@ export const storedFillRequest = (
         arkTx: graph.ark_tx,
         checkpoints: checkpoints as string[],
         taxiInputIndexes: owners.flatMap((owner, index) => (owner === "sponsor" ? [index] : [])),
-        covenantOutputIndex: 0,
+        covenantOutputIndex: carrierOutputIndex(
+            psbt(graph.ark_tx),
+            row.makerPkScript,
+            `carrier fill ${row.id}`,
+        ),
         assetUnits: row.toAmount,
         validUntil: binding.expires_at,
     };
